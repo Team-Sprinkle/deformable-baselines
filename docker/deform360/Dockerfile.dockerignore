@@ -1,0 +1,13 @@
+# Deform360/ is the build context for this Dockerfile.
+.git
+**/.git
+**/.git/**
+**/__pycache__/
+**/*.py[cod]
+**/*.egg-info/
+**/build/
+**/dist/
+**/*.so
+**/*.o
+**/*.a
+**/*.whl

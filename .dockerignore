@@ -1,0 +1,28 @@
+# Runtime data and outputs are mounted into containers, never copied by builds.
+data/
+outputs/
+logs/
+prompts/
+reports/
+scripts/
+.vscode/
+
+# Git metadata and generated files do not belong in the build context.
+.git
+**/.git
+**/.git/**
+**/__pycache__/
+**/*.py[cod]
+**/*.egg-info/
+**/build/
+**/dist/
+**/*.so
+**/*.o
+**/*.a
+**/*.zip
+**/*.tar.gz
+**/*.whl
+
+# Keep source trees such as empm/, PhysTwin/, SoMA/, vendor/pytorch3d/,
+# docker/soma/dgl-src/, and docker/soma/mmcv-full-1.7.2/ in the context:
+# current Dockerfiles COPY them during image builds.

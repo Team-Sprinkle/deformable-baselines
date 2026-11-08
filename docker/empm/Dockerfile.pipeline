@@ -1,0 +1,6 @@
+FROM deformable-empm:dev-cu128
+
+COPY docker/empm/requirements.pipeline.txt /opt/requirements.pipeline.txt
+RUN python3.10 -m pip install -r /opt/requirements.pipeline.txt \
+    && python3.10 -m pip check
+WORKDIR /workspace/empm

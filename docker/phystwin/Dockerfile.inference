@@ -1,0 +1,8 @@
+FROM deformable-phystwin:cu128
+
+ENV PYNPUT_BACKEND=dummy FORCE_CUDA=1 \
+    CUDA_HOME=/usr/local/cuda TORCH_CUDA_ARCH_LIST=12.0 MAX_JOBS=4
+COPY vendor/pytorch3d /opt/pytorch3d
+RUN python3.10 -m pip install --no-build-isolation /opt/pytorch3d \
+    && python3.10 -m pip check
+WORKDIR /workspace/PhysTwin

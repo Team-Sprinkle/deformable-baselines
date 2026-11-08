@@ -1,0 +1,18 @@
+[submodule "empm"]
+	path = empm
+	url = https://github.com/rai-opensource/empm.git
+[submodule "PhysTwin"]
+	path = PhysTwin
+	url = https://github.com/Jianghanxiao/PhysTwin.git
+[submodule "SoMA"]
+	path = SoMA
+	url = https://github.com/Wrioste/SoMA.git
+[submodule "Deform360"]
+	path = Deform360
+	url = https://github.com/lhy0807/deform360.git
+[submodule "vendor/pytorch3d"]
+	path = vendor/pytorch3d
+	url = https://github.com/facebookresearch/pytorch3d.git
+[submodule "docker/soma/dgl-src"]
+	path = docker/soma/dgl-src
+	url = https://github.com/dmlc/dgl.git

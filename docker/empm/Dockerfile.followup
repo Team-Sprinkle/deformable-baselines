@@ -1,0 +1,12 @@
+FROM deformable-empm:pipeline-cu128
+
+# pyrender's pyglet backend imports GLU even for headless entrypoint imports.
+RUN apt-get update && apt-get install -y --no-install-recommends libglu1-mesa \
+    && rm -rf /var/lib/apt/lists/*
+
+# Use the already checked-out PyTorch3D source; do not fetch a floating revision.
+COPY vendor/pytorch3d /opt/pytorch3d
+RUN FORCE_CUDA=1 python3.10 -m pip install --no-build-isolation /opt/pytorch3d \
+    && python3.10 -m pip check
+
+WORKDIR /workspace/empm

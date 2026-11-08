@@ -1,0 +1,24 @@
+# Downloaded datasets, checkpoints, rendered media, and run logs.
+/data/
+/outputs/
+/logs/
+
+# Machine-specific editor settings and generated Python/build files.
+/.vscode/
+**/__pycache__/
+*.py[cod]
+*.egg-info/
+**/build/
+**/dist/
+*.so
+*.o
+*.a
+
+# Downloaded source archives. Keep the extracted MMCV source available for
+# Dockerfile.followup until a pinned fetch step replaces its COPY dependency.
+*.zip
+*.tar.gz
+*.whl
+
+# Pinned submodules: empm/, PhysTwin/, SoMA/, Deform360/,
+# vendor/pytorch3d/, and docker/soma/dgl-src/.
