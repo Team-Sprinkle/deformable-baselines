@@ -1,0 +1,63 @@
+diff --git a/model/physgm.py b/model/physgm.py
+index 8b1be53..36f2dc7 100644
+--- a/model/physgm.py
++++ b/model/physgm.py
+@@ -15,6 +15,6 @@ from gsplat import rasterization
+ from PIL import Image
+ 
+-from transformers import AutoImageProcessor, AutoModel
++from transformers import AutoImageProcessor, AutoModel, DINOv3ViTConfig, DINOv3ViTModel
+ from torchvision.transforms import v2
+ from .transformer import TransformerBlock
+ from .dpt import DPTHead
+@@ -41,9 +41,27 @@ class DINOv3FeatureExtractor(nn.Module):
+ 
+     def __init__(self, model_path, device):
+         super().__init__()
+-        self.processor = AutoImageProcessor.from_pretrained(model_path)
+         self.transform = make_transform()
+-        self.model = AutoModel.from_pretrained(model_path).to(device)
++        if os.environ.get("PHYSGM_OFFLINE_DINOV3") == "1":
++            # The released PhysGM checkpoint already contains all DINOv3-L/16
++            # tensors. Build the exact architecture without contacting the
++            # gated Hugging Face repository; load_state_dict fills these
++            # weights immediately after model construction.
++            self.processor = None
++            dino_config = DINOv3ViTConfig(
++                image_size=512,
++                patch_size=16,
++                hidden_size=1024,
++                num_hidden_layers=24,
++                num_attention_heads=16,
++                intermediate_size=4096,
++                num_register_tokens=4,
++                use_gated_mlp=False,
++            )
++            self.model = DINOv3ViTModel(dino_config).to(device)
++        else:
++            self.processor = AutoImageProcessor.from_pretrained(model_path)
++            self.model = AutoModel.from_pretrained(model_path).to(device)
+         self.model.eval()
+ 
+         for param in self.model.parameters():
+@@ -398,4 +416,5 @@ class PhysGM(nn.Module):
+                 render_mode="RGB",
+-                backgrounds=torch.ones(num_views, 3, device=xyz_i.device, dtype=torch.float32)
++                backgrounds=None
+             )
++            rendering = rendering + (1.0 - render_alpha)
+             return torch.cat([rendering, render_alpha], dim=-1)
+diff --git a/model/transformer.py b/model/transformer.py
+index 77fcb86..eb6be36 100644
+--- a/model/transformer.py
++++ b/model/transformer.py
+@@ -48,6 +48,8 @@ class SelfAttention(nn.Module):
+             qkv = qkv.permute(2, 0, 1, 3, 4)
+             q, k, v = qkv[0], qkv[1], qkv[2] # (B, N, H, C)
+-            x = xops.memory_efficient_attention(q, k, v, op=(xops.fmha.flash.FwOp, xops.fmha.flash.BwOp), p=self.attn_drop_p)
++            # Let xFormers select CUTLASS on Turing (sm_75). The upstream
++            # forced FlashAttention-2 operator requires Ampere or newer.
++            x = xops.memory_efficient_attention(q, k, v, p=self.attn_drop_p)
+             x = rearrange(x, 'b n h d -> b n (h d)')
+         else:
+             qkv = qkv.permute(2, 0, 3, 1, 4)
