@@ -1,0 +1,115 @@
+diff --git a/data_pipeline/data_process/pcd_utils.py b/data_pipeline/data_process/pcd_utils.py
+index 9bdb0a8..469939e 100644
+--- a/data_pipeline/data_process/pcd_utils.py
++++ b/data_pipeline/data_process/pcd_utils.py
+@@ -75,33 +75,19 @@ def getPcdFromDepth(
+     intrinsic,
+ ):
+     # Depth in meters
+-    height, width = np.shape(depth)
+-
+-    # Reshape the depth array to invert the depth values
+-    depth = -depth
+-
+-    # Create a grid of (x, y) coordinates
+-    x_coords = np.arange(width)
+-    y_coords = np.arange(height)
+-
+-    # Create a meshgrid for x and y coordinates
+-    X, Y = np.meshgrid(x_coords, y_coords)
+-
+-    # Calculate points using vectorized operations
+-    old_points = np.stack([(width - X) * depth, Y * depth, depth], axis=-1)
+-
+-    # Flatten the old_points array and calculate the new points using matrix multiplication
+-    points = np.dot(np.linalg.inv(intrinsic), old_points.reshape(-1, 3).T).T.reshape(
+-        old_points.shape
++    height, width = depth.shape
++    x, y = np.meshgrid(np.arange(width), np.arange(height))
++    homogeneous_pixels = np.stack(
++        (x * depth, y * depth, depth), axis=-1
++    ).reshape(-1, 3)
++    return (homogeneous_pixels @ np.linalg.inv(intrinsic).T).reshape(
++        height, width, 3
+     )
+ 
+-    points[:, :, 1] *= -1
+-    points[:, :, 2] *= -1
+-
+-    return points
+-
+ 
+-def get_pcd_from_data(path, frame_idx, num_cam, intrinsics, c2ws):
++def get_pcd_from_data(
++    path, frame_idx, num_cam, intrinsics, c2ws, apply_camera_1_offset=True
++):
+     total_points = []
+     total_colors = []
+     total_masks = []
+@@ -115,7 +101,7 @@ def get_pcd_from_data(path, frame_idx, num_cam, intrinsics, c2ws):
+             depth,
+             intrinsic=intrinsics[i],
+         )
+-        if i == 1:
++        if i == 1 and apply_camera_1_offset:
+             points += [0.025, 0.01, 0.0]
+         masks = np.logical_and(points[:, :, 2] > 0.2, points[:, :, 2] < 1.5)
+         points_flat = points.reshape(-1, 3)
+@@ -148,6 +134,7 @@ def lift_pcd(base_path: str, case_name: str):
+     WH = data["WH"]
+     frame_num = data["frame_num"]
+     num_cam = len(intrinsics)
++    apply_camera_1_offset = data.get("apply_empm_camera_1_offset", True)
+ 
+     c2ws = pickle.load(open(f"{base_path}/{case_name}/calibrate.pkl", "rb"))
+ 
+@@ -218,7 +205,12 @@ def lift_pcd(base_path: str, case_name: str):
+     pcd = None
+     for i in tqdm(range(frame_num)):
+         points, colors, masks = get_pcd_from_data(
+-            f"{base_path}/{case_name}", i, num_cam, intrinsics, c2ws
++            f"{base_path}/{case_name}",
++            i,
++            num_cam,
++            intrinsics,
++            c2ws,
++            apply_camera_1_offset=apply_camera_1_offset,
+         )
+ 
+         if i == 0:
+diff --git a/third_party/gaussian_splatting/scene/dataset_readers.py b/third_party/gaussian_splatting/scene/dataset_readers.py
+index 6552e22..521f348 100644
+--- a/third_party/gaussian_splatting/scene/dataset_readers.py
++++ b/third_party/gaussian_splatting/scene/dataset_readers.py
+@@ -607,18 +607,22 @@ def readQQTTSceneInfo(
+     num_cam = len(intrinsics)
+     assert num_cam == len(c2ws), "Number of cameras and camera poses mismatched"
+ 
+-    # NOTE: use fixed resolution
+-    H, W = 481, 679 
++    base_image_path = os.path.join(path, "0.png")
++    with Image.open(base_image_path) as base_image:
++        base_W, base_H = base_image.size
++    H, W = base_H, base_W
+ 
+     if use_high_res:
+-        upsample = 4
+-        H = int(H * upsample)
+-        W = int(W * upsample)
++        high_image_path = os.path.join(path, "0_high.png")
++        with Image.open(high_image_path) as high_image:
++            W, H = high_image.size
++        scale_x = W / base_W
++        scale_y = H / base_H
+         for intr in intrinsics:
+-            intr[0, 0] *= upsample
+-            intr[1, 1] *= upsample
+-            intr[0, 2] *= upsample
+-            intr[1, 2] *= upsample
++            intr[0, 0] *= scale_x
++            intr[1, 1] *= scale_y
++            intr[0, 2] *= scale_x
++            intr[1, 2] *= scale_y
+ 
+     # get camera infos
+     cam_infos_unsorted = []

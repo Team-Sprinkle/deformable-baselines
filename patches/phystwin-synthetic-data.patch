@@ -1,0 +1,35 @@
+diff --git a/gaussian_splatting/scene/dataset_readers.py b/gaussian_splatting/scene/dataset_readers.py
+index 96b7aa7..521f348 100644
+--- a/gaussian_splatting/scene/dataset_readers.py
++++ b/gaussian_splatting/scene/dataset_readers.py
+@@ -607,17 +607,22 @@ def readQQTTSceneInfo(
+     num_cam = len(intrinsics)
+     assert num_cam == len(c2ws), "Number of cameras and camera poses mismatched"
+ 
+-    H, W = 480, 848  # fixed resolution
++    base_image_path = os.path.join(path, "0.png")
++    with Image.open(base_image_path) as base_image:
++        base_W, base_H = base_image.size
++    H, W = base_H, base_W
+ 
+     if use_high_res:
+-        upsample = 4
+-        H = int(H * upsample)
+-        W = int(W * upsample)
++        high_image_path = os.path.join(path, "0_high.png")
++        with Image.open(high_image_path) as high_image:
++            W, H = high_image.size
++        scale_x = W / base_W
++        scale_y = H / base_H
+         for intr in intrinsics:
+-            intr[0, 0] *= upsample
+-            intr[1, 1] *= upsample
+-            intr[0, 2] *= upsample
+-            intr[1, 2] *= upsample
++            intr[0, 0] *= scale_x
++            intr[1, 1] *= scale_y
++            intr[0, 2] *= scale_x
++            intr[1, 2] *= scale_y
+ 
+     # get camera infos
+     cam_infos_unsorted = []

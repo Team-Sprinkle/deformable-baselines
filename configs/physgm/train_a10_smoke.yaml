@@ -1,0 +1,55 @@
+config_name: physgm_a10_smoke
+auto_resume: false
+
+data:
+  data_path: /workspace/PhysGM/example_data/data.txt
+  resize_h: 256
+  resize_w: 256
+  square_crop: true
+  num_input_frames: 3
+  num_target_frames: 4
+  target_has_input: true
+
+checkpoint_dir: /workspace/output/checkpoints
+evaluation_dir: /workspace/output/evaluation
+use_tf32: true
+use_amp: true
+amp_dtype: bf16
+
+model:
+  use_dinov3: true
+  dinov3_path: ""
+  dinov3_dim: 1024
+  num_layers: 24
+  patch_size: 16
+  dim: 1024
+  block_type: transformer
+  transformer:
+    head_dim: 64
+  num_global_tokens: 3
+  gaussians:
+    sh_degree: 0
+    near_plane: 0.001
+    far_plane: 2.5
+    scale_bias: -7.5
+    scale_max: -2.0
+    opacity_bias: -1.5
+    align_to_pixel: true
+    max_dist: 2.0
+
+training:
+  batch_size_per_gpu: 1
+  train_steps: 1
+  grad_accum_steps: 1
+  lr: 0.00001
+  beta1: 0.9
+  beta2: 0.95
+  weight_decay: 0.05
+  grad_clip_norm: 5.0
+  num_workers: 0
+  l2_loss: 1.0
+  lpips_loss: 0.0
+  opacity_loss: 0.1
+  physical_loss: 0.0
+  E_loss: 0.0
+  nu_loss: 0.0

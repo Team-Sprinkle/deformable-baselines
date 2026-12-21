@@ -1,0 +1,6 @@
+{
+  "material": "Foam",
+  "E": 1.0,
+  "nu": 0.3,
+  "note": "Smoke fixture only. Physical losses are disabled; do not use as a scientific label."
+}

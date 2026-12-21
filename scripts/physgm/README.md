@@ -28,3 +28,24 @@ over all predicted Gaussians and can be very slow on an 8 GB Turing GPU. The
 bounded smoke script uniformly samples 50,000 valid-opacity Gaussians, disables
 particle filling, and renders 50 frames over two simulated seconds to verify the MPM-to-rendering
 path without claiming paper-level performance.
+
+## A10G training smoke test
+
+The single-GPU training path starts from the released checkpoint and verifies a
+real image-loss forward, backward, optimizer step, metrics write, and checkpoint
+save on an A10G. It uses the released cake views only as a smoke fixture; the
+placeholder `physical.json` is ignored because all physical losses are disabled.
+
+```bash
+docker build -t deformable-physgm:a10 \
+  -f docker/physgm/Dockerfile.a10 docker/physgm
+
+PHYSGM_GPU=0 bash scripts/physgm/run_training_smoke.sh
+```
+
+The smoke config uses 256px images, batch size 1, BF16, and trains the Gaussian
+and physics heads while freezing the backbone and Transformer. For real
+fine-tuning, pass a PhysAssets-compatible data-list path to
+`scripts/physgm/train_a10.py --data-list ...`; do not use the smoke physical
+fixture as a scientific label. Head-only runs save a compact trainable-delta
+checkpoint that is loaded on top of the released base checkpoint.

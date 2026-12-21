@@ -2,3 +2,4 @@
 docker/soma/gaussian-python/** -whitespace
 docker/soma/compat/gaussian_model.py -whitespace
 docker/soma/mmcv-full-1.7.2/** -whitespace
+patches/*.patch -whitespace

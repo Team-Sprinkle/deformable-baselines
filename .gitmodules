@@ -16,6 +16,9 @@
 [submodule "docker/soma/dgl-src"]
 	path = docker/soma/dgl-src
 	url = https://github.com/dmlc/dgl.git
+[submodule "PhysGaussian"]
+	path = PhysGaussian
+	url = https://github.com/XPandora/PhysGaussian.git
 [submodule "PhysGM"]
 	path = PhysGM
 	url = https://github.com/Hihixiaolv/PhysGM.git

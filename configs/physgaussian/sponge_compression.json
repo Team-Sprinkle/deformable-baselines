@@ -1,0 +1,45 @@
+{
+  "opacity_threshold": 0.02,
+  "rotation_degree": [],
+  "rotation_axis": [],
+  "sim_area": [-1.1, 1.1, -0.75, 0.75, -0.1, 0.8],
+  "scale": 1.0,
+  "substep_dt": 0.0001,
+  "frame_dt": 0.01,
+  "frame_num": 60,
+  "E": 2000.0,
+  "nu": 0.3,
+  "material": "jelly",
+  "density": 200.0,
+  "g": [0.0, 0.0, 0.0],
+  "n_grid": 64,
+  "grid_lim": 2.0,
+  "rpic_damping": 0.1,
+  "grid_v_damping_scale": 0.9995,
+  "boundary_conditions": [
+    {
+      "type": "bounding_box"
+    },
+    {
+      "type": "enforce_particle_translation",
+      "point": [1.0, 1.0, 0.845],
+      "size": [0.55, 0.35, 0.03],
+      "velocity": [0.0, 0.0, 0.0],
+      "start_time": 0.0,
+      "end_time": 10.0
+    },
+    {
+      "type": "enforce_particle_translation",
+      "point": [1.0, 1.0, 1.14],
+      "size": [0.55, 0.35, 0.04],
+      "velocity": [0.0, 0.0, -0.5],
+      "start_time": 0.0,
+      "end_time": 0.15
+    }
+  ],
+  "mpm_space_vertical_upward_axis": [0.0, 0.0, 1.0],
+  "mpm_space_viewpoint_center": [1.0, 1.0, 1.0],
+  "default_camera_index": 0,
+  "show_hint": false,
+  "move_camera": false
+}

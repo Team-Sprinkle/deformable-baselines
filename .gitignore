@@ -1,5 +1,6 @@
 # Downloaded datasets, checkpoints, rendered media, and run logs.
 /data/
+/generated_data
 /outputs/
 /logs/
 
