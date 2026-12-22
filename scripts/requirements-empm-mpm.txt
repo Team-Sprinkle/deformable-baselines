@@ -1,0 +1,2 @@
+warp-lang==1.8.1
+jaxtyping==0.3.2

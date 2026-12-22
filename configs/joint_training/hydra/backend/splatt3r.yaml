@@ -1,0 +1,6 @@
+name: splatt3r
+source_root: ${repo_root}/Splatt3R
+checkpoint: ${repo_root}/Splatt3R/checkpoints/model.ckpt
+trainable_prefixes:
+  - physics_head
+  - gaussian_head

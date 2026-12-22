@@ -1,0 +1,6 @@
+geometry_backend: splatt3r
+loss:
+  trajectory: 1.0
+  chamfer: 0.0
+  dynamic_rendering: 1.0
+  dynamic_opacity: 0.1

@@ -1,0 +1,28 @@
+{
+  "repo_id": "brownu/deform360_processed",
+  "repo_type": "dataset",
+  "revision": "e92deaf7e437e7e51ad464706ae647f522a279d9",
+  "selection_strategy": "One complete, smallest hosted episode from each of 16 distinct objects for pipeline smoke testing; not an evaluation split.",
+  "public_episode_count": 1649,
+  "selected_episode_count": 16,
+  "expected_file_count": 207,
+  "expected_bytes": 7026465243,
+  "episodes": [
+    {"path": "processed/127-pen-grip/episode_2", "expected_bytes": 355725730},
+    {"path": "processed/146-frog/episode_0", "expected_bytes": 401500343},
+    {"path": "processed/136-foam-letters-cloth/episode_3", "expected_bytes": 403474445},
+    {"path": "processed/123-pipe-cleaner/episode_3", "expected_bytes": 421174150},
+    {"path": "processed/130-stress-donut/episode_0", "expected_bytes": 427879603},
+    {"path": "processed/172-napkin-case-cloth/episode_2", "expected_bytes": 437393267},
+    {"path": "processed/053-squeezer/episode_3", "expected_bytes": 439540430},
+    {"path": "processed/141-eraser/episode_1", "expected_bytes": 439667775},
+    {"path": "processed/067-paracord/episode_1", "expected_bytes": 456595856},
+    {"path": "processed/131-animal-toy/episode_2", "expected_bytes": 456675276},
+    {"path": "processed/126-jellyfish/episode_6", "expected_bytes": 456771596},
+    {"path": "processed/143-silicone-wristband/episode_2", "expected_bytes": 460245873},
+    {"path": "processed/152-slime/episode_6", "expected_bytes": 463622018},
+    {"path": "processed/178-bottle-accessory-cloth/episode_3", "expected_bytes": 463984130},
+    {"path": "processed/153-cake/episode_6", "expected_bytes": 468993877},
+    {"path": "processed/155-crystal-slime/episode_1", "expected_bytes": 473220874}
+  ]
+}

@@ -1,0 +1,5 @@
+_target_: joint_training.loss_components.ChamferTrajectoryLoss
+config:
+  _target_: joint_training.loss_components.ChamferTrajectoryLossConfig
+  predicted_to_target_weight: 1.0
+  target_to_predicted_weight: 1.0

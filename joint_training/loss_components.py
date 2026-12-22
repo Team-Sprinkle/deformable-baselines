@@ -1,0 +1,215 @@
+"""Independent loss components composed by UnifiedTrainingLoss."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import Any, Mapping
+
+import torch
+import torch.nn.functional as F
+from torch import nn
+
+
+def _zero(backend_output: Mapping[str, Any]) -> torch.Tensor:
+    return backend_output["gaussians"]["xyz"].sum() * 0.0
+
+
+def _trajectory_inputs(
+    mpm_output: Mapping[str, Any] | None,
+    batch: Mapping[str, Any],
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    if mpm_output is None:
+        raise RuntimeError("Trajectory loss requires MPM output")
+    predicted = mpm_output.get("object_points_m")
+    target = batch.get("rollout", {}).get("object_points_m")
+    if not isinstance(predicted, torch.Tensor) or not isinstance(target, torch.Tensor):
+        raise KeyError("Trajectory loss requires predicted and target point tensors")
+    if predicted.shape[0] != target.shape[0] or predicted.shape[-1] != 3:
+        raise ValueError(f"Trajectory shape mismatch: {predicted.shape} vs {target.shape}")
+    if predicted.shape[1] > target.shape[1]:
+        raise ValueError("Predicted trajectory is longer than target")
+    time_steps = predicted.shape[1]
+    target = target[:, :time_steps]
+    visibility = batch["rollout"]["point_visibility"][:, :time_steps].bool()
+    motion_valid = batch["rollout"]["motion_valid"][:, :time_steps].bool()
+    return predicted, target, visibility, motion_valid
+
+
+@dataclass(frozen=True)
+class TrackedTrajectoryLossConfig:
+    norm_order: float = 2.0
+
+
+class TrackedTrajectoryLoss(nn.Module):
+    """Mean metric displacement over visible, motion-valid correspondences."""
+
+    def __init__(self, config: TrackedTrajectoryLossConfig | None = None):
+        super().__init__()
+        self.config = config or TrackedTrajectoryLossConfig()
+
+    def forward(self, backend_output, mpm_output, batch):
+        zero = _zero(backend_output)
+        has_trajectory = torch.as_tensor(
+            batch.get("supervision", {}).get("has_trajectory", False),
+            device=zero.device,
+        ).any()
+        if not has_trajectory:
+            return {"trajectory_loss": zero}
+        predicted, target, visibility, motion_valid = _trajectory_inputs(
+            mpm_output, batch
+        )
+        tracked = mpm_output.get("tracked_object_points_m", predicted)
+        if tracked.shape != target.shape:
+            raise ValueError("Tracked trajectory requires one-to-one point correspondence")
+        valid = visibility & motion_valid
+        displacement = torch.linalg.vector_norm(
+            tracked - target, ord=self.config.norm_order, dim=-1
+        )
+        loss = displacement[valid].mean() if valid.any() else zero
+        return {"trajectory_loss": loss}
+
+
+@dataclass(frozen=True)
+class ChamferTrajectoryLossConfig:
+    predicted_to_target_weight: float = 1.0
+    target_to_predicted_weight: float = 1.0
+
+
+class ChamferTrajectoryLoss(nn.Module):
+    """Symmetric Chamfer loss for Gaussian particles without correspondence."""
+
+    def __init__(self, config: ChamferTrajectoryLossConfig | None = None):
+        super().__init__()
+        self.config = config or ChamferTrajectoryLossConfig()
+
+    def forward(self, backend_output, mpm_output, batch):
+        zero = _zero(backend_output)
+        has_trajectory = torch.as_tensor(
+            batch.get("supervision", {}).get("has_trajectory", False),
+            device=zero.device,
+        ).any()
+        if not has_trajectory:
+            return {"chamfer_loss": zero}
+        predicted, target, visibility, _ = _trajectory_inputs(mpm_output, batch)
+        losses = []
+        for batch_index in range(predicted.shape[0]):
+            for frame_index in range(predicted.shape[1]):
+                target_mask = visibility[batch_index, frame_index]
+                if not target_mask.any():
+                    continue
+                first = predicted[batch_index, frame_index]
+                second = target[batch_index, frame_index, target_mask]
+                distances = torch.cdist(first.unsqueeze(0), second.unsqueeze(0))[0]
+                losses.append(
+                    self.config.predicted_to_target_weight
+                    * distances.min(1).values.mean()
+                    + self.config.target_to_predicted_weight
+                    * distances.min(0).values.mean()
+                )
+        loss = torch.stack(losses).mean() if losses else zero
+        return {"chamfer_loss": loss}
+
+
+@dataclass(frozen=True)
+class DynamicRenderingLossConfig:
+    background_rgb: tuple[float, float, float] = (1.0, 1.0, 1.0)
+
+
+class DynamicRenderingLoss(nn.Module):
+    """RGB and opacity losses between post-MPM renders and dynamic targets."""
+
+    def __init__(self, config: DynamicRenderingLossConfig | None = None):
+        super().__init__()
+        self.config = config or DynamicRenderingLossConfig()
+
+    def forward(self, backend_output, mpm_output, batch):
+        zero = _zero(backend_output)
+        target = batch.get("dynamic", {}).get("images")
+        if not isinstance(target, torch.Tensor):
+            return {
+                "dynamic_rendering_loss": zero,
+                "dynamic_opacity_loss": zero,
+            }
+        if mpm_output is None or not isinstance(
+            mpm_output.get("renderings"), torch.Tensor
+        ):
+            raise RuntimeError("Dynamic rendering loss requires rendered MPM output")
+        rendered = mpm_output["renderings"]
+        target = target.to(rendered.device)
+        if rendered.shape != target.shape:
+            raise ValueError(
+                f"Dynamic rendering shape mismatch: {rendered.shape} vs {target.shape}"
+            )
+        target_rgb = target[..., :3, :, :]
+        target_alpha = target[..., 3:4, :, :]
+        background = torch.tensor(
+            self.config.background_rgb,
+            device=target.device,
+            dtype=target.dtype,
+        ).view(1, 1, 1, 3, 1, 1)
+        target_rgb = target_rgb * target_alpha + (1.0 - target_alpha) * background
+        pred_rgb = rendered[..., :3, :, :]
+        pred_alpha = rendered[..., 3:4, :, :]
+        return {
+            "dynamic_rendering_loss": (pred_rgb - target_rgb).square().mean(),
+            "dynamic_opacity_loss": (pred_alpha - target_alpha).square().mean(),
+        }
+
+
+@dataclass(frozen=True)
+class PhysicsLabelLossConfig:
+    variance_floor: float = 1e-2
+    nll_max: float = 100.0
+
+
+class PhysicsLabelLoss(nn.Module):
+    """Material classification and probabilistic E/nu label supervision."""
+
+    def __init__(self, config: PhysicsLabelLossConfig | None = None):
+        super().__init__()
+        self.config = config or PhysicsLabelLossConfig()
+
+    def forward(self, backend_output, mpm_output, batch):
+        del mpm_output
+        zero = _zero(backend_output)
+        mask = torch.as_tensor(
+            batch.get("supervision", {}).get("has_physics_label", False),
+            dtype=torch.bool,
+            device=zero.device,
+        ).reshape(-1)
+        if not mask.any():
+            return {"material_loss": zero, "E_loss": zero, "nu_loss": zero}
+        logits = backend_output["phys_logits"]
+        target_class = batch["physical_class"].long().to(zero.device)
+        one_hot = F.one_hot(target_class, num_classes=logits.shape[-1]).to(
+            logits.dtype
+        )
+        material = F.binary_cross_entropy_with_logits(
+            logits, one_hot, reduction="none"
+        ).mean(dim=-1)[mask].mean()
+        return {
+            "material_loss": material,
+            "E_loss": self._regression(
+                backend_output["E_mu"], backend_output["E_var"], batch["E"], mask
+            ),
+            "nu_loss": self._regression(
+                backend_output["nu_mu"],
+                backend_output["nu_var"],
+                batch["nu"],
+                mask,
+            ),
+        }
+
+    def _regression(self, mean, variance, target, mask):
+        mean = mean.float().reshape(-1)
+        variance = variance.float().reshape(-1).clamp_min(
+            self.config.variance_floor
+        )
+        target = target.float().to(mean.device).reshape(-1)
+        nll = (
+            0.5 * math.log(2.0 * math.pi)
+            + 0.5 * torch.log(variance)
+            + 0.5 * (target - mean).square() / variance
+        ).clamp_max(self.config.nll_max)
+        return (nll + (mean - target).square())[mask].mean()

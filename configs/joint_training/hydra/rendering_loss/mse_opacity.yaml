@@ -1,0 +1,4 @@
+_target_: joint_training.loss_components.DynamicRenderingLoss
+config:
+  _target_: joint_training.loss_components.DynamicRenderingLossConfig
+  background_rgb: ${render_background_rgb}

@@ -1,0 +1,321 @@
+"""Adapter for aligned Deform360 episodes and optional derived trajectories."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Mapping, Sequence
+
+import numpy as np
+import torch
+from torch.utils.data import Dataset
+
+from .common import (
+    ImageTransformConfig,
+    load_rollout,
+    make_sample,
+    prepare_image_arrays,
+    physics_targets,
+    select_views,
+)
+from .schema import validate_unified_sample
+
+
+EpisodeLoaderFactory = Callable[[Path], Any]
+TactileLoaderFactory = Callable[[Path], Any]
+
+
+@dataclass(frozen=True)
+class Deform360DatasetConfig:
+    episode_dirs: Sequence[str | Path]
+    num_input_views: int = 4
+    num_target_views: int = 4
+    target_has_input: bool = True
+    frame_index: int = 0
+    rollout_filename: str = "final_data.pkl"
+    max_rollout_frames: int | None = None
+    trusted_pickle: bool = False
+    include_tactile: bool = False
+    num_dynamic_frames: int = 0
+    dynamic_frame_stride: int = 1
+    select_motion_window: bool = False
+    max_controller_object_distance_m: float | None = None
+    seed: int = 0
+    image: ImageTransformConfig = field(default_factory=ImageTransformConfig)
+
+
+class Deform360Dataset(Dataset):
+    """One unified sample per aligned Deform360 episode.
+
+    Raw capture directories must first be converted to aligned episodes with the
+    official Deform360 processing code. Trajectory supervision becomes valid
+    only after the control-points stage produces ``final_data.pkl``.
+    """
+
+    source_name = "deform360"
+
+    def __init__(
+        self,
+        config: Deform360DatasetConfig,
+        *,
+        episode_loader_factory: EpisodeLoaderFactory | None = None,
+        tactile_loader_factory: TactileLoaderFactory | None = None,
+    ):
+        self.config = config
+        if config.num_dynamic_frames < 0 or config.dynamic_frame_stride <= 0:
+            raise ValueError("Dynamic frame count must be non-negative and stride positive")
+        self.episode_dirs = [Path(path).resolve() for path in config.episode_dirs]
+        if not self.episode_dirs:
+            raise ValueError("At least one Deform360 episode is required")
+        missing = [path for path in self.episode_dirs if not path.is_dir()]
+        if missing:
+            raise FileNotFoundError(f"Deform360 episode directories not found: {missing}")
+        self.episode_loader_factory = episode_loader_factory or _official_episode_loader
+        self.tactile_loader_factory = tactile_loader_factory or _official_tactile_loader
+
+    @classmethod
+    def from_prepared_root(
+        cls, root: str | Path, **kwargs: Any
+    ) -> "Deform360Dataset":
+        root = Path(root)
+        episode_dirs = sorted(path.parent for path in root.rglob(".prepared.json"))
+        if not episode_dirs:
+            raise ValueError(f"No prepared Deform360 episodes found below {root}")
+        return cls(Deform360DatasetConfig(episode_dirs=episode_dirs, **kwargs))
+
+    def __len__(self) -> int:
+        return len(self.episode_dirs)
+
+    def __getitem__(self, index: int) -> dict[str, Any]:
+        episode_dir = self.episode_dirs[index]
+        fps = 30.0
+        metadata_path = episode_dir / "metadata.json"
+        if metadata_path.is_file():
+            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+            fps = float(metadata.get("fps", fps))
+        rollout, has_trajectory = load_rollout(
+            episode_dir / self.config.rollout_filename,
+            trusted_pickle=self.config.trusted_pickle,
+            fps=fps,
+            max_frames=None,
+        )
+        frame_index = self.config.frame_index
+        if self.config.select_motion_window and has_trajectory:
+            frame_index = self._highest_motion_window(rollout)
+        with self.episode_loader_factory(episode_dir) as episode:
+            if frame_index < 0:
+                frame_index += len(episode)
+            frame = episode[frame_index]
+        images = frame["images"]
+        intrinsics = frame["intrinsics"]
+        c2ws = np.asarray(frame["extrinsics"], dtype=np.float64)
+        camera_names = [str(value) for value in frame["cameras"]]
+
+        rng = np.random.default_rng(self.config.seed + index)
+        input_indices, target_indices = select_views(
+            len(images),
+            self.config.num_input_views,
+            self.config.num_target_views,
+            target_has_input=self.config.target_has_input,
+            rng=rng,
+        )
+        input_images, input_intr = prepare_image_arrays(
+            [images[i] for i in input_indices],
+            [intrinsics[i] for i in input_indices],
+            self.config.image,
+        )
+        test_images, test_intr = prepare_image_arrays(
+            [images[i] for i in target_indices],
+            [intrinsics[i] for i in target_indices],
+            self.config.image,
+        )
+
+        if has_trajectory:
+            rollout = self._slice_rollout(rollout, frame_index)
+        tactile = None
+        if self.config.include_tactile:
+            with self.tactile_loader_factory(episode_dir) as tactile_dataset:
+                tactile_frame = tactile_dataset[frame_index]
+            tactile = {
+                str(name): torch.from_numpy(np.asarray(value, dtype=np.float32))
+                for name, value in tactile_frame.items()
+            }
+
+        physical_class, e_norm, nu_norm, physics, has_physics = physics_targets(
+            None, None, None
+        )
+        sample = make_sample(
+            dataset_name=self.source_name,
+            sample_id=str(episode_dir),
+            sequence_id=f"{episode_dir.parent.name}/{episode_dir.name}",
+            input_images=input_images,
+            input_intr=input_intr,
+            input_c2ws_metric=torch.from_numpy(c2ws[input_indices]).float(),
+            test_images=test_images,
+            test_intr=test_intr,
+            test_c2ws_metric=torch.from_numpy(c2ws[target_indices]).float(),
+            input_frame_idx=[frame_index] * len(input_indices),
+            test_frame_idx=[frame_index] * len(target_indices),
+            physical_class=physical_class,
+            e_norm=e_norm,
+            nu_norm=nu_norm,
+            physics=physics,
+            has_physics_label=has_physics,
+            rollout=rollout,
+            has_trajectory=has_trajectory,
+            tactile=tactile,
+            camera_names=camera_names,
+            input_camera_idx=input_indices,
+            test_camera_idx=target_indices,
+        )
+        if self.config.num_dynamic_frames > 0:
+            dynamic = self._load_dynamic_views(
+                episode_dir,
+                frame_index,
+                target_indices,
+                sample["metric"]["world_to_model"],
+            )
+            sample["dynamic"] = dynamic
+        if "timestamp_us" in frame:
+            sample["timestamp_us"] = torch.tensor(
+                int(frame["timestamp_us"]), dtype=torch.long
+            )
+        validate_unified_sample(sample)
+        return sample
+
+    def _dynamic_frame_indices(self, start_frame: int, length: int) -> list[int]:
+        if self.config.num_dynamic_frames > 0:
+            count = self.config.num_dynamic_frames
+        elif self.config.max_rollout_frames is not None:
+            count = self.config.max_rollout_frames
+        else:
+            count = length
+        stop = min(length, start_frame + count * self.config.dynamic_frame_stride)
+        return list(range(start_frame, stop, self.config.dynamic_frame_stride))
+
+    def _highest_motion_window(self, rollout: Mapping[str, Any]) -> int:
+        controllers = rollout.get("controller_points_m")
+        objects = rollout.get("object_points_m")
+        if not isinstance(controllers, torch.Tensor) or controllers.shape[0] < 2:
+            return self.config.frame_index
+        length = controllers.shape[0]
+        count = max(2, self.config.num_dynamic_frames)
+        best_start = 0
+        best_score = -1.0
+        for start in range(length):
+            indices = self._dynamic_frame_indices(start, length)
+            if len(indices) < count:
+                continue
+            selected = controllers[indices]
+            if (
+                self.config.max_controller_object_distance_m is not None
+                and isinstance(objects, torch.Tensor)
+            ):
+                distance = max(
+                    self._bbox_distance(objects[frame], controllers[frame])
+                    for frame in indices
+                )
+                if distance > self.config.max_controller_object_distance_m:
+                    continue
+            score = float(
+                torch.linalg.vector_norm(selected[1:] - selected[:-1], dim=-1)
+                .mean()
+            )
+            if score > best_score:
+                best_score = score
+                best_start = start
+        return best_start
+
+    @staticmethod
+    def _bbox_distance(
+        object_points: torch.Tensor, controller_points: torch.Tensor
+    ) -> float:
+        object_min, object_max = object_points.amin(0), object_points.amax(0)
+        controller_min = controller_points.amin(0)
+        controller_max = controller_points.amax(0)
+        separation = torch.maximum(
+            object_min - controller_max,
+            controller_min - object_max,
+        ).clamp_min(0.0)
+        return float(torch.linalg.vector_norm(separation))
+
+    def _slice_rollout(
+        self, rollout: Mapping[str, Any], start_frame: int
+    ) -> dict[str, Any]:
+        total = rollout["object_points_m"].shape[0]
+        indices = self._dynamic_frame_indices(start_frame, total)
+        index_tensor = torch.tensor(indices, dtype=torch.long)
+        time_keys = {
+            "object_points_m",
+            "object_colors",
+            "point_visibility",
+            "motion_valid",
+            "controller_points_m",
+            "timestamps_s",
+        }
+        return {
+            key: value.index_select(0, index_tensor)
+            if key in time_keys and isinstance(value, torch.Tensor)
+            else value
+            for key, value in rollout.items()
+        }
+
+    def _load_dynamic_views(
+        self,
+        episode_dir: Path,
+        start_frame: int,
+        camera_indices: Sequence[int],
+        world_to_model: torch.Tensor,
+    ) -> dict[str, torch.Tensor]:
+        with self.episode_loader_factory(episode_dir) as episode:
+            frame_indices = self._dynamic_frame_indices(start_frame, len(episode))
+            images = []
+            intrinsics = []
+            c2ws_metric = []
+            timestamps = []
+            for dynamic_index in frame_indices:
+                frame = episode[dynamic_index]
+                frame_images, frame_intrinsics = prepare_image_arrays(
+                    [frame["images"][i] for i in camera_indices],
+                    [frame["intrinsics"][i] for i in camera_indices],
+                    self.config.image,
+                )
+                images.append(frame_images)
+                intrinsics.append(frame_intrinsics)
+                c2ws_metric.append(
+                    torch.from_numpy(
+                        np.asarray(frame["extrinsics"], dtype=np.float64)[camera_indices]
+                    ).float()
+                )
+                timestamps.append(int(frame.get("timestamp_us", dynamic_index)))
+        metric = torch.stack(c2ws_metric)
+        model = world_to_model.view(1, 1, 4, 4) @ metric
+        return {
+            "images": torch.stack(images),
+            "intr": torch.stack(intrinsics),
+            "c2ws": model,
+            "c2ws_metric": metric,
+            "frame_indices": torch.tensor(frame_indices, dtype=torch.long),
+            "timestamps_us": torch.tensor(timestamps, dtype=torch.long),
+        }
+def _official_episode_loader(episode_dir: Path) -> Any:
+    try:
+        from deform360 import MultiViewDataset
+    except ImportError as exc:
+        raise ImportError(
+            "Install the Deform360 submodule with `pip install -e Deform360` "
+            "or pass episode_loader_factory explicitly."
+        ) from exc
+    return MultiViewDataset(episode_dir)
+
+
+def _official_tactile_loader(episode_dir: Path) -> Any:
+    try:
+        from deform360 import TactileDataset
+    except ImportError as exc:
+        raise ImportError(
+            "Install the Deform360 submodule with `pip install -e Deform360` "
+            "or pass tactile_loader_factory explicitly."
+        ) from exc
+    return TactileDataset(episode_dir)

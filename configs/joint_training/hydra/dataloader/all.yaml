@@ -1,0 +1,15 @@
+_target_: joint_training.dataloader.UnifiedDataLoader
+batch_sizes:
+  physassets: 1
+  empm: 1
+  deform360: 1
+config:
+  _target_: joint_training.dataloader.UnifiedDataLoaderConfig
+  num_workers: 2
+  pin_memory: true
+  persistent_workers: true
+  shuffle: true
+  drop_last: false
+  seed: ${seed}
+  rank: 0
+  world_size: 1

@@ -1,0 +1,9 @@
+_target_: joint_training.rendering.PhysGMDynamicRenderer
+config:
+  _target_: joint_training.rendering.DynamicRendererConfig
+  near_plane: ${render_near_plane}
+  far_plane: ${render_far_plane}
+  background_rgb: ${render_background_rgb}
+  clamp_output: true
+  render_mode: RGB
+  rasterize_mode: classic

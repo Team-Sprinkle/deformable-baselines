@@ -2,6 +2,28 @@
 
 This workspace verifies PhysTwin, EMPM, and SoMA on an NVIDIA RTX 5060 Ti (`sm_120`) in separate CUDA 12.8 Docker images, and checks Deform360's core data pipeline. Project packages were not installed into host Python. Results below distinguish released-output checks and bounded execution tests from independently reproduced paper results.
 
+## PhysGM + EMPM unified data interface
+
+Section 4.1 development uses PhysGM as the backbone and normalizes PhysAssets,
+EMPM, and aligned Deform360 episodes through the adapters in
+[`joint_training/data/`](joint_training/data/README.md). Every adapter preserves
+the flat PhysGM image/camera inputs and adds explicit metric transforms,
+optional trajectory/depth/tactile blocks, and loss-validity flags. Mixed-source
+training uses homogeneous batches so variable-length dynamic targets are never
+silently padded or mixed with static PhysAssets samples.
+
+The modular Hydra entrypoint follows the same Compose API pattern as
+`self_play_drone`:
+
+```bash
+python -m joint_training.main --cfg
+bash scripts/joint_training/run_hydra_train.sh trainer.config.max_steps=10
+```
+
+Dataset, loader, backend, simulator, renderer, loss, model wrapper, optimizer,
+and trainer are independently selected through config groups under
+`configs/joint_training/hydra/`.
+
 The repository also contains two Blender-based synthetic-data curation pipelines. Everything required to construct the procedural example scenes is versioned here; generated images, videos, depth maps, and models are deliberately excluded from Git.
 
 ## Synthetic data curation

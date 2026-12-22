@@ -1,0 +1,15 @@
+geometry_backend: physgm
+mpm:
+  type: empm
+  particle_source: gaussians
+  max_frames: 2
+  max_particles: 256
+  grid_size: 16
+  frame_dt: 0.03333333333333333
+  sim_dt: 0.00016666666666666666
+  align_gaussians_to_observation: true
+loss:
+  trajectory: 1.0
+  chamfer: 1.0
+  dynamic_rendering: 1.0
+  dynamic_opacity: 0.1

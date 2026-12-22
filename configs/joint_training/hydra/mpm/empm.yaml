@@ -1,0 +1,43 @@
+_target_: joint_training.empm_simulator.DifferentiableMPM
+config:
+  _target_: joint_training.empm_simulator.EMPMSimulatorConfig
+  particle_source: gaussians
+  max_frames: ${rollout_frames}
+  max_particles: 256
+  grid_size: 16
+  grid_lim: 1.0
+  frame_dt: ${frame_dt}
+  sim_dt: 0.00016666666666666666
+  density: 2000.0
+  particle_volume_scale: 1.0
+  material: jelly
+  gravity: [0.0, 0.0, 0.0]
+  rpic_damping: 0.0
+  grid_v_damping_scale: 1.1
+  plastic_viscosity: 0.0
+  softening: 0.1
+  friction_angle: 25.0
+  yield_stress: null
+  hardening: null
+  xi: null
+  add_bounding_box: true
+  E_min_pa: 1000.0
+  E_max_pa: 10000000.0
+  E_log10_mean: 7.387210
+  E_log10_std: 2.456477
+  nu_mean: 0.398
+  nu_std: 0.111
+  smooth_E_bounds: true
+  controller_points_per_gripper: 768
+  align_gaussians_to_observation: true
+  covariance_epsilon: 0.000001
+  grid_usable_fraction: 0.6
+  alignment_quantile: 0.95
+  alignment_min_radius_m: 0.0001
+  alignment_scale_min: 0.01
+  alignment_scale_max: 100.0
+  nu_min: 0.01
+  nu_max: 0.49
+  opacity_selection: topk
+  adjoint_max_abs: 10000.0
+  initial_position_grad_scale: 1.0

@@ -1,0 +1,5 @@
+_target_: joint_training.loss_components.PhysicsLabelLoss
+config:
+  _target_: joint_training.loss_components.PhysicsLabelLossConfig
+  variance_floor: 0.01
+  nll_max: 100.0

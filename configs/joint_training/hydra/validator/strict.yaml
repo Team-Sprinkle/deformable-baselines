@@ -1,0 +1,23 @@
+_target_: joint_training.validation.PipelineValidator
+config:
+  _target_: joint_training.validation.PipelineValidationConfig
+  enabled: true
+  min_gaussians: 1
+  max_gaussians: 2000000
+  min_E_pa: 100.0
+  max_E_pa: 1000000000000.0
+  min_nu: -0.99
+  max_nu: 0.4999
+  max_abs_position_m: 100.0
+  min_detF: 0.0001
+  max_detF: 10000.0
+  min_render_std: 0.00000001
+  min_controller_motion_m: 0.00000001
+  min_mpm_motion_m: 0.0000000001
+  min_render_temporal_delta: 0.0000000001
+  min_controller_contact_count: 1
+  max_abs_loss: 1000000.0
+  max_gradient_norm: 10000.0
+  tensor_tolerance: 0.0001
+  require_nonzero_gradient: true
+  require_optimizer_update: true

@@ -1,0 +1,115 @@
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+
+import pytest
+import torch
+import yaml
+
+from joint_training import (
+    DifferentiableMPM,
+    EMPMSimulatorConfig,
+    PhysGMBackend,
+    PhysGMDynamicRenderer,
+    UnifiedDataLoader,
+    UnifiedDataLoaderConfig,
+)
+from joint_training.data import move_batch_to_device
+from joint_training.datasets import PreparedDeform360Dataset
+
+
+pytestmark = pytest.mark.actual_model
+
+
+@pytest.fixture(scope="module")
+def actual_context():
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is required")
+    repo = Path(os.environ.get("DEFORMABLE_REPO_ROOT", "/workspace/repo"))
+    data = Path(
+        os.environ.get(
+            "DEFORMABLE_DATA_ROOT", "/home/ubuntu/data/deformable-baselines"
+        )
+    )
+    source = Path(
+        os.environ.get(
+            "PHYSGM_SOURCE_ROOT",
+            repo / "outputs/physgm_training/source-empm",
+        )
+    )
+    checkpoint = repo / "PhysGM/checkpoints/checkpoint.pt"
+    if not source.is_dir() or not checkpoint.is_file() or not data.is_dir():
+        pytest.skip("Actual model inputs are unavailable")
+    sys.path.insert(0, str(source))
+    from easydict import EasyDict as edict
+    from model.physgm import PhysGM  # type: ignore[import-not-found]
+
+    device = torch.device("cuda:0")
+    config = edict(
+        yaml.safe_load((repo / "configs/physgm/train_a10_smoke.yaml").read_text())
+    )
+    model = PhysGM(config, device).to(device).eval()
+    state = torch.load(checkpoint, map_location="cpu", weights_only=False)
+    status = model.load_state_dict(state.get("model", state), strict=False)
+    assert not status.missing_keys
+    assert not status.unexpected_keys
+    backend = PhysGMBackend(model).to(device).eval()
+    dataset = PreparedDeform360Dataset(
+        data / "deform360_prepared_1pct",
+        num_dynamic_frames=2,
+        max_rollout_frames=2,
+        min_controller_motion_m=1e-5,
+        max_controller_object_distance_m=0.02,
+        resize=256,
+    )
+    loader = UnifiedDataLoader(
+        {"deform360": dataset},
+        {"deform360": 1},
+        UnifiedDataLoaderConfig(num_workers=0, pin_memory=False, shuffle=False),
+    )
+    batch = move_batch_to_device(next(iter(loader)), device)
+    return backend, batch
+
+
+def test_actual_physgm_is_deterministic_and_finite(actual_context) -> None:
+    backend, batch = actual_context
+    with torch.no_grad(), torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+        first = backend(batch)
+        second = backend(batch)
+    for key in ("E_mu", "E_var", "nu_mu", "nu_var", "phys_logits"):
+        assert torch.isfinite(first[key]).all()
+        torch.testing.assert_close(first[key], second[key])
+    xyz_first = first["gaussians"]["xyz"]
+    xyz_second = second["gaussians"]["xyz"]
+    assert xyz_first.shape == (1, 262144, 3)
+    assert torch.isfinite(xyz_first).all()
+    torch.testing.assert_close(xyz_first[:, :1024], xyz_second[:, :1024])
+
+
+def test_actual_empm_rollout_resets_and_renders_reasonably(actual_context) -> None:
+    backend, batch = actual_context
+    with torch.no_grad(), torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+        perception = backend(batch)
+    mpm = DifferentiableMPM(
+        EMPMSimulatorConfig(
+            max_frames=2,
+            max_particles=128,
+            grid_size=16,
+            sim_dt=1.0 / 6000.0,
+            E_max_pa=1e7,
+            smooth_E_bounds=True,
+        )
+    ).to("cuda:0")
+    first = mpm(perception, batch)
+    second = mpm(perception, batch)
+    torch.testing.assert_close(
+        first["tracked_object_points_m"], second["tracked_object_points_m"]
+    )
+    torch.testing.assert_close(first["object_points_m"], second["object_points_m"])
+    rendered = PhysGMDynamicRenderer()(perception, first, batch)
+    assert rendered.shape[:3] == (1, 2, 4)
+    assert torch.isfinite(rendered).all()
+    assert 0.0 <= rendered.min() <= rendered.max() <= 1.0
+    assert (rendered[:, 1] - rendered[:, 0]).abs().mean() > 0

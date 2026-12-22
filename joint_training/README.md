@@ -1,0 +1,204 @@
+# Unified dynamic model
+
+The training stack is split into four independent class layers:
+
+```text
+joint_training/data/*       Dataset classes and UnifiedDataset
+joint_training/dataloader.py UnifiedDataLoader
+joint_training/model_wrapper.py UnifiedModelWrapper
+joint_training/losses.py    UnifiedTrainingLoss
+```
+
+The model wrapper only orchestrates modules. Dataset discovery/collation,
+simulation/rendering, and loss definitions do not live in the wrapper. Legacy
+names (`UnifiedDynamicModel`, `PostMPMLossRouter`, and the functional loader
+factory) remain as aliases during migration.
+
+## Hydra composition
+
+Like `self_play_drone`, joint training uses Hydra's Compose API rather than
+`@hydra.main`, so torchrun arguments and the process working directory remain
+under application control. `joint_training/engine.py` centralizes
+`compose_cfg()` and `ModuleFactory`; leaf modules use trusted `_target_`
+configs while runtime dependencies are passed explicitly.
+
+```text
+joint_training.main
+  -> compose_cfg
+  -> ModuleFactory.create_training_components
+  -> Dataset classes -> UnifiedDataLoader
+  -> perception backend -> DifferentiableMPM -> renderer -> UnifiedTrainingLoss
+  -> UnifiedModelWrapper -> optimizer -> UnifiedTrainer
+```
+
+Inspect or override the graph:
+
+```bash
+python -m joint_training.main --cfg
+python -m joint_training.main backend=physgm trainer.config.max_steps=10
+python -m joint_training.main backend=splatt3r  # adapter source still required
+```
+
+On the A10 node, use `scripts/joint_training/run_hydra_train.sh`. Resolved
+Hydra config is saved in every trainable-delta checkpoint for reproducibility.
+
+## Per-step validation
+
+`PipelineValidator` runs at every module boundary and optimizer step. It checks
+real batch ranges, Gaussian count and physics variances, MPM trajectory bounds,
+E/nu, det(F), covariance PSD, RGBA range and temporal change, scalar losses,
+all trainable gradients, and an actual parameter update. Stage metrics are
+included in every trainer JSON log line. The strict validator is selected by
+the Hydra `validator=strict` config group.
+
+Actual downloaded data has a separate pytest integration marker:
+
+```bash
+DEFORMABLE_DATA_ROOT=/home/ubuntu/data/deformable-baselines \
+  pytest -m actual_data tests/integration/test_actual_unified_data.py
+```
+
+It loads three real samples from each of PhysAssets, EMPM, and prepared
+Deform360, iterates nine homogeneous batches, checks source supervision, camera
+and image contracts, and requires moving/aligned Deform360 windows. Machines
+without the external datasets skip these tests rather than fabricating inputs.
+
+Wrapper-specific unit tests additionally cover exact module call order,
+label-only MPM/renderer skipping, inference without loss, geometry/physics/frozen
+gradient routing, repeated-forward state isolation, state-dict roundtrip, and
+invalid MPM output rejection. The A10 trainer logs allocated/reserved/peak GPU
+memory every step; a three-step real run stabilized near 3.05 GiB allocated and
+3.68 GiB reserved rather than growing each step.
+
+Released-model integration tests use a separate `actual_model` marker and the
+PhysGM/EMPM Docker image:
+
+```bash
+bash scripts/joint_training/run_actual_model_tests.sh
+```
+
+They load the released checkpoint, require exact key compatibility, verify
+finite and deterministic PhysGM Gaussian/physics outputs, repeat EMPM rollouts
+to detect retained state, and render the repeated deformed Gaussian sequence.
+
+## Loss composition
+
+`UnifiedTrainingLoss` contains no task-specific formula. Hydra injects four
+independent component modules:
+
+- `TrackedTrajectoryLoss`
+- `ChamferTrajectoryLoss`
+- `DynamicRenderingLoss` (RGB and opacity)
+- `PhysicsLabelLoss` (material, E, and nu)
+
+Each component returns named scalar tensors; the unified loss only checks for
+duplicate names and applies configured weights. This makes loss ablations and
+future RL reward/objective modules independently swappable.
+
+Each loss is also its own Hydra config group:
+
+```text
+trajectory_loss/tracked.yaml
+chamfer_loss/symmetric.yaml
+rendering_loss/mse_opacity.yaml
+physics_loss/labels.yaml
+loss_weights/joint.yaml
+loss/unified.yaml
+```
+
+The root defaults package these configs under `loss.components.*`; no component
+class is hard-coded by the unified loss.
+
+## Configuration authority
+
+Experiment policy is owned by Hydra rather than module literals. The root
+config shares image size, rollout length, frame dt, camera clipping planes, and
+render background through interpolation. Module configs own dataset sampling,
+MPM material/discretization/alignment/contact/adjoint settings, renderer mode,
+loss definitions and stabilization, optimizer settings, head-specific clipping,
+and runtime validation thresholds. Constants left in Warp kernels are numerical
+scheme or constitutive-model definitions, not experiment choices.
+
+`UnifiedModelWrapper` is the target architecture. It always applies trajectory
+and image losses to outputs produced after `DifferentiableMPM`:
+
+```text
+unified batch
+  -> configurable geometry backend (PhysGM or Splatt3R)
+  -> common Gaussian + material/E/nu contract
+  -> differentiable MPM
+  -> optional dynamic Gaussian renderer
+  -> trajectory loss + dynamic rendering loss
+```
+
+Select the geometry implementation with `geometry_backend: physgm` or
+`geometry_backend: splatt3r`; reference configs live in
+`configs/joint_training/model_*.yaml`. `PhysGMBackend` adapts the released
+model. `Splatt3RBackend` accepts an injected Splatt3R module returning
+`gaussians` and `global_features`, then attaches `CommonPhysicsHead`.
+
+`UnifiedTrainingLoss` rejects active trajectory or dynamic-rendering supervision
+when no MPM output exists. This prevents accidentally substituting the
+released PhysGM static reconstruction loss for the requested post-MPM loss.
+
+The repository does not yet vendor Splatt3R. Its native forward returns two
+per-view prediction dictionaries and hides decoder features, so a checkout-
+specific input/output shim is still required before loading its checkpoint.
+
+The EMPM differentiable Warp core is vendored in `joint_training/empm_mpm` and
+connected by `EMPMDifferentiableSimulator`. The initial integration supports:
+
+- tracked Deform360 points for isolating E/nu trajectory gradients;
+- opacity-selected PhysGM Gaussians for post-MPM Chamfer and rendering losses;
+- Deform360 controller taxel trajectories as moving cuboid boundaries;
+- gradients to the PhysGM physics and Gaussian heads.
+
+`DualPathEMPMSimulator` runs both tracked points and predicted Gaussians. The
+tracked path supplies correspondence-aware displacement loss; the Gaussian
+path supplies Chamfer and dynamic-rendering losses. Both paths share the same
+predicted E/nu and controller trajectory, so their gradients combine in one
+backward pass.
+
+`PhysGMDynamicRenderer` consumes deformed Gaussians already produced by MPM.
+`DifferentiableMPM` returns per-frame deformation gradients and internally
+applies `Sigma_t = F Sigma_0 F^T`; rendering gradients for both position and
+deformation are seeded back into the Warp tape.
+
+Actual A10 smoke commands:
+
+```bash
+# E/nu -> EMPM -> tracked trajectory loss
+PHYSGM_GPU=0 bash scripts/physgm/run_physgm_empm_smoke.sh
+
+# 3DGS + E/nu -> EMPM -> Chamfer + dynamic rendering loss
+PHYSGM_GPU=0 PHYSGM_EMPM_DYNAMIC=1 \
+  bash scripts/physgm/run_physgm_empm_smoke.sh
+```
+
+## Earlier static wrapper
+
+`UnifiedPhysGMModel` is the training-facing model. It owns the upstream PhysGM
+module and accepts the complete unified batch rather than only PhysGM tensors.
+
+```text
+unified batch
+  -> PhysGM: Gaussians, material, E, nu, target-view renderings
+  -> optional simulator: predicted object trajectory
+  -> loss router: rendering / physics-label / trajectory supervision
+```
+
+The wrapper withholds `test_images` from PhysGM. PhysGM still renders target
+views from `test_intr` and `test_c2ws`, but its original unconditional physics
+losses cannot train on placeholder labels. `UnifiedLossRouter` computes losses
+using `supervision.has_rendering` and `supervision.has_physics_label`.
+
+An EMPM/MPM module can be attached through `simulator`. It receives both the
+PhysGM output and the complete unified batch, including metric transforms,
+controller trajectories, and object trajectories. Trajectory loss routing is
+the next implementation stage.
+
+Run the actual A10G integration smoke with:
+
+```bash
+PHYSGM_GPU=0 bash scripts/physgm/run_unified_wrapper_smoke.sh
+```

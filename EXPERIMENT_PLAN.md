@@ -25,8 +25,8 @@
 - EMPM released experiment dataset
   - 7 released ZIP sequences, approximately 1.79 GB compressed in total
   - multi-view RGB-D videos with camera intrinsics and calibration
-  - MPM control-input velocities derived from the reconstructions
-  - reconstructed 3D point clouds and tracked 3D point trajectories used for the optimization loss
+  - the released ZIPs contain raw RGB-D and calibration, not ready-made trajectory targets
+  - EMPM preprocessing must derive object/controller masks, MPM control-input velocities, reconstructed 3D point clouds and tracked 3D trajectories
 - [Deform360](https://huggingface.co/datasets/brownu/deform360) real-world visuotactile dataset
   - current public Hugging Face snapshot: approximately 215.9 GB (201.1 GiB) hosted storage
   - 198 deformable objects across 13 categories
@@ -35,6 +35,7 @@
   - approximately 23.3 million frames and 215.7 cumulative multi-view hours
   - bimanual tactile grippers with four 16×32 tactile sensor streams
   - paper totals describe the full collection; the public snapshot may be released in stages
+  - the raw snapshot requires the released alignment and annotation stages before trajectory/control-point supervision is available
 
 ## 4. 범위
 
@@ -78,6 +79,7 @@ flowchart LR
 1. **기존 codebase의 I/O를 연결한다.**
    - PhysGM의 Gaussian·`E`·`ν` output과 EMPM의 point trajectory·controller input 형식을 확인한다.
    - 두 submodule은 수정하지 않고 adapter와 joint trainer를 밖에 둔다.
+   - `geometry_backend: physgm | splatt3r` 설정으로 geometry backbone과 Gaussian head를 교체할 수 있게 한다.
 
 2. **좌표계와 particle input을 맞춘다.**
    - PhysGM Gaussian means와 EMPM tracked/controller points를 같은 metric coordinate로 변환한다.
@@ -88,7 +90,7 @@ flowchart LR
    - predicted point trajectory와 observed tracked trajectory를 비교한다.
 
 4. **두 loss를 결합한다.**
-   - `L_img`: PhysGM의 기존 RGB MSE, LPIPS, opacity loss.
+   - `L_img`: MPM 이후 deformed 3DGS를 렌더링한 RGB MSE, LPIPS, opacity loss. 기존 static PhysGM rendering loss와 구분한다.
    - `L_traj`: EMPM의 Chamfer + tracked-point loss.
    - `L_total = L_img + λ_traj L_traj`로 physics head부터 학습하고, 필요할 때만 Gaussian head와 Transformer를 unfreeze한다.
 
