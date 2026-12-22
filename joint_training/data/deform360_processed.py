@@ -124,6 +124,46 @@ def _extract_camera_inputs(
         )
 
 
+def _extract_aligned_masks(
+    archive_path: Path,
+    output_dir: Path,
+    camera_names: Sequence[str],
+    start_frame: int,
+    end_frame: int,
+) -> None:
+    try:
+        import h5py
+    except ImportError as exc:
+        raise ImportError("Preparing Deform360 masks requires h5py") from exc
+    expected = {
+        PurePosixPath(camera) / "mask_refined.h5" for camera in camera_names
+    }
+    found: set[PurePosixPath] = set()
+    with tarfile.open(archive_path, "r") as archive:
+        for member in archive:
+            name = _safe_member_name(member)
+            if name not in expected:
+                continue
+            source = archive.extractfile(member)
+            if source is None:
+                raise ValueError(f"Cannot read {name} from {archive_path}")
+            payload = io.BytesIO(source.read())
+            destination = output_dir.joinpath(*name.parts)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            with h5py.File(payload, "r") as input_file:
+                masks = np.asarray(input_file["data"][start_frame : end_frame + 1])
+            with h5py.File(destination, "w") as output_file:
+                output_file.create_dataset(
+                    "data", data=masks, compression="gzip", compression_opts=1
+                )
+            found.add(name)
+    missing = sorted(str(name) for name in expected - found)
+    if missing:
+        raise FileNotFoundError(
+            f"Camera archive {archive_path} is missing refined masks: {missing[:8]}"
+        )
+
+
 def _read_point_cloud_window(
     archive_path: Path,
     start_frame: int,
@@ -266,6 +306,13 @@ def prepare_processed_episode(
     try:
         _extract_camera_inputs(
             source_episode / "cameras.tar", temporary, camera_names
+        )
+        _extract_aligned_masks(
+            source_episode / "cameras.tar",
+            temporary,
+            camera_names,
+            start_frame,
+            end_frame,
         )
         _atomic_save_camera_dict(temporary / "undistorted_intrinsics.npy", intrinsics)
         _atomic_save_camera_dict(temporary / "extrinsics.npy", extrinsics)

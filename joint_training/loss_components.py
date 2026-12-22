@@ -114,6 +114,8 @@ class ChamferTrajectoryLoss(nn.Module):
 @dataclass(frozen=True)
 class DynamicRenderingLossConfig:
     background_rgb: tuple[float, float, float] = (1.0, 1.0, 1.0)
+    use_object_mask: bool = True
+    mask_epsilon: float = 1e-6
 
 
 class DynamicRenderingLoss(nn.Module):
@@ -142,7 +144,11 @@ class DynamicRenderingLoss(nn.Module):
                 f"Dynamic rendering shape mismatch: {rendered.shape} vs {target.shape}"
             )
         target_rgb = target[..., :3, :, :]
-        target_alpha = target[..., 3:4, :, :]
+        provided_mask = batch.get("dynamic", {}).get("masks")
+        if self.config.use_object_mask and isinstance(provided_mask, torch.Tensor):
+            target_alpha = provided_mask.to(rendered.device, rendered.dtype)
+        else:
+            target_alpha = target[..., 3:4, :, :]
         background = torch.tensor(
             self.config.background_rgb,
             device=target.device,
@@ -151,9 +157,73 @@ class DynamicRenderingLoss(nn.Module):
         target_rgb = target_rgb * target_alpha + (1.0 - target_alpha) * background
         pred_rgb = rendered[..., :3, :, :]
         pred_alpha = rendered[..., 3:4, :, :]
+        rgb_error = (pred_rgb - target_rgb).square()
+        if self.config.use_object_mask and isinstance(provided_mask, torch.Tensor):
+            denominator = target_alpha.sum() * pred_rgb.shape[-3]
+            rgb_loss = (rgb_error * target_alpha).sum() / denominator.clamp_min(
+                self.config.mask_epsilon
+            )
+            opacity_loss = (pred_alpha - target_alpha).square().mean()
+        else:
+            rgb_loss = rgb_error.mean()
+            # RGB-only sources have synthetic alpha=1; do not supervise opacity.
+            opacity_loss = zero
         return {
-            "dynamic_rendering_loss": (pred_rgb - target_rgb).square().mean(),
-            "dynamic_opacity_loss": (pred_alpha - target_alpha).square().mean(),
+            "dynamic_rendering_loss": rgb_loss,
+            "dynamic_opacity_loss": opacity_loss,
+        }
+
+
+@dataclass(frozen=True)
+class DynamicLPIPSLossConfig:
+    enabled: bool = False
+    net: str = "vgg"
+    background_rgb: tuple[float, float, float] = (1.0, 1.0, 1.0)
+
+
+class DynamicLPIPSLoss(nn.Module):
+    """LPIPS on masked, post-MPM RGB sequences."""
+
+    def __init__(self, config: DynamicLPIPSLossConfig | None = None):
+        super().__init__()
+        self.config = config or DynamicLPIPSLossConfig()
+        self.metric = None
+        if self.config.enabled:
+            try:
+                from kiui.lpips import LPIPS
+            except ImportError as exc:
+                raise ImportError("Dynamic LPIPS requires kiui") from exc
+            self.metric = LPIPS(net=self.config.net).eval()
+            self.metric.requires_grad_(False)
+
+    def forward(self, backend_output, mpm_output, batch):
+        zero = _zero(backend_output)
+        target = batch.get("dynamic", {}).get("images")
+        if not self.config.enabled or not isinstance(target, torch.Tensor):
+            return {"dynamic_lpips_loss": zero}
+        if mpm_output is None or not isinstance(
+            mpm_output.get("renderings"), torch.Tensor
+        ):
+            raise RuntimeError("Dynamic LPIPS requires rendered MPM output")
+        rendered = mpm_output["renderings"]
+        target = target.to(rendered.device)
+        mask = batch.get("dynamic", {}).get("masks")
+        if isinstance(mask, torch.Tensor):
+            mask = mask.to(rendered.device, rendered.dtype)
+            background = torch.tensor(
+                self.config.background_rgb,
+                device=rendered.device,
+                dtype=rendered.dtype,
+            ).view(1, 1, 1, 3, 1, 1)
+            predicted_rgb = rendered[..., :3, :, :] * mask + background * (1 - mask)
+            target_rgb = target[..., :3, :, :] * mask + background * (1 - mask)
+        else:
+            predicted_rgb = rendered[..., :3, :, :]
+            target_rgb = target[..., :3, :, :]
+        predicted_rgb = predicted_rgb.flatten(0, 2) * 2.0 - 1.0
+        target_rgb = target_rgb.flatten(0, 2) * 2.0 - 1.0
+        return {
+            "dynamic_lpips_loss": self.metric(predicted_rgb, target_rgb).mean()
         }
 
 

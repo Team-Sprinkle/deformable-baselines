@@ -9,6 +9,8 @@ from torch import nn
 from joint_training.loss_components import (
     ChamferTrajectoryLoss,
     DynamicRenderingLoss,
+    DynamicLPIPSLoss,
+    DynamicLPIPSLossConfig,
     PhysicsLabelLoss,
     TrackedTrajectoryLoss,
 )
@@ -70,6 +72,40 @@ def test_dynamic_rendering_component() -> None:
     )
     assert losses["dynamic_rendering_loss"].item() == 0.0
     assert losses["dynamic_opacity_loss"].item() == 0.0
+
+
+def test_masked_rendering_ignores_background_rgb_and_supervises_opacity() -> None:
+    batch = _trajectory_batch()
+    target = torch.zeros(1, 2, 1, 4, 4, 4)
+    target[..., 3:4, :, :] = 1.0  # synthetic image alpha must be ignored
+    mask = torch.zeros(1, 2, 1, 1, 4, 4)
+    mask[..., 1:3, 1:3] = 1.0
+    batch["dynamic"] = {"images": target, "masks": mask}
+    rendered = torch.ones_like(target)
+    rendered[..., :3, 1:3, 1:3] = 0.0
+    rendered[..., 3:4, :, :] = mask
+    losses = DynamicRenderingLoss()(
+        _backend(), {"renderings": rendered}, batch
+    )
+    assert losses["dynamic_rendering_loss"].item() == 0.0
+    assert losses["dynamic_opacity_loss"].item() == 0.0
+
+
+def test_rgb_only_rendering_does_not_invent_opacity_target() -> None:
+    batch = _trajectory_batch()
+    target = torch.zeros(1, 2, 1, 4, 4, 4)
+    batch["dynamic"] = {"images": target}
+    rendered = torch.ones_like(target)
+    losses = DynamicRenderingLoss()(
+        _backend(), {"renderings": rendered}, batch
+    )
+    assert losses["dynamic_opacity_loss"].item() == 0.0
+
+
+def test_disabled_lpips_component_is_zero_without_weights() -> None:
+    loss = DynamicLPIPSLoss(DynamicLPIPSLossConfig(enabled=False))
+    value = loss(_backend(), None, {})["dynamic_lpips_loss"]
+    assert value.item() == 0.0
 
 
 def test_physics_label_component_masks_labels() -> None:

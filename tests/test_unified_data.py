@@ -29,7 +29,7 @@ from joint_training.data import (
     validate_unified_sample,
     write_physassets_data_list,
 )
-from joint_training.data.common import ImageTransformConfig
+from joint_training.data.common import ImageTransformConfig, prepare_mask_arrays
 from joint_training.data.common import load_rollout
 from joint_training.data.deform360_processed import parse_metric_camera_file
 
@@ -58,6 +58,14 @@ def _write_rgba(path: Path, value: int, *, width: int = 48, height: int = 40) ->
 def _write_rgb(path: Path, value: int, *, width: int = 48, height: int = 40) -> None:
     array = np.full((height, width, 3), value, dtype=np.uint8)
     Image.fromarray(array, mode="RGB").save(path)
+
+
+def test_mask_transform_is_binary_and_matches_image_shape() -> None:
+    mask = np.zeros((40, 48), dtype=np.uint8)
+    mask[10:30, 15:35] = 1
+    transformed = prepare_mask_arrays([mask, mask], IMAGE_CONFIG)
+    assert transformed.shape == (2, 1, 32, 32)
+    assert set(torch.unique(transformed).tolist()) <= {0.0, 1.0}
 
 
 def _physassets_fixture(root: Path) -> Path:

@@ -16,6 +16,7 @@ from .common import (
     load_rollout,
     make_sample,
     prepare_image_arrays,
+    prepare_mask_arrays,
     physics_targets,
     select_views,
 )
@@ -41,6 +42,7 @@ class Deform360DatasetConfig:
     dynamic_frame_stride: int = 1
     select_motion_window: bool = False
     max_controller_object_distance_m: float | None = None
+    include_dynamic_masks: bool = False
     seed: int = 0
     image: ImageTransformConfig = field(default_factory=ImageTransformConfig)
 
@@ -274,24 +276,48 @@ class Deform360Dataset(Dataset):
             intrinsics = []
             c2ws_metric = []
             timestamps = []
-            for dynamic_index in frame_indices:
-                frame = episode[dynamic_index]
-                frame_images, frame_intrinsics = prepare_image_arrays(
-                    [frame["images"][i] for i in camera_indices],
-                    [frame["intrinsics"][i] for i in camera_indices],
-                    self.config.image,
-                )
-                images.append(frame_images)
-                intrinsics.append(frame_intrinsics)
-                c2ws_metric.append(
-                    torch.from_numpy(
-                        np.asarray(frame["extrinsics"], dtype=np.float64)[camera_indices]
-                    ).float()
-                )
-                timestamps.append(int(frame.get("timestamp_us", dynamic_index)))
+            masks = []
+            mask_files = []
+            if self.config.include_dynamic_masks:
+                try:
+                    import h5py
+                except ImportError as exc:
+                    raise ImportError("Dynamic Deform360 masks require h5py") from exc
+                mask_files = [
+                    h5py.File(
+                        episode_dir / episode.cameras[i] / "mask_refined.h5", "r"
+                    )
+                    for i in camera_indices
+                ]
+            try:
+                for dynamic_index in frame_indices:
+                    frame = episode[dynamic_index]
+                    frame_images, frame_intrinsics = prepare_image_arrays(
+                        [frame["images"][i] for i in camera_indices],
+                        [frame["intrinsics"][i] for i in camera_indices],
+                        self.config.image,
+                    )
+                    images.append(frame_images)
+                    intrinsics.append(frame_intrinsics)
+                    c2ws_metric.append(
+                        torch.from_numpy(
+                            np.asarray(frame["extrinsics"], dtype=np.float64)[camera_indices]
+                        ).float()
+                    )
+                    timestamps.append(int(frame.get("timestamp_us", dynamic_index)))
+                    if mask_files:
+                        masks.append(
+                            prepare_mask_arrays(
+                                [mask_file["data"][dynamic_index] for mask_file in mask_files],
+                                self.config.image,
+                            )
+                        )
+            finally:
+                for mask_file in mask_files:
+                    mask_file.close()
         metric = torch.stack(c2ws_metric)
         model = world_to_model.view(1, 1, 4, 4) @ metric
-        return {
+        result = {
             "images": torch.stack(images),
             "intr": torch.stack(intrinsics),
             "c2ws": model,
@@ -299,6 +325,9 @@ class Deform360Dataset(Dataset):
             "frame_indices": torch.tensor(frame_indices, dtype=torch.long),
             "timestamps_us": torch.tensor(timestamps, dtype=torch.long),
         }
+        if masks:
+            result["masks"] = torch.stack(masks)
+        return result
 def _official_episode_loader(episode_dir: Path) -> Any:
     try:
         from deform360 import MultiViewDataset

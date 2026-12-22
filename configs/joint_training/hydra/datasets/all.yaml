@@ -29,6 +29,7 @@ deform360:
   square_crop: true
   patch_size: 16
   select_motion_window: true
+  include_dynamic_masks: true
   min_controller_motion_m: 0.00001
   max_controller_object_distance_m: 0.02
   resize: ${image_size}

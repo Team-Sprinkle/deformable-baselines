@@ -42,6 +42,18 @@ python -m joint_training.main backend=splatt3r  # adapter source still required
 On the A10 node, use `scripts/joint_training/run_hydra_train.sh`. Resolved
 Hydra config is saved in every trainable-delta checkpoint for reproducibility.
 
+Run the complete integration ladder with one command:
+
+```bash
+bash scripts/joint_training/run_integration_tests.sh
+```
+
+It runs unit tests, actual-data pytest, actual-model Docker pytest, and strict
+three-step Hydra training. Logs and checkpoints are grouped under a timestamped
+`outputs/integration/` directory. Individual stages can be disabled with
+`RUN_UNIT_TESTS=0`, `RUN_ACTUAL_DATA_TESTS=0`, `RUN_ACTUAL_MODEL_TESTS=0`, or
+`RUN_TRAINING_INTEGRATION=0`; change steps with `INTEGRATION_TRAIN_STEPS`.
+
 ## Per-step validation
 
 `PipelineValidator` runs at every module boundary and optimizer step. It checks
@@ -101,6 +113,7 @@ Each loss is also its own Hydra config group:
 trajectory_loss/tracked.yaml
 chamfer_loss/symmetric.yaml
 rendering_loss/mse_opacity.yaml
+perceptual_loss/lpips.yaml
 physics_loss/labels.yaml
 loss_weights/joint.yaml
 loss/unified.yaml
@@ -108,6 +121,11 @@ loss/unified.yaml
 
 The root defaults package these configs under `loss.components.*`; no component
 class is hard-coded by the unified loss.
+
+Deform360 preparation now slices `mask_refined.h5` to the same hosted frame
+window as RGB and trajectories. Dynamic RGB MSE is object-mask normalized,
+opacity uses the real mask, and LPIPS is an independent component. Prefetch its
+offline VGG weights once with `scripts/joint_training/prefetch_lpips.sh`.
 
 ## Configuration authority
 

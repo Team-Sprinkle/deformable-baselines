@@ -10,6 +10,7 @@ deform360:
   target_has_input: true
   square_crop: true
   patch_size: 16
+  include_dynamic_masks: true
   select_motion_window: true
   min_controller_motion_m: 0.00001
   max_controller_object_distance_m: 0.02

@@ -98,6 +98,8 @@ def test_actual_nine_samples_pass_unified_loader_contract() -> None:
     assert not empm["supervision"]["has_trajectory"].item()
     assert deform360["supervision"]["has_trajectory"].item()
     assert deform360["dynamic"]["images"].shape[:3] == (1, 2, 4)
+    assert deform360["dynamic"]["masks"].shape[:4] == (1, 2, 4, 1)
+    assert 0.0 < deform360["dynamic"]["masks"].mean() < 1.0
 
 
 def test_actual_deform360_windows_contain_motion_and_aligned_frames() -> None:

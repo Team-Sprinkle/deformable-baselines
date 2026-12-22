@@ -99,6 +99,7 @@ class PreparedDeform360Dataset(Deform360Dataset):
         target_has_input: bool = True,
         square_crop: bool = True,
         patch_size: int = 16,
+        include_dynamic_masks: bool = True,
         resize: int = 256,
         seed: int = 0,
     ):
@@ -130,6 +131,7 @@ class PreparedDeform360Dataset(Deform360Dataset):
                 max_rollout_frames=max_rollout_frames,
                 select_motion_window=select_motion_window,
                 max_controller_object_distance_m=max_controller_object_distance_m,
+                include_dynamic_masks=include_dynamic_masks,
                 seed=seed,
                 image=ImageTransformConfig(
                     resize_height=resize,

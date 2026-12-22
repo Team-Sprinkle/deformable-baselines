@@ -2,3 +2,5 @@ _target_: joint_training.loss_components.DynamicRenderingLoss
 config:
   _target_: joint_training.loss_components.DynamicRenderingLossConfig
   background_rgb: ${render_background_rgb}
+  use_object_mask: true
+  mask_epsilon: 0.000001

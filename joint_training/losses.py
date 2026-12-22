@@ -11,6 +11,7 @@ from torch import nn
 from .loss_components import (
     ChamferTrajectoryLoss,
     DynamicRenderingLoss,
+    DynamicLPIPSLoss,
     PhysicsLabelLoss,
     TrackedTrajectoryLoss,
 )
@@ -22,6 +23,7 @@ class PostMPMLossWeights:
     chamfer: float = 0.0
     dynamic_rendering: float = 1.0
     dynamic_opacity: float = 0.1
+    dynamic_lpips: float = 0.1
     material: float = 0.1
     youngs_modulus: float = 0.01
     poisson_ratio: float = 0.01
@@ -32,6 +34,7 @@ class PostMPMLossWeights:
             "chamfer_loss": self.chamfer,
             "dynamic_rendering_loss": self.dynamic_rendering,
             "dynamic_opacity_loss": self.dynamic_opacity,
+            "dynamic_lpips_loss": self.dynamic_lpips,
             "material_loss": self.material,
             "E_loss": self.youngs_modulus,
             "nu_loss": self.poisson_ratio,
@@ -55,6 +58,7 @@ class UnifiedTrainingLoss(nn.Module):
                 "trajectory": TrackedTrajectoryLoss(),
                 "chamfer": ChamferTrajectoryLoss(),
                 "rendering": DynamicRenderingLoss(),
+                "perceptual": DynamicLPIPSLoss(),
                 "physics": PhysicsLabelLoss(),
             }
         modules = {str(name): module for name, module in components.items()}

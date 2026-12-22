@@ -18,6 +18,11 @@ from joint_training import (
 )
 from joint_training.data import move_batch_to_device
 from joint_training.datasets import PreparedDeform360Dataset
+from joint_training.loss_components import (
+    ChamferTrajectoryLoss,
+    DynamicRenderingLoss,
+    TrackedTrajectoryLoss,
+)
 
 
 pytestmark = pytest.mark.actual_model
@@ -109,7 +114,23 @@ def test_actual_empm_rollout_resets_and_renders_reasonably(actual_context) -> No
     )
     torch.testing.assert_close(first["object_points_m"], second["object_points_m"])
     rendered = PhysGMDynamicRenderer()(perception, first, batch)
+    first["renderings"] = rendered
     assert rendered.shape[:3] == (1, 2, 4)
     assert torch.isfinite(rendered).all()
     assert 0.0 <= rendered.min() <= rendered.max() <= 1.0
     assert (rendered[:, 1] - rendered[:, 0]).abs().mean() > 0
+    masks = batch["dynamic"]["masks"]
+    assert masks.shape[:4] == (1, 2, 4, 1)
+    assert 0.0 < masks.mean() < 1.0
+    losses = {}
+    for module in (
+        TrackedTrajectoryLoss(),
+        ChamferTrajectoryLoss(),
+        DynamicRenderingLoss(),
+    ):
+        losses.update(module(perception, first, batch))
+    assert all(torch.isfinite(value) and value >= 0 for value in losses.values())
+    assert losses["trajectory_loss"] > 0
+    assert losses["chamfer_loss"] > 0
+    assert losses["dynamic_rendering_loss"] > 0
+    assert 0 <= losses["dynamic_opacity_loss"] < 1

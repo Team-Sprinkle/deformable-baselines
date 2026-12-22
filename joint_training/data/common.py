@@ -259,6 +259,41 @@ def prepare_image_arrays(
     return torch.stack(output_images), torch.stack(output_intrinsics)
 
 
+def prepare_mask_arrays(
+    masks: Sequence[np.ndarray], config: ImageTransformConfig
+) -> torch.Tensor:
+    """Apply the image resize/crop contract to binary masks."""
+
+    config.validate()
+    output = []
+    for mask_array in masks:
+        array = np.asarray(mask_array)
+        if array.ndim != 2:
+            raise ValueError(f"Expected 2D mask, got {array.shape}")
+        original_height, original_width = array.shape
+        resize_height = _rounded_size(config.resize_height, config.patch_size)
+        resize_width = config.resize_width
+        if resize_width is None:
+            resize_width = int(
+                round(resize_height * original_width / original_height)
+            )
+        resize_width = _rounded_size(resize_width, config.patch_size)
+        mask = Image.fromarray((array > 0).astype(np.uint8) * 255)
+        mask = mask.resize((resize_width, resize_height), Image.Resampling.NEAREST)
+        if config.square_crop:
+            side = min(resize_height, resize_width)
+            crop_top = (resize_height - side) // 2
+            crop_left = (resize_width - side) // 2
+            mask = mask.crop(
+                (crop_left, crop_top, crop_left + side, crop_top + side)
+            )
+        tensor = torch.from_numpy(
+            (np.asarray(mask, dtype=np.uint8) > 0).astype(np.float32)
+        ).unsqueeze(0)
+        output.append(tensor)
+    return torch.stack(output)
+
+
 def canonicalize_cameras(
     input_c2ws_metric: torch.Tensor,
     target_c2ws_metric: torch.Tensor,

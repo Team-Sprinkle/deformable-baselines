@@ -18,6 +18,7 @@ from .losses import UnifiedTrainingLoss
 from .loss_components import (
     ChamferTrajectoryLoss,
     DynamicRenderingLoss,
+    DynamicLPIPSLoss,
     PhysicsLabelLoss,
     TrackedTrajectoryLoss,
 )
@@ -54,6 +55,7 @@ __all__ = [
     "UnifiedModelWrapper",
     "UnifiedTrainingLoss",
     "DynamicRenderingLoss",
+    "DynamicLPIPSLoss",
     "UnifiedLossRouter",
     "UnifiedLossWeights",
     "UnifiedPhysGMModel",

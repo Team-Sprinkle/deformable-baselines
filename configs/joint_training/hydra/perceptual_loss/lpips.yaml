@@ -1,0 +1,6 @@
+_target_: joint_training.loss_components.DynamicLPIPSLoss
+config:
+  _target_: joint_training.loss_components.DynamicLPIPSLossConfig
+  enabled: true
+  net: vgg
+  background_rgb: ${render_background_rgb}
