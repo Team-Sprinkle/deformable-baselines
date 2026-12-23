@@ -30,6 +30,11 @@ class UnifiedTrainerConfig:
         ".nu_token_decoder.",
     )
     gaussian_parameter_tokens: tuple[str, ...] = (".dpt_head.",)
+    deterministic: bool = False
+    deterministic_warn_only: bool = True
+    overfit_target_loss: float | None = None
+    expected_overfit_samples: int | None = None
+    require_overfit_target: bool = False
 
 
 class UnifiedTrainer:
@@ -48,6 +53,13 @@ class UnifiedTrainer:
         self.config = config
         self.device = torch.device(config.device)
         self.model.to(self.device)
+        if config.deterministic:
+            torch.use_deterministic_algorithms(
+                True, warn_only=config.deterministic_warn_only
+            )
+            if torch.backends.cudnn.is_available():
+                torch.backends.cudnn.benchmark = False
+                torch.backends.cudnn.deterministic = True
 
     def fit(self, resolved_config: Any | None = None) -> list[dict[str, float]]:
         self.model.train()
@@ -56,6 +68,7 @@ class UnifiedTrainer:
         iterator = iter(self.dataloader)
         epoch = 0
         metrics = []
+        sample_last_losses: dict[str, float] = {}
         amp_dtype = torch.bfloat16 if self.config.amp_dtype == "bf16" else torch.float16
         for step in range(1, self.config.max_steps + 1):
             try:
@@ -79,7 +92,12 @@ class UnifiedTrainer:
                 dtype=amp_dtype,
                 enabled=self.config.use_amp and self.device.type == "cuda",
             ):
-                output = self.model(batch)
+                try:
+                    output = self.model(batch)
+                except RuntimeError as exc:
+                    raise RuntimeError(
+                        f"{exc}; sample_id={batch.get('sample_id')}"
+                    ) from exc
                 loss = output["loss"]["total_loss"]
             if not torch.isfinite(loss):
                 raise RuntimeError(f"Non-finite loss at step {step}: {loss}")
@@ -165,10 +183,34 @@ class UnifiedTrainer:
                     item[f"validation/{stage}/{name}"] = float(value)
             item.update(validation_metrics)
             metrics.append(item)
+            sample_ids = batch.get("sample_id", [])
+            if isinstance(sample_ids, list) and len(sample_ids) == 1:
+                sample_last_losses[str(sample_ids[0])] = float(loss.detach())
             print(json.dumps(item, sort_keys=True), flush=True)
             if step % self.config.checkpoint_every == 0:
                 self.save_checkpoint(output_dir / f"checkpoint_{step:06d}.pt", step, resolved_config)
         self.save_checkpoint(output_dir / "last.pt", self.config.max_steps, resolved_config)
+        if self.config.overfit_target_loss is not None:
+            summary = {
+                "target_loss": self.config.overfit_target_loss,
+                "sample_count": len(sample_last_losses),
+                "sample_last_losses": sample_last_losses,
+                "max_sample_loss": max(sample_last_losses.values(), default=float("inf")),
+            }
+            summary["target_reached"] = (
+                summary["max_sample_loss"] <= self.config.overfit_target_loss
+                and (
+                    self.config.expected_overfit_samples is None
+                    or len(sample_last_losses)
+                    == self.config.expected_overfit_samples
+                )
+            )
+            (output_dir / "overfit_metrics.json").write_text(
+                json.dumps(summary, indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+            if self.config.require_overfit_target and not summary["target_reached"]:
+                raise RuntimeError(f"Overfit target was not reached: {summary}")
         return metrics
 
     def save_checkpoint(self, path: Path, step: int, resolved_config: Any | None) -> None:

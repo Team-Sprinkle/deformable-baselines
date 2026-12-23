@@ -49,3 +49,17 @@ def test_module_factory_rejects_untrusted_target() -> None:
     factory = ModuleFactory(cfg)
     with pytest.raises(ValueError, match="not allowlisted"):
         factory._instantiate(OmegaConf.create({"_target_": "builtins.eval"}))
+
+
+def test_overfit_config_disables_stochastic_training(tmp_path) -> None:
+    del tmp_path
+    cfg = compose_cfg(config_name="overfit10")
+    assert cfg.datasets.deform360.max_samples == 10
+    assert cfg.dataloader.config.shuffle is False
+    assert cfg.dataloader.config.num_workers == 0
+    assert cfg.dataloader.config.persistent_workers is False
+    assert cfg.optimizer.weight_decay == 0.0
+    assert cfg.trainer.config.use_amp is False
+    assert cfg.trainer.config.deterministic is True
+    assert cfg.trainer.config.expected_overfit_samples == 10
+    assert cfg.trainer.config.require_overfit_target is True

@@ -54,6 +54,21 @@ three-step Hydra training. Logs and checkpoints are grouped under a timestamped
 `RUN_UNIT_TESTS=0`, `RUN_ACTUAL_DATA_TESTS=0`, `RUN_ACTUAL_MODEL_TESTS=0`, or
 `RUN_TRAINING_INTEGRATION=0`; change steps with `INTEGRATION_TRAIN_STEPS`.
 
+## Ten-sample deterministic overfit
+
+`config_name=overfit10` derives from the base Hydra graph and overrides only
+dataset, loader, backend model config, optimizer, and trainer. It selects ten
+fixed episodes/views, disables shuffling, workers, AMP, TF32, weight decay,
+dropout, stochastic pruning, and random Gaussian selection, then records the
+last loss for every sample in `overfit_metrics.json`.
+
+```bash
+bash scripts/joint_training/run_overfit10.sh
+```
+
+Use `OVERFIT_STEPS` and `OVERFIT_TARGET_LOSS` to change the default 2000 steps
+and 0.01 all-sample loss threshold.
+
 ## Per-step validation
 
 `PipelineValidator` runs at every module boundary and optimizer step. It checks

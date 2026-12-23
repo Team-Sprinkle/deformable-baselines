@@ -100,11 +100,19 @@ class PreparedDeform360Dataset(Deform360Dataset):
         square_crop: bool = True,
         patch_size: int = 16,
         include_dynamic_masks: bool = True,
+        max_samples: int | None = None,
+        exclude_sequence_ids: tuple[str, ...] = (),
         resize: int = 256,
         seed: int = 0,
     ):
         root = Path(root)
         episode_dirs = sorted(path.parent for path in root.rglob(".prepared.json"))
+        excluded = set(exclude_sequence_ids)
+        episode_dirs = [
+            path
+            for path in episode_dirs
+            if f"{path.parent.name}/{path.name}" not in excluded
+        ]
         if min_controller_motion_m > 0:
             episode_dirs = [
                 path
@@ -119,6 +127,10 @@ class PreparedDeform360Dataset(Deform360Dataset):
                 if self._controller_object_distance(path / "rollout.npz")
                 <= max_controller_object_distance_m
             ]
+        if max_samples is not None:
+            if max_samples <= 0:
+                raise ValueError("max_samples must be positive")
+            episode_dirs = episode_dirs[:max_samples]
         super().__init__(
             Deform360DatasetConfig(
                 episode_dirs=episode_dirs,

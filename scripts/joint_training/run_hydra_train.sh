@@ -22,6 +22,7 @@ docker run --rm --gpus "device=$gpu_index" --shm-size=8g \
     --user "$(id -u):$(id -g)" --network none \
     -e PHYSGM_OFFLINE_DINOV3=1 -e HF_HUB_OFFLINE=1 \
     -e TRANSFORMERS_OFFLINE=1 \
+    -e CUBLAS_WORKSPACE_CONFIG="${CUBLAS_WORKSPACE_CONFIG:-}" \
     -e DEFORMABLE_REPO_ROOT=/workspace/repo \
     -e DEFORMABLE_DATA_ROOT="$data_root" \
     -e PYTHONPATH=/workspace/repo:/workspace/repo/Deform360:/workspace/PhysGM \

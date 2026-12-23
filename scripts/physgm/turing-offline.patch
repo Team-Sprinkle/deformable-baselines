@@ -40,7 +40,18 @@ index 8b1be53..36f2dc7 100644
          self.model.eval()
  
          for param in self.model.parameters():
-@@ -398,4 +416,5 @@ class PhysGM(nn.Module):
+@@ -78,2 +96,9 @@ class Processor(nn.Module):
++        transformer = config.model.transformer
+         for i in range(self.num_layers):
+-            self.blocks.append(TransformerBlock(self.dim, config.model.transformer.head_dim))
++            self.blocks.append(TransformerBlock(
++                self.dim,
++                transformer.head_dim,
++                drop=float(transformer.get("drop", 0.0)),
++                attn_drop=float(transformer.get("attn_drop", 0.0)),
++                drop_path=float(transformer.get("drop_path", 0.0)),
++            ))
+@@ -398,4 +423,5 @@ class PhysGM(nn.Module):
                  render_mode="RGB",
 -                backgrounds=torch.ones(num_views, 3, device=xyz_i.device, dtype=torch.float32)
 +                backgrounds=None

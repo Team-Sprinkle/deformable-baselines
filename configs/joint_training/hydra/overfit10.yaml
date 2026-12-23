@@ -1,0 +1,10 @@
+defaults:
+  - train
+  - override /datasets: deform360_overfit10
+  - override /dataloader: overfit
+  - override /backend: physgm_overfit
+  - override /optimizer: overfit
+  - override /trainer: overfit
+  - _self_
+
+seed: 0

@@ -1,0 +1,21 @@
+deform360:
+  _target_: joint_training.datasets.PreparedDeform360Dataset
+  root: ${data_root}/deform360_prepared_1pct
+  num_input_views: 4
+  num_target_views: 4
+  num_dynamic_frames: ${rollout_frames}
+  dynamic_frame_stride: 1
+  max_rollout_frames: ${rollout_frames}
+  rollout_filename: rollout.npz
+  target_has_input: true
+  square_crop: true
+  patch_size: 16
+  include_dynamic_masks: true
+  select_motion_window: true
+  min_controller_motion_m: 0.00001
+  max_controller_object_distance_m: 0.02
+  max_samples: 10
+  exclude_sequence_ids:
+    - 141-eraser/episode_1
+  resize: ${image_size}
+  seed: ${seed}

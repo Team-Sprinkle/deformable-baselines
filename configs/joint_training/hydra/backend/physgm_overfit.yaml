@@ -1,0 +1,10 @@
+name: physgm
+source_root: ${repo_root}/outputs/physgm_training/source-empm
+model_config: ${repo_root}/configs/physgm/train_overfit.yaml
+checkpoint: ${repo_root}/PhysGM/checkpoints/checkpoint.pt
+checkpoint_strict: false
+trainable_prefixes:
+  - phys_token_decoder
+  - E_token_decoder
+  - nu_token_decoder
+  - dpt_head
