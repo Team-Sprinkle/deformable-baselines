@@ -18,17 +18,22 @@ class UnifiedTrainerConfig:
     device: str = "cuda:0"
     max_steps: int = 1
     grad_clip_norm: float = 5.0
-    physics_grad_clip_norm: float = 1.0
+    material_grad_clip_norm: float = 1.0
+    e_grad_clip_norm: float = 1.0
+    nu_grad_clip_norm: float = 1.0
     gaussian_grad_clip_norm: float = 5.0
+    normalize_material_gradients: bool = True
+    gradient_ema_decay: float = 0.95
+    gradient_normalization_target: float = 1.0
+    gradient_normalization_epsilon: float = 1e-12
+    gradient_normalization_max_scale: float = 100.0
     use_amp: bool = True
     amp_dtype: str = "bf16"
     output_dir: str = "outputs/joint_training"
     checkpoint_every: int = 100
-    physics_parameter_tokens: tuple[str, ...] = (
-        ".phys_token_decoder.",
-        ".E_token_decoder.",
-        ".nu_token_decoder.",
-    )
+    material_parameter_tokens: tuple[str, ...] = (".phys_token_decoder.",)
+    e_parameter_tokens: tuple[str, ...] = (".E_token_decoder.",)
+    nu_parameter_tokens: tuple[str, ...] = (".nu_token_decoder.",)
     gaussian_parameter_tokens: tuple[str, ...] = (".dpt_head.",)
     deterministic: bool = False
     deterministic_warn_only: bool = True
@@ -52,6 +57,13 @@ class UnifiedTrainer:
         self.optimizer = optimizer
         self.config = config
         self.device = torch.device(config.device)
+        self._gradient_squared_ema: dict[str, torch.Tensor] = {}
+        if not 0.0 <= config.gradient_ema_decay < 1.0:
+            raise ValueError("gradient_ema_decay must be in [0,1)")
+        if config.gradient_normalization_target <= 0:
+            raise ValueError("gradient_normalization_target must be positive")
+        if config.gradient_normalization_max_scale <= 0:
+            raise ValueError("gradient_normalization_max_scale must be positive")
         self.model.to(self.device)
         if config.deterministic:
             torch.use_deterministic_algorithms(
@@ -102,33 +114,10 @@ class UnifiedTrainer:
             if not torch.isfinite(loss):
                 raise RuntimeError(f"Non-finite loss at step {step}: {loss}")
             loss.backward()
-            parameter_groups = {
-                "physics": [],
-                "gaussian": [],
-                "other": [],
-            }
-            for name, parameter in self.model.named_parameters():
-                if not parameter.requires_grad or parameter.grad is None:
-                    continue
-                if any(token in name for token in self.config.physics_parameter_tokens):
-                    parameter_groups["physics"].append(parameter)
-                elif any(
-                    token in name for token in self.config.gaussian_parameter_tokens
-                ):
-                    parameter_groups["gaussian"].append(parameter)
-                else:
-                    parameter_groups["other"].append(parameter)
-            preclip_norms = {}
-            clip_limits = {
-                "physics": self.config.physics_grad_clip_norm,
-                "gaussian": self.config.gaussian_grad_clip_norm,
-                "other": self.config.grad_clip_norm,
-            }
-            for group, group_parameters in parameter_groups.items():
-                if group_parameters:
-                    preclip_norms[group] = torch.nn.utils.clip_grad_norm_(
-                        group_parameters, clip_limits[group]
-                    )
+            parameter_groups = self._gradient_parameter_groups()
+            raw_grad_norms, normalization_scales, preclip_norms = (
+                self._normalize_and_clip_gradients(parameter_groups)
+            )
             validator = getattr(self.model, "validator", None)
             try:
                 validation_metrics = (
@@ -175,6 +164,10 @@ class UnifiedTrainer:
                 )
             for group, norm in preclip_norms.items():
                 item[f"preclip_grad_norm/{group}"] = float(norm.detach())
+            for group, norm in raw_grad_norms.items():
+                item[f"raw_grad_norm/{group}"] = float(norm.detach())
+            for group, scale in normalization_scales.items():
+                item[f"gradient_normalization_scale/{group}"] = float(scale)
             for name, value in output["loss"].items():
                 if isinstance(value, torch.Tensor) and value.numel() == 1:
                     item[name] = float(value.detach())
@@ -212,6 +205,89 @@ class UnifiedTrainer:
             if self.config.require_overfit_target and not summary["target_reached"]:
                 raise RuntimeError(f"Overfit target was not reached: {summary}")
         return metrics
+
+    def _gradient_parameter_groups(self) -> dict[str, list[torch.nn.Parameter]]:
+        groups: dict[str, list[torch.nn.Parameter]] = {
+            "material": [],
+            "youngs_modulus": [],
+            "poisson_ratio": [],
+            "gaussian": [],
+            "other": [],
+        }
+        token_groups = (
+            ("material", self.config.material_parameter_tokens),
+            ("youngs_modulus", self.config.e_parameter_tokens),
+            ("poisson_ratio", self.config.nu_parameter_tokens),
+            ("gaussian", self.config.gaussian_parameter_tokens),
+        )
+        for name, parameter in self.model.named_parameters():
+            if not parameter.requires_grad or parameter.grad is None:
+                continue
+            matches = [
+                group
+                for group, tokens in token_groups
+                if any(token in name for token in tokens)
+            ]
+            if len(matches) > 1:
+                raise ValueError(f"Gradient parameter groups overlap for {name}")
+            groups[matches[0] if matches else "other"].append(parameter)
+        return groups
+
+    def _normalize_and_clip_gradients(
+        self, groups: Mapping[str, list[torch.nn.Parameter]]
+    ) -> tuple[
+        dict[str, torch.Tensor],
+        dict[str, float],
+        dict[str, torch.Tensor],
+    ]:
+        raw_norms: dict[str, torch.Tensor] = {}
+        normalization_scales: dict[str, float] = {}
+        preclip_norms: dict[str, torch.Tensor] = {}
+        normalized_groups = {"youngs_modulus", "poisson_ratio"}
+        clip_limits = {
+            "material": self.config.material_grad_clip_norm,
+            "youngs_modulus": self.config.e_grad_clip_norm,
+            "poisson_ratio": self.config.nu_grad_clip_norm,
+            "gaussian": self.config.gaussian_grad_clip_norm,
+            "other": self.config.grad_clip_norm,
+        }
+        for group, parameters in groups.items():
+            if not parameters:
+                continue
+            raw_norm = torch.stack(
+                [parameter.grad.detach().float().norm() for parameter in parameters]
+            ).norm()
+            raw_norms[group] = raw_norm
+            scale = 1.0
+            if (
+                self.config.normalize_material_gradients
+                and group in normalized_groups
+                and torch.isfinite(raw_norm)
+                and raw_norm > 0
+            ):
+                decay = self.config.gradient_ema_decay
+                previous = self._gradient_squared_ema.get(group)
+                squared = raw_norm.detach().square()
+                ema = (
+                    squared
+                    if previous is None
+                    else decay * previous + (1 - decay) * squared
+                )
+                self._gradient_squared_ema[group] = ema
+                denominator = ema.sqrt() + self.config.gradient_normalization_epsilon
+                scale = float(
+                    (
+                        self.config.gradient_normalization_target / denominator
+                    ).clamp(max=self.config.gradient_normalization_max_scale)
+                )
+                with torch.no_grad():
+                    for parameter in parameters:
+                        parameter.grad.mul_(scale)
+            normalization_scales[group] = scale
+            preclip_norms[group] = torch.nn.utils.clip_grad_norm_(
+                parameters, clip_limits[group]
+            )
+        return raw_norms, normalization_scales, preclip_norms
 
     def save_checkpoint(self, path: Path, step: int, resolved_config: Any | None) -> None:
         config = (

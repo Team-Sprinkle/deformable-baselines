@@ -40,16 +40,23 @@ class EMPMSimulatorConfig:
     grid_size: int = 32
     grid_lim: float = 1.0
     frame_dt: float = 1.0 / 30.0
-    sim_dt: float = 1.0 / 300.0
+    sim_dt: float = 1e-3
     density: float = 2000.0
     particle_volume_scale: float = 1.0
-    E_min_pa: float = 1e3
-    E_max_pa: float = 1e9
-    E_log10_mean: float = 7.387210
-    E_log10_std: float = 2.456477
-    nu_mean: float = 0.398
-    nu_std: float = 0.111
-    smooth_E_bounds: bool = False
+    coordinate_mode: str = "metric"
+    empm_coordinate_scale_m: float = 5.0
+    particle_volume_mode: str = "occupied_cells"
+    fixed_particle_volume: float = 1e-5
+    controller_velocity_mode: str = "metric_per_second"
+    empm_controller_velocity_scale: float = 100.0
+    add_empm_ground: bool = False
+    material_parameterization: str = "empm_E_nu"
+    E_mpa_mean: float = 0.008
+    E_mpa_std: float = 0.01
+    E_mpa_min: float = 1e-6
+    E_mpa_max: float = 1.0
+    nu_mean: float = 0.3
+    nu_std: float = 0.1
     material: str = "jelly"
     gravity: tuple[float, float, float] = (0.0, 0.0, 0.0)
     rpic_damping: float = 0.0
@@ -66,38 +73,67 @@ class EMPMSimulatorConfig:
     align_gaussians_to_observation: bool = True
     covariance_epsilon: float = 1e-6
     grid_usable_fraction: float = 0.6
+    min_domain_size_m: float = 0.02
     alignment_quantile: float = 0.95
     alignment_min_radius_m: float = 1e-4
     alignment_scale_min: float = 0.01
     alignment_scale_max: float = 100.0
     nu_min: float = 0.01
-    nu_max: float = 0.49
+    nu_max: float = 0.45
+    adaptive_cfl: bool = True
+    cfl_number: float = 0.4
+    max_substeps_per_frame: int = 10000
     opacity_selection: str = "topk"
+    cache_particle_selection: bool = False
     adjoint_max_abs: float = 1e4
     initial_position_grad_scale: float = 1.0
 
     def validate(self) -> None:
         if self.particle_source not in {"rollout", "gaussians"}:
             raise ValueError("particle_source must be 'rollout' or 'gaussians'")
+        if self.material_parameterization != "empm_E_nu":
+            raise ValueError("material_parameterization must be 'empm_E_nu'")
+        if self.coordinate_mode not in {"metric", "empm"}:
+            raise ValueError("coordinate_mode must be 'metric' or 'empm'")
+        if self.particle_volume_mode not in {"occupied_cells", "fixed"}:
+            raise ValueError(
+                "particle_volume_mode must be 'occupied_cells' or 'fixed'"
+            )
+        if self.controller_velocity_mode not in {
+            "metric_per_second",
+            "empm_displacement",
+        }:
+            raise ValueError("Unknown controller_velocity_mode")
         if self.max_frames < 2 or self.max_particles <= 0 or self.grid_size <= 0:
             raise ValueError("MPM frame, particle, and grid counts must be positive")
         if self.grid_lim <= 0 or self.frame_dt <= 0 or self.sim_dt <= 0:
             raise ValueError("MPM spatial and time scales must be positive")
         if not 0 < self.grid_usable_fraction <= 1:
             raise ValueError("grid_usable_fraction must be in (0,1]")
+        if self.min_domain_size_m <= 0:
+            raise ValueError("min_domain_size_m must be positive")
         if not 0 < self.alignment_quantile <= 1:
             raise ValueError("alignment_quantile must be in (0,1]")
         if self.opacity_selection not in {"topk", "first"}:
             raise ValueError("opacity_selection must be 'topk' or 'first'")
         if self.particle_volume_scale <= 0 or self.covariance_epsilon <= 0:
             raise ValueError("Particle volume and covariance epsilon must be positive")
+        if (
+            self.empm_coordinate_scale_m <= 0
+            or self.fixed_particle_volume <= 0
+            or self.empm_controller_velocity_scale <= 0
+        ):
+            raise ValueError("EMPM coordinate scale and fixed volume must be positive")
         if not self.nu_min < self.nu_max < 0.5:
             raise ValueError("Poisson-ratio bounds must be ordered below 0.5")
+        if not 0 < self.E_mpa_min < self.E_mpa_max:
+            raise ValueError("EMPM E bounds must be positive and ordered")
+        if not 0 < self.cfl_number <= 1:
+            raise ValueError("cfl_number must be in (0,1]")
+        if self.max_substeps_per_frame <= 0:
+            raise ValueError("max_substeps_per_frame must be positive")
         if not self.alignment_scale_min <= self.alignment_scale_max:
             raise ValueError("Alignment scale bounds are inverted")
-        ratio = self.frame_dt / self.sim_dt
-        if abs(ratio - round(ratio)) > 1e-6:
-            raise ValueError("frame_dt must be an integer multiple of sim_dt")
 
 
 class EMPMDifferentiableSimulator(nn.Module):
@@ -113,6 +149,7 @@ class EMPMDifferentiableSimulator(nn.Module):
         super().__init__()
         self.config = config or EMPMSimulatorConfig()
         self.config.validate()
+        self._particle_selection_cache: dict[str, torch.Tensor] = {}
 
     def forward(
         self, backend_output: Mapping[str, Any], batch: Mapping[str, Any]
@@ -147,7 +184,15 @@ class EMPMDifferentiableSimulator(nn.Module):
         if self.config.particle_source == "rollout":
             initial_metric = target[0, 0]
         else:
-            initial_model, gaussian_indices = self._select_gaussians(backend_output)
+            sample_ids = batch.get("sample_id", [])
+            sample_key = (
+                str(sample_ids[0])
+                if isinstance(sample_ids, list) and len(sample_ids) == 1
+                else None
+            )
+            initial_model, gaussian_indices = self._select_gaussians(
+                backend_output, sample_key=sample_key
+            )
             initial_metric = transform_points(
                 initial_model.unsqueeze(0), batch["metric"]["model_to_world"]
             )[0]
@@ -156,20 +201,37 @@ class EMPMDifferentiableSimulator(nn.Module):
                     initial_metric, target[0, 0]
                 )
 
-        initial_grid, center_m, scale_to_grid = self._metric_to_grid(initial_metric)
-        controller_grid = (controllers[0, :frames] - center_m) * scale_to_grid
-        controller_grid = controller_grid + self.config.grid_lim * 0.5
+        if self.config.coordinate_mode == "empm":
+            domain_size_m = self.config.grid_lim
+            origin_m = torch.zeros(3, device=device)
+            initial_grid = (
+                0.5 + initial_metric / self.config.empm_coordinate_scale_m
+            ).contiguous().float()
+            controller_grid = (
+                0.5
+                + controllers[0, :frames] / self.config.empm_coordinate_scale_m
+            ).contiguous().float()
+        else:
+            initial_grid, controller_grid, origin_m, domain_size_m = (
+                self._metric_domain(initial_metric, controllers[0, :frames])
+            )
         particle_count = initial_grid.shape[0]
-        substeps = int(round(self.config.frame_dt / self.config.sim_dt))
+        e_pa, nu, bulk_pa, shear_pa = self._decode_material(
+            backend_output, device
+        )
+        substeps, effective_sim_dt, wave_speed = self._compute_substeps(
+            bulk_pa, shear_pa, domain_size_m
+        )
         total_substeps = (frames - 1) * substeps
 
         zero_velocity = torch.zeros_like(initial_grid)
-        cell_volume = (
-            (self.config.grid_lim / self.config.grid_size) ** 3
-            * self.config.particle_volume_scale
+        particle_volume = (
+            self.config.fixed_particle_volume
+            if self.config.particle_volume_mode == "fixed"
+            else self._particle_volume_m3(initial_grid, domain_size_m)
         )
         volume = torch.full(
-            (particle_count,), cell_volume, device=device, dtype=torch.float32
+            (particle_count,), particle_volume, device=device, dtype=torch.float32
         )
         density = torch.full(
             (particle_count,), self.config.density, device=device, dtype=torch.float32
@@ -177,37 +239,6 @@ class EMPMDifferentiableSimulator(nn.Module):
         selection = torch.ones(
             particle_count, device=device, dtype=torch.bool
         )
-        log_e = (
-            backend_output["E_mu"].float() * self.config.E_log10_std
-            + self.config.E_log10_mean
-        )
-        if self.config.smooth_E_bounds:
-            log_min = torch.log10(
-                torch.tensor(self.config.E_min_pa, device=device)
-            )
-            log_max = torch.log10(
-                torch.tensor(self.config.E_max_pa, device=device)
-            )
-            midpoint = 0.5 * (log_min + log_max)
-            half_range = 0.5 * (log_max - log_min)
-            log_e = midpoint + half_range * torch.tanh(
-                (log_e - midpoint) / half_range
-            )
-        else:
-            log_e = log_e.clamp(
-                math.log10(self.config.E_min_pa),
-                math.log10(self.config.E_max_pa),
-            )
-        e_pa = 10.0**log_e
-        nu = (
-            backend_output["nu_mu"].float() * self.config.nu_std
-            + self.config.nu_mean
-        ).clamp(
-            self.config.nu_min, self.config.nu_max
-        )
-        # EMPM's scalar path broadcasts global material values and averages
-        # their particle gradients in backward. E is expressed in MPa at this
-        # interface boundary and converted to Pa inside the Warp function.
         e_input = e_pa[0] / 1e6
         nu_input = nu[0]
 
@@ -219,7 +250,7 @@ class EMPMDifferentiableSimulator(nn.Module):
             None,
             zero_velocity,
             n_grid=self.config.grid_size,
-            grid_lim=self.config.grid_lim,
+            grid_lim=domain_size_m,
             device=str(device),
             requires_grad=True,
         )
@@ -233,7 +264,7 @@ class EMPMDifferentiableSimulator(nn.Module):
         model.init(particle_count, device=str(device), requires_grad=True)
         model.init_other_params(
             n_grid=self.config.grid_size,
-            grid_lim=self.config.grid_lim,
+            grid_lim=domain_size_m,
             device=str(device),
         )
         model.gravitational_accelaration = wp.vec3(*self.config.gravity)
@@ -241,7 +272,7 @@ class EMPMDifferentiableSimulator(nn.Module):
         solver.initialize(
             particle_count,
             n_grid=self.config.grid_size,
-            grid_lim=self.config.grid_lim,
+            grid_lim=domain_size_m,
             device=str(device),
         )
         material_parameters = {
@@ -261,16 +292,25 @@ class EMPMDifferentiableSimulator(nn.Module):
         )
         if self.config.add_bounding_box:
             solver.add_bounding_box()
+        if self.config.add_empm_ground:
+            solver.add_surface_collider(
+                (0.0, 0.0, 0.5), (0.0, 0.0, 1.0), "sticky", 0.0
+            )
         boundary_diagnostics = self._add_controller_boundaries(
-            solver, controller_grid, initial_grid, substeps, wp
+            solver, controller_grid, initial_grid, substeps, domain_size_m, wp
         )
+        if self.config.coordinate_mode == "empm":
+            boundary_diagnostics["controller_particle_min_distance_m"] = (
+                boundary_diagnostics["controller_particle_min_distance_m"]
+                * self.config.empm_coordinate_scale_m
+            )
 
         simulated_grid, simulated_F = MPMDifferentiableSimulationTrail.apply(
             solver,
             state,
             model,
             substeps,
-            self.config.sim_dt,
+            effective_sim_dt,
             total_substeps,
             initial_grid,
             zero_velocity,
@@ -289,14 +329,35 @@ class EMPMDifferentiableSimulator(nn.Module):
         identity_F = torch.eye(3, device=device).expand(1, particle_count, 3, 3)
         simulated_F = torch.cat([identity_F, simulated_F], dim=0)
         simulated_metric = (
-            simulated_grid - self.config.grid_lim * 0.5
-        ) / scale_to_grid + center_m
+            (simulated_grid - 0.5) * self.config.empm_coordinate_scale_m
+            if self.config.coordinate_mode == "empm"
+            else simulated_grid + origin_m
+        )
         output = {
             "object_points_m": simulated_metric.unsqueeze(0),
             "E_pa": e_pa,
             "nu": nu,
+            "bulk_modulus_pa": bulk_pa,
+            "shear_modulus_pa": shear_pa,
+            "mpm_domain_size_m": torch.tensor(
+                domain_size_m
+                * (
+                    self.config.empm_coordinate_scale_m
+                    if self.config.coordinate_mode == "empm"
+                    else 1.0
+                ),
+                device=device,
+            ),
+            "substeps_per_frame": torch.tensor(float(substeps), device=device),
+            "effective_sim_dt": torch.tensor(effective_sim_dt, device=device),
+            "elastic_wave_speed": torch.tensor(wave_speed, device=device),
             **boundary_diagnostics,
         }
+        output[
+            "particle_volume_sim"
+            if self.config.coordinate_mode == "empm"
+            else "particle_volume_m3"
+        ] = torch.tensor(particle_volume, device=device)
         if gaussian_indices is not None:
             simulated_model = transform_points(
                 simulated_metric.unsqueeze(0), batch["metric"]["world_to_model"]
@@ -318,6 +379,62 @@ class EMPMDifferentiableSimulator(nn.Module):
                 deformation_model,
             )
         return output
+
+    def _decode_material(
+        self, backend_output: Mapping[str, Any], device: torch.device
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Decode dimensionless PhysGM latents into bounded physical values."""
+
+        del device
+        e_mpa = (
+            backend_output["E_mu"].float() * self.config.E_mpa_std
+            + self.config.E_mpa_mean
+        ).clamp(self.config.E_mpa_min, self.config.E_mpa_max)
+        e_pa = e_mpa * 1e6
+        nu = (
+            backend_output["nu_mu"].float() * self.config.nu_std
+            + self.config.nu_mean
+        ).clamp(self.config.nu_min, self.config.nu_max)
+        shear_pa = e_pa / (2.0 * (1.0 + nu))
+        bulk_pa = e_pa / (3.0 * (1.0 - 2.0 * nu))
+        return e_pa, nu, bulk_pa, shear_pa
+
+    def _compute_substeps(
+        self,
+        bulk_pa: torch.Tensor,
+        shear_pa: torch.Tensor,
+        domain_size_m: float,
+    ) -> tuple[int, float, float]:
+        """Choose an explicit MPM timestep satisfying a material CFL bound."""
+
+        # Match EMPM's fixed-step convention: int(frame_dt / sim_dt).
+        base_substeps = max(1, int(self.config.frame_dt / self.config.sim_dt))
+        wave_speed = torch.sqrt(
+            (bulk_pa.detach() + 4.0 * shear_pa.detach() / 3.0)
+            / self.config.density
+        )
+        max_wave_speed = float(wave_speed.max().cpu())
+        required_substeps = base_substeps
+        if self.config.adaptive_cfl:
+            cell_size = domain_size_m / self.config.grid_size
+            stable_dt = self.config.cfl_number * cell_size / max(
+                max_wave_speed, 1e-12
+            )
+            required_substeps = max(
+                base_substeps, int(math.ceil(self.config.frame_dt / stable_dt))
+            )
+        if required_substeps > self.config.max_substeps_per_frame:
+            raise RuntimeError(
+                "Material CFL requires "
+                f"{required_substeps} substeps, above configured maximum "
+                f"{self.config.max_substeps_per_frame}"
+            )
+        effective_dt = (
+            self.config.sim_dt
+            if required_substeps == base_substeps
+            else self.config.frame_dt / required_substeps
+        )
+        return required_substeps, effective_dt, max_wave_speed
 
     def _deform_gaussians(
         self,
@@ -355,28 +472,77 @@ class EMPMDifferentiableSimulator(nn.Module):
         }
 
     def _select_gaussians(
-        self, backend_output: Mapping[str, Any]
+        self,
+        backend_output: Mapping[str, Any],
+        *,
+        sample_key: str | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         gaussians = backend_output["gaussians"]
         xyz = gaussians["xyz"][0]
         count = min(xyz.shape[0], self.config.max_particles)
+        if self.config.cache_particle_selection and sample_key is not None:
+            cached = self._particle_selection_cache.get(sample_key)
+            if cached is not None:
+                indices = cached.to(xyz.device)
+                if indices.numel() == count and indices.max() < xyz.shape[0]:
+                    return xyz[indices], indices
         opacity = gaussians.get("opacity")
         if isinstance(opacity, torch.Tensor) and self.config.opacity_selection == "topk":
             scores = opacity[0].reshape(-1)
             indices = scores.topk(count).indices
         else:
             indices = torch.arange(count, device=xyz.device)
+        if self.config.cache_particle_selection and sample_key is not None:
+            self._particle_selection_cache[sample_key] = indices.detach().cpu()
         return xyz[indices], indices
 
-    def _metric_to_grid(
-        self, points_m: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        center = points_m.detach().mean(dim=0)
-        extent = (points_m.detach() - center).abs().max().clamp_min(1e-4)
-        usable = self.config.grid_lim * self.config.grid_usable_fraction
-        scale = usable / (2.0 * extent)
-        grid = (points_m - center) * scale + self.config.grid_lim * 0.5
-        return grid.contiguous().float(), center, scale
+    def _metric_domain(
+        self, points_m: torch.Tensor, controllers_m: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, float]:
+        """Translate metric coordinates into a metric MPM domain without scaling."""
+
+        per_gripper = self.config.controller_points_per_gripper
+        if controllers_m.shape[1] % per_gripper != 0:
+            raise ValueError(
+                "Controller point count must be divisible by controller_points_per_gripper"
+            )
+        gripper_centers = controllers_m.detach().reshape(
+            controllers_m.shape[0], -1, per_gripper, 3
+        ).mean(dim=2)
+        domain_points = torch.cat(
+            [points_m.detach(), gripper_centers.reshape(-1, 3)], dim=0
+        )
+        lower = domain_points.amin(dim=0)
+        upper = domain_points.amax(dim=0)
+        center = 0.5 * (lower + upper)
+        span = float((upper - lower).amax().cpu())
+        domain_size_m = max(
+            span / self.config.grid_usable_fraction,
+            self.config.min_domain_size_m,
+        )
+        origin_m = center - 0.5 * domain_size_m
+        particles_local_m = (points_m - origin_m).contiguous().float()
+        controllers_local_m = (
+            controllers_m - origin_m.view(1, 1, 3)
+        ).contiguous().float()
+        return particles_local_m, controllers_local_m, origin_m, domain_size_m
+
+    def _particle_volume_m3(
+        self, particles_local_m: torch.Tensor, domain_size_m: float
+    ) -> float:
+        """Estimate SI particle volume from occupied metric grid cells."""
+
+        cell_size_m = domain_size_m / self.config.grid_size
+        cell_indices = torch.floor(
+            particles_local_m.detach() / cell_size_m
+        ).long().clamp(0, self.config.grid_size - 1)
+        occupied_cells = int(torch.unique(cell_indices, dim=0).shape[0])
+        total_volume_m3 = (
+            occupied_cells
+            * cell_size_m**3
+            * self.config.particle_volume_scale
+        )
+        return total_volume_m3 / particles_local_m.shape[0]
 
     def _align_to_observation(
         self, predicted_m: torch.Tensor, observed_m: torch.Tensor
@@ -401,7 +567,7 @@ class EMPMDifferentiableSimulator(nn.Module):
         return (predicted_m - predicted_center) * scale + observed_center
 
     def _add_controller_boundaries(
-        self, solver, controllers, particles, substeps, wp
+        self, solver, controllers, particles, substeps, domain_size_m, wp
     ) -> dict[str, torch.Tensor]:
         per_gripper = self.config.controller_points_per_gripper
         total_points = controllers.shape[1]
@@ -421,7 +587,7 @@ class EMPMDifferentiableSimulator(nn.Module):
             half_size = (block[0] - center[0]).abs().amax(dim=0)
             half_size = half_size + (
                 self.config.controller_padding_cells
-                * self.config.grid_lim
+                * domain_size_m
                 / self.config.grid_size
             )
             distance = torch.linalg.vector_norm(
@@ -444,15 +610,21 @@ class EMPMDifferentiableSimulator(nn.Module):
             for gripper, center in enumerate(centers):
                 start = center[frame]
                 end = center[frame + 1]
-                point = start + fraction * (end - start)
-                velocity = (end - start) / self.config.frame_dt
                 param = solver.collider_params[1 + gripper]
-                param.point = wp.vec3(*point.detach().cpu().tolist())
+                if self.config.controller_velocity_mode == "empm_displacement":
+                    velocity = (
+                        (end - start)
+                        * self.config.empm_controller_velocity_scale
+                    )
+                else:
+                    point = start + fraction * (end - start)
+                    velocity = (end - start) / self.config.frame_dt
+                    param.point = wp.vec3(*point.detach().cpu().tolist())
                 param.velocity = wp.vec3(*velocity.detach().cpu().tolist())
 
         solver.step_callback = callback
         return {
-            "controller_particle_min_distance_grid": torch.stack(
+            "controller_particle_min_distance_m": torch.stack(
                 minimum_distances
             ).min(),
             "controller_initial_contact_count": torch.stack(

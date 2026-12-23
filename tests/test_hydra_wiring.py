@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import pytest
+from torch import nn
 from omegaconf import OmegaConf
 
 from joint_training.engine import ModuleFactory, compose_cfg
@@ -29,10 +30,22 @@ def test_default_hydra_graph_composes() -> None:
         0.02
     )
     assert cfg.mpm.config.grid_usable_fraction == pytest.approx(0.6)
-    assert cfg.mpm.config.E_log10_mean == pytest.approx(7.387210)
+    assert cfg.mpm.config.material_parameterization == "empm_E_nu"
+    assert cfg.mpm.config.nu_max == pytest.approx(0.45)
+    assert cfg.mpm.config.E_mpa_mean == pytest.approx(0.008)
+    assert cfg.mpm.config.adaptive_cfl is False
+    assert cfg.mpm.config.sim_dt == pytest.approx(1e-3)
+    assert cfg.mpm.config.coordinate_mode == "empm"
+    assert cfg.mpm.config.grid_size == 100
+    assert cfg.mpm.config.fixed_particle_volume == pytest.approx(1e-5)
+    assert cfg.frame_dt == pytest.approx(0.01)
     assert cfg.renderer.config.near_plane == pytest.approx(0.001)
     assert cfg.loss.components.physics.config.variance_floor == pytest.approx(0.01)
-    assert cfg.trainer.config.physics_grad_clip_norm == pytest.approx(1.0)
+    assert cfg.loss.components.trajectory.config.normalize_by_target_motion is True
+    assert cfg.loss.components.chamfer.config.normalize_by_object_scale is True
+    assert cfg.trainer.config.e_grad_clip_norm == pytest.approx(1.0)
+    assert cfg.trainer.config.nu_grad_clip_norm == pytest.approx(1.0)
+    assert cfg.trainer.config.normalize_material_gradients is True
 
 
 def test_hydra_groups_are_swappable() -> None:
@@ -51,6 +64,24 @@ def test_module_factory_rejects_untrusted_target() -> None:
         factory._instantiate(OmegaConf.create({"_target_": "builtins.eval"}))
 
 
+def test_optimizer_uses_separate_material_and_gaussian_groups() -> None:
+    class ToyModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.backend = nn.Module()
+            self.backend.model = nn.Module()
+            self.backend.model.E_token_decoder = nn.Linear(1, 1)
+            self.backend.model.nu_token_decoder = nn.Linear(1, 1)
+            self.backend.model.dpt_head = nn.Linear(1, 1)
+
+    cfg = compose_cfg(config_name="overfit10", overrides=["device=cpu"])
+    optimizer = ModuleFactory(cfg).create_optimizer(ToyModel())
+    lrs = {group["group_name"]: group["lr"] for group in optimizer.param_groups}
+    assert lrs["youngs_modulus"] == pytest.approx(1e-5)
+    assert lrs["poisson_ratio"] == pytest.approx(1e-5)
+    assert lrs["gaussian"] == pytest.approx(1e-4)
+
+
 def test_overfit_config_disables_stochastic_training(tmp_path) -> None:
     del tmp_path
     cfg = compose_cfg(config_name="overfit10")
@@ -63,3 +94,5 @@ def test_overfit_config_disables_stochastic_training(tmp_path) -> None:
     assert cfg.trainer.config.deterministic is True
     assert cfg.trainer.config.expected_overfit_samples == 10
     assert cfg.trainer.config.require_overfit_target is True
+    assert cfg.mpm.config.cache_particle_selection is True
+    assert cfg.rollout_frames == 2

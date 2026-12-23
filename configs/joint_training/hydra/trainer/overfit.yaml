@@ -4,15 +4,24 @@ config:
   device: ${device}
   max_steps: 2000
   grad_clip_norm: 5.0
-  physics_grad_clip_norm: 1.0
+  material_grad_clip_norm: 1.0
+  e_grad_clip_norm: 1.0
+  nu_grad_clip_norm: 1.0
   gaussian_grad_clip_norm: 5.0
+  normalize_material_gradients: true
+  gradient_ema_decay: 0.95
+  gradient_normalization_target: 1.0
+  gradient_normalization_epsilon: 0.000000000001
+  gradient_normalization_max_scale: 100.0
   use_amp: false
   amp_dtype: bf16
   output_dir: ${repo_root}/outputs/joint_training_overfit10
   checkpoint_every: 100
-  physics_parameter_tokens:
+  material_parameter_tokens:
     - .phys_token_decoder.
+  e_parameter_tokens:
     - .E_token_decoder.
+  nu_parameter_tokens:
     - .nu_token_decoder.
   gaussian_parameter_tokens:
     - .dpt_head.

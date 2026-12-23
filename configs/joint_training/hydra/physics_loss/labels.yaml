@@ -3,3 +3,7 @@ config:
   _target_: joint_training.loss_components.PhysicsLabelLossConfig
   variance_floor: 0.01
   nll_max: 100.0
+  E_mpa_mean: ${mpm.config.E_mpa_mean}
+  E_mpa_std: ${mpm.config.E_mpa_std}
+  nu_mean: ${mpm.config.nu_mean}
+  nu_std: ${mpm.config.nu_std}

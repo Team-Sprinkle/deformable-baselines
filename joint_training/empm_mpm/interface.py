@@ -268,7 +268,10 @@ class MPMDifferentiableSimulationTrail(autograd.Function):
             E_grad = E_grad * 1e6
         else:
             E_grad = wp.to_torch(mpm_model.E.grad).detach().clone()
-        E_grad = _sanitize_gradient(E_grad, ctx.adjoint_max_abs)
+        # Centered finite differences on direct EMPM E/nu parameters show that
+        # Warp's E -> (mu, lambda) adjoint has the opposite sign, while the nu
+        # adjoint already agrees. Correct only E at this interface boundary.
+        E_grad = -_sanitize_gradient(E_grad, ctx.adjoint_max_abs)
 
         if ctx.aggregating_nu:
             nu_grad = wp.from_torch(torch.zeros(1, device=device), requires_grad=False)

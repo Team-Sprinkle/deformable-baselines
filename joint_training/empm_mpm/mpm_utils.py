@@ -934,7 +934,10 @@ def compute_posloss_with_grad(
 
     # l1_diff = wp.abs(pos - pos_gt)
     # l2 = wp.length(pos - (pos_gt - grad[tid] * dt))
-    diff = pos - (pos_gt - grad[tid] * dt)
+    # Warp's reverse pass through the recorded MPM tape uses the opposite
+    # cotangent convention at this surrogate boundary. The plus sign makes the
+    # resulting material adjoint agree with centered finite differences.
+    diff = pos - (pos_gt + grad[tid] * dt)
     l2 = wp.dot(diff, diff)
     wp.atomic_add(loss, 0, l2)
 
@@ -955,7 +958,7 @@ def compute_veloloss_with_grad(
     # l1_diff = wp.abs(pos - pos_gt)
     # l2 = wp.length(pos - (pos_gt - grad[tid] * dt))
 
-    diff = pos - (pos_gt - grad[tid] * dt)
+    diff = pos - (pos_gt + grad[tid] * dt)
     l2 = wp.dot(diff, diff)
     wp.atomic_add(loss, 0, l2)
 
@@ -973,7 +976,7 @@ def compute_Floss_with_grad(
     mat_ = mpm_state.particle_F_trial[tid]
     mat_gt = gt_mat[tid]
 
-    mat_gt = mat_gt - grad[tid] * dt
+    mat_gt = mat_gt + grad[tid] * dt
     # l1_diff = wp.abs(pos - pos_gt)
     mat_diff = mat_ - mat_gt
 
@@ -1006,7 +1009,7 @@ def compute_Closs_with_grad(
     mat_ = mpm_state.particle_C[tid]
     mat_gt = gt_mat[tid]
 
-    mat_gt = mat_gt - grad[tid] * dt
+    mat_gt = mat_gt + grad[tid] * dt
     # l1_diff = wp.abs(pos - pos_gt)
 
     mat_diff = mat_ - mat_gt

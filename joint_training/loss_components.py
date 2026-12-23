@@ -10,6 +10,8 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from .data.common import E_MEAN, E_STD, NU_MEAN, NU_STD
+
 
 def _zero(backend_output: Mapping[str, Any]) -> torch.Tensor:
     return backend_output["gaussians"]["xyz"].sum() * 0.0
@@ -39,6 +41,8 @@ def _trajectory_inputs(
 @dataclass(frozen=True)
 class TrackedTrajectoryLossConfig:
     norm_order: float = 2.0
+    normalize_by_target_motion: bool = False
+    motion_scale_floor_m: float = 1e-4
 
 
 class TrackedTrajectoryLoss(nn.Module):
@@ -67,6 +71,17 @@ class TrackedTrajectoryLoss(nn.Module):
             tracked - target, ord=self.config.norm_order, dim=-1
         )
         loss = displacement[valid].mean() if valid.any() else zero
+        if self.config.normalize_by_target_motion:
+            target_motion = torch.linalg.vector_norm(
+                target - target[:, :1], ord=self.config.norm_order, dim=-1
+            )
+            motion_values = target_motion[valid]
+            motion_scale = (
+                motion_values.max()
+                if motion_values.numel()
+                else torch.tensor(0.0, device=target.device)
+            ).clamp_min(self.config.motion_scale_floor_m)
+            loss = loss / motion_scale
         return {"trajectory_loss": loss}
 
 
@@ -74,6 +89,8 @@ class TrackedTrajectoryLoss(nn.Module):
 class ChamferTrajectoryLossConfig:
     predicted_to_target_weight: float = 1.0
     target_to_predicted_weight: float = 1.0
+    normalize_by_object_scale: bool = False
+    object_scale_floor_m: float = 1e-3
 
 
 class ChamferTrajectoryLoss(nn.Module):
@@ -108,6 +125,10 @@ class ChamferTrajectoryLoss(nn.Module):
                     * distances.min(0).values.mean()
                 )
         loss = torch.stack(losses).mean() if losses else zero
+        if self.config.normalize_by_object_scale:
+            initial = target[:, 0]
+            object_scale = (initial.amax(dim=1) - initial.amin(dim=1)).amax()
+            loss = loss / object_scale.clamp_min(self.config.object_scale_floor_m)
         return {"chamfer_loss": loss}
 
 
@@ -231,6 +252,10 @@ class DynamicLPIPSLoss(nn.Module):
 class PhysicsLabelLossConfig:
     variance_floor: float = 1e-2
     nll_max: float = 100.0
+    E_mpa_mean: float = 0.008
+    E_mpa_std: float = 0.01
+    nu_mean: float = 0.3
+    nu_std: float = 0.1
 
 
 class PhysicsLabelLoss(nn.Module):
@@ -258,15 +283,21 @@ class PhysicsLabelLoss(nn.Module):
         material = F.binary_cross_entropy_with_logits(
             logits, one_hot, reduction="none"
         ).mean(dim=-1)[mask].mean()
+        e_target = batch["E"]
+        nu_target = batch["nu"]
+        e_pa = 10.0 ** (e_target.float() * E_STD + E_MEAN)
+        nu_physical = nu_target.float() * NU_STD + NU_MEAN
+        e_target = (e_pa / 1e6 - self.config.E_mpa_mean) / self.config.E_mpa_std
+        nu_target = (nu_physical - self.config.nu_mean) / self.config.nu_std
         return {
             "material_loss": material,
             "E_loss": self._regression(
-                backend_output["E_mu"], backend_output["E_var"], batch["E"], mask
+                backend_output["E_mu"], backend_output["E_var"], e_target, mask
             ),
             "nu_loss": self._regression(
                 backend_output["nu_mu"],
                 backend_output["nu_var"],
-                batch["nu"],
+                nu_target,
                 mask,
             ),
         }

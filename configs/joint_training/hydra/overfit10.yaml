@@ -8,3 +8,7 @@ defaults:
   - _self_
 
 seed: 0
+rollout_frames: 2
+mpm:
+  config:
+    cache_particle_selection: true

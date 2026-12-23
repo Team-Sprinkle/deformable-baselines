@@ -143,8 +143,16 @@ class PipelineValidator:
             "nu": float(nu.detach().mean()),
         }
         for key in (
-            "controller_particle_min_distance_grid",
+            "controller_particle_min_distance_m",
             "controller_initial_contact_count",
+            "substeps_per_frame",
+            "effective_sim_dt",
+            "elastic_wave_speed",
+            "mpm_domain_size_m",
+            "particle_volume_m3",
+            "particle_volume_sim",
+            "bulk_modulus_pa",
+            "shear_modulus_pa",
         ):
             value = output.get(key)
             if isinstance(value, torch.Tensor):

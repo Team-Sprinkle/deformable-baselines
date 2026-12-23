@@ -116,15 +116,53 @@ class ModuleFactory:
     def create_optimizer(self, model: torch.nn.Module):
         self._validate_targets(self.cfg.optimizer)
         optimizer_class = hydra.utils.get_class(self.cfg.optimizer._target_)
-        kwargs = {
+        optimizer_config = {
             key: value
             for key, value in OmegaConf.to_container(
                 self.cfg.optimizer, resolve=True
             ).items()
             if not key.startswith("_")
         }
-        parameters = [p for p in model.parameters() if p.requires_grad]
-        return optimizer_class(parameters, **kwargs)
+        group_specs = optimizer_config.pop("parameter_groups", {})
+        named_parameters = [
+            (name, parameter)
+            for name, parameter in model.named_parameters()
+            if parameter.requires_grad
+        ]
+        assigned: set[str] = set()
+        parameter_groups = []
+        for group_name, raw_spec in group_specs.items():
+            spec = dict(raw_spec)
+            tokens = tuple(spec.pop("tokens", ()))
+            matches = [
+                (name, parameter)
+                for name, parameter in named_parameters
+                if any(token in name for token in tokens)
+            ]
+            duplicate = [name for name, _ in matches if name in assigned]
+            if duplicate:
+                raise ValueError(
+                    f"Optimizer parameter groups overlap for {duplicate[:3]}"
+                )
+            if matches:
+                assigned.update(name for name, _ in matches)
+                parameter_groups.append(
+                    {
+                        "params": [parameter for _, parameter in matches],
+                        "group_name": group_name,
+                        **spec,
+                    }
+                )
+        remaining = [
+            parameter for name, parameter in named_parameters if name not in assigned
+        ]
+        if remaining:
+            parameter_groups.append(
+                {"params": remaining, "group_name": "default"}
+            )
+        if not parameter_groups:
+            raise ValueError("Model has no trainable parameters")
+        return optimizer_class(parameter_groups, **optimizer_config)
 
     def create_training_components(self) -> TrainingComponents:
         device = torch.device(self.cfg.device)

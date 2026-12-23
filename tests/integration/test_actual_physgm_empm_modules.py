@@ -10,6 +10,7 @@ import yaml
 
 from joint_training import (
     DifferentiableMPM,
+    EMPMDifferentiableSimulator,
     EMPMSimulatorConfig,
     PhysGMBackend,
     PhysGMDynamicRenderer,
@@ -103,8 +104,6 @@ def test_actual_empm_rollout_resets_and_renders_reasonably(actual_context) -> No
             max_particles=128,
             grid_size=16,
             sim_dt=1.0 / 6000.0,
-            E_max_pa=1e7,
-            smooth_E_bounds=True,
         )
     ).to("cuda:0")
     first = mpm(perception, batch)
@@ -134,3 +133,146 @@ def test_actual_empm_rollout_resets_and_renders_reasonably(actual_context) -> No
     assert losses["chamfer_loss"] > 0
     assert losses["dynamic_rendering_loss"] > 0
     assert 0 <= losses["dynamic_opacity_loss"] < 1
+
+
+def _cuboid_points(center: torch.Tensor, half_size: torch.Tensor) -> torch.Tensor:
+    signs = torch.tensor(
+        [
+            [-1, -1, -1],
+            [-1, -1, 1],
+            [-1, 1, -1],
+            [-1, 1, 1],
+            [1, -1, -1],
+            [1, -1, 1],
+            [1, 1, -1],
+            [1, 1, 1],
+        ],
+        device=center.device,
+        dtype=center.dtype,
+    )
+    return center + signs * half_size
+
+
+def test_synthetic_trajectory_optimizes_E_and_nu_without_labels() -> None:
+    device = torch.device("cuda:0")
+    axis = torch.linspace(0.04, 0.06, 3, device=device)
+    initial = torch.cartesian_prod(axis, axis, axis)
+    placeholder = initial.unsqueeze(0).repeat(2, 1, 1).unsqueeze(0)
+
+    base_center = torch.tensor([0.035, 0.05, 0.05], device=device)
+    half_size = torch.tensor([0.008, 0.025, 0.025], device=device)
+    controllers = []
+    for displacement in (
+        torch.tensor([0.004, 0.0, 0.0], device=device),
+        torch.tensor([0.0, 0.004, 0.0], device=device),
+    ):
+        controllers.append(
+            torch.stack(
+                [
+                    _cuboid_points(base_center, half_size),
+                    _cuboid_points(base_center + displacement, half_size),
+                ]
+            ).unsqueeze(0)
+        )
+
+    config = EMPMSimulatorConfig(
+        particle_source="rollout",
+        max_frames=2,
+        max_particles=27,
+        grid_size=8,
+        frame_dt=0.01,
+        sim_dt=0.0005,
+        density=1000.0,
+        controller_points_per_gripper=8,
+        controller_padding_cells=0.5,
+        grid_usable_fraction=0.7,
+        min_domain_size_m=0.08,
+        material_parameterization="empm_E_nu",
+        E_mpa_mean=0.008,
+        E_mpa_std=0.01,
+        nu_mean=0.3,
+        nu_std=0.1,
+        adaptive_cfl=True,
+        cfl_number=0.4,
+    )
+    simulator = EMPMDifferentiableSimulator(config).to(device)
+    true_E = torch.tensor([0.25], device=device)
+    true_nu = torch.tensor([-0.25], device=device)
+
+    def run(E_latent, nu_latent, controller, target):
+        backend = {
+            "gaussians": {"xyz": torch.zeros(1, 1, 3, device=device)},
+            "E_mu": E_latent,
+            "nu_mu": nu_latent,
+        }
+        batch = {
+            "sample_id": ["synthetic"],
+            "rollout": {
+                "object_points_m": target,
+                "controller_points_m": controller,
+            },
+        }
+        return simulator(backend, batch)["object_points_m"]
+
+    with torch.no_grad():
+        targets = [
+            run(true_E, true_nu, controller, placeholder).detach()
+            for controller in controllers
+        ]
+
+    E_latent = torch.nn.Parameter(torch.tensor([-0.5], device=device))
+    nu_latent = torch.nn.Parameter(torch.tensor([0.5], device=device))
+
+    def objective(E_value, nu_value):
+        value = torch.zeros((), device=device)
+        for controller, target in zip(controllers, targets):
+            predicted = run(E_value, nu_value, controller, target)
+            scale = (
+                (target[:, 1:] - target[:, :1])
+                .norm(dim=-1)
+                .amax()
+                .clamp_min(1e-5)
+            )
+            value = value + (
+                (predicted[:, 1:] - target[:, 1:]) / scale
+            ).square().mean()
+        return value
+
+    initial_loss = objective(E_latent, nu_latent)
+    analytic = torch.autograd.grad(
+        initial_loss, (E_latent, nu_latent), retain_graph=False
+    )
+    epsilon = 1e-2
+    numeric = []
+    with torch.no_grad():
+        for index in range(2):
+            plus = [E_latent.detach().clone(), nu_latent.detach().clone()]
+            minus = [E_latent.detach().clone(), nu_latent.detach().clone()]
+            plus[index] += epsilon
+            minus[index] -= epsilon
+            numeric.append(
+                float((objective(*plus) - objective(*minus)) / (2.0 * epsilon))
+            )
+    analytic_values = [float(value.item()) for value in analytic]
+    assert all(
+        analytic_value * numeric_value > 0
+        for analytic_value, numeric_value in zip(analytic_values, numeric)
+    ), f"adjoint mismatch: analytic={analytic_values}, numeric={numeric}"
+
+    optimizer = torch.optim.Adam(
+        [
+            {"params": [E_latent], "lr": 0.05},
+            {"params": [nu_latent], "lr": 0.01},
+        ]
+    )
+    losses = []
+    for _ in range(60):
+        optimizer.zero_grad(set_to_none=True)
+        loss = objective(E_latent, nu_latent)
+        loss.backward()
+        optimizer.step()
+        losses.append(float(loss.detach()))
+
+    assert losses[-1] < 0.6 * losses[0]
+    assert abs(E_latent.item() - true_E.item()) < abs(-0.5 - true_E.item())
+    assert abs(nu_latent.item() - true_nu.item()) < abs(0.5 - true_nu.item())

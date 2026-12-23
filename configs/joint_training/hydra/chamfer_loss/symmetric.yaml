@@ -3,3 +3,5 @@ config:
   _target_: joint_training.loss_components.ChamferTrajectoryLossConfig
   predicted_to_target_weight: 1.0
   target_to_predicted_weight: 1.0
+  normalize_by_object_scale: true
+  object_scale_floor_m: 0.001

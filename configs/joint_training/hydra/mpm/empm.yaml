@@ -4,40 +4,53 @@ config:
   particle_source: gaussians
   max_frames: ${rollout_frames}
   max_particles: 256
-  grid_size: 16
+  grid_size: 100
   grid_lim: 1.0
   frame_dt: ${frame_dt}
-  sim_dt: 0.00016666666666666666
+  sim_dt: 0.001
   density: 2000.0
   particle_volume_scale: 1.0
+  coordinate_mode: empm
+  empm_coordinate_scale_m: 5.0
+  particle_volume_mode: fixed
+  fixed_particle_volume: 0.00001
+  controller_velocity_mode: empm_displacement
+  empm_controller_velocity_scale: 100.0
+  add_empm_ground: true
   material: jelly
-  gravity: [0.0, 0.0, 0.0]
+  gravity: [0.0, 0.0, -9.8]
   rpic_damping: 0.0
-  grid_v_damping_scale: 1.1
+  grid_v_damping_scale: 0.98
   plastic_viscosity: 0.0
   softening: 0.1
   friction_angle: 25.0
   yield_stress: null
   hardening: null
   xi: null
-  add_bounding_box: true
-  E_min_pa: 1000.0
-  E_max_pa: 10000000.0
-  E_log10_mean: 7.387210
-  E_log10_std: 2.456477
-  nu_mean: 0.398
-  nu_std: 0.111
-  smooth_E_bounds: true
+  add_bounding_box: false
+  material_parameterization: empm_E_nu
+  E_mpa_mean: 0.008
+  E_mpa_std: 0.01
+  E_mpa_min: 0.000001
+  E_mpa_max: 1.0
+  nu_mean: 0.3
+  nu_std: 0.1
   controller_points_per_gripper: 768
+  controller_padding_cells: 1.0
   align_gaussians_to_observation: true
   covariance_epsilon: 0.000001
   grid_usable_fraction: 0.6
+  min_domain_size_m: 0.02
   alignment_quantile: 0.95
   alignment_min_radius_m: 0.0001
   alignment_scale_min: 0.01
   alignment_scale_max: 100.0
   nu_min: 0.01
-  nu_max: 0.49
+  nu_max: 0.45
+  adaptive_cfl: false
+  cfl_number: 0.4
+  max_substeps_per_frame: 10000
   opacity_selection: topk
+  cache_particle_selection: false
   adjoint_max_abs: 10000.0
   initial_position_grad_scale: 1.0

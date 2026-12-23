@@ -69,6 +69,23 @@ bash scripts/joint_training/run_overfit10.sh
 Use `OVERFIT_STEPS` and `OVERFIT_TARGET_LOSS` to change the default 2000 steps
 and 0.01 all-sample loss threshold.
 
+Material optimization directly predicts EMPM's `E` in MPa and dimensionless
+`nu`; `E` is multiplied by `1e6` at the Warp boundary. The two heads use
+separate optimizer groups and EMA-RMS gradient normalization.
+The default forward path matches EMPM's internal convention: metric observations
+are mapped with `x_sim = 0.5 + x_m / 5` into a unit grid, simulated with
+`grid_size=100`, `frame_dt=0.01`, `sim_dt=0.001`, fixed particle volume `1e-5`,
+gravity, sticky ground, and per-frame controller displacement as velocity, then
+mapped back with `x_m = (x_sim - 0.5) * 5`. This is EMPM-compatible rather than
+an SI-internal MPM. Trajectory and Chamfer losses remain metric after inversion.
+Deform360 has no EMPM `ctrl_param.pkl`, so its controller point-cloud bounding
+box receives EMPM's 0.01-unit (`csize`) padding and the default controller
+`vscale=100`.
+The direct parameter centers correspond to EMPM's default approximately
+`E=0.008 MPa`, `nu=0.3` initial guess.
+The deterministic profile also caches each sample's initial opacity-selected
+particle indices so head updates cannot discontinuously change the MPM object.
+
 ## Per-step validation
 
 `PipelineValidator` runs at every module boundary and optimizer step. It checks

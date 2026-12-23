@@ -13,6 +13,7 @@ from joint_training.loss_components import (
     DynamicLPIPSLossConfig,
     PhysicsLabelLoss,
     TrackedTrajectoryLoss,
+    TrackedTrajectoryLossConfig,
 )
 from joint_training.losses import UnifiedTrainingLoss
 
@@ -50,6 +51,21 @@ def test_tracked_trajectory_component() -> None:
     }
     loss = TrackedTrajectoryLoss()(_backend(), output, batch)["trajectory_loss"]
     assert loss.item() == pytest.approx(math.sqrt(3.0))
+
+
+def test_tracked_trajectory_can_be_normalized_by_observed_motion() -> None:
+    batch = _trajectory_batch()
+    target = batch["rollout"]["object_points_m"]
+    target[:, 1, :, 0] = 2.0
+    output = {
+        "object_points_m": target + 1.0,
+        "tracked_object_points_m": target + 1.0,
+    }
+    component = TrackedTrajectoryLoss(
+        TrackedTrajectoryLossConfig(normalize_by_target_motion=True)
+    )
+    loss = component(_backend(), output, batch)["trajectory_loss"]
+    assert loss.item() == pytest.approx(math.sqrt(3.0) / 2.0)
 
 
 def test_chamfer_component_supports_different_point_counts() -> None:

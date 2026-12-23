@@ -2,3 +2,5 @@ _target_: joint_training.loss_components.TrackedTrajectoryLoss
 config:
   _target_: joint_training.loss_components.TrackedTrajectoryLossConfig
   norm_order: 2.0
+  normalize_by_target_motion: true
+  motion_scale_floor_m: 0.0001

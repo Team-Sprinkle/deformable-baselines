@@ -23,7 +23,7 @@ device: cuda:0
 seed: 0
 image_size: 256
 rollout_frames: 2
-frame_dt: 0.03333333333333333
+frame_dt: 0.01
 render_near_plane: 0.001
 render_far_plane: 10.0
 render_background_rgb: [1.0, 1.0, 1.0]
