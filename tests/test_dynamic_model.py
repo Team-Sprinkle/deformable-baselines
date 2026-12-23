@@ -233,26 +233,6 @@ def test_chamfer_allows_gaussian_and_track_count_mismatch() -> None:
     assert backend.offset.grad is not None
 
 
-def test_gaussian_similarity_alignment_matches_observed_scale_and_center() -> None:
-    predicted = torch.tensor(
-        [[-2.0, 0.0, 0.0], [2.0, 0.0, 0.0]], requires_grad=True
-    )
-    observed = torch.tensor([[-0.1, 1.0, 0.0], [0.1, 1.0, 0.0]])
-    aligned = EMPMDifferentiableSimulator()._align_to_observation(
-        predicted, observed
-    )
-    torch.testing.assert_close(aligned.mean(0), observed.mean(0))
-    observed_radius = torch.linalg.vector_norm(
-        observed - observed.mean(0), dim=-1
-    ).quantile(0.95)
-    aligned_radius = torch.linalg.vector_norm(
-        aligned - aligned.mean(0), dim=-1
-    ).quantile(0.95)
-    torch.testing.assert_close(aligned_radius, observed_radius)
-    aligned.sum().backward()
-    assert predicted.grad is not None
-
-
 def test_mpm_deformed_covariance_is_strictly_psd() -> None:
     simulator = EMPMDifferentiableSimulator(
         EMPMSimulatorConfig(covariance_epsilon=1e-6)
@@ -267,11 +247,11 @@ def test_mpm_deformed_covariance_is_strictly_psd() -> None:
             "opacity": torch.zeros(1, 2, 1),
         }
     }
-    deformation = torch.eye(3).repeat(2, 2, 1, 1)
-    result = simulator._deform_gaussians(
+    deformation = torch.eye(3).repeat(1, 2, 2, 1, 1)
+    result = simulator._deform_gaussians_batched(
         backend,
-        torch.tensor([0, 1]),
-        torch.zeros(2, 2, 3),
+        torch.tensor([[0, 1]]),
+        torch.zeros(1, 2, 2, 3),
         deformation,
     )
     eigenvalues = torch.linalg.eigvalsh(result["covariance"])

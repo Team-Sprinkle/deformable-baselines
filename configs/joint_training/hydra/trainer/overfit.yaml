@@ -13,7 +13,7 @@ config:
   gradient_normalization_target: 1.0
   gradient_normalization_epsilon: 0.000000000001
   gradient_normalization_max_scale: 100.0
-  use_amp: false
+  use_amp: true
   amp_dtype: bf16
   output_dir: ${repo_root}/outputs/joint_training_overfit10
   checkpoint_every: 100

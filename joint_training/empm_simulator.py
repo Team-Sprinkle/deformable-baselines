@@ -191,15 +191,13 @@ class EMPMDifferentiableSimulator(nn.Module):
         self.config = config or EMPMSimulatorConfig()
         self.config.validate()
         self._particle_selection_cache: dict[str, torch.Tensor] = {}
+        self._batch_selection_cache: dict[tuple[str, ...], torch.Tensor] = {}
 
     def forward(
         self, backend_output: Mapping[str, Any], batch: Mapping[str, Any]
     ) -> dict[str, torch.Tensor]:
         try:
             import warp as wp
-            from .empm_mpm.interface import MPMDifferentiableSimulationTrail
-            from .empm_mpm.mpm_data_structure import MPMModelStruct, MPMStateStruct
-            from .empm_mpm.mpm_solver_diff import MPMWARPDiff
         except ImportError as exc:
             raise ImportError(
                 "EMPMDifferentiableSimulator requires warp-lang==1.8.1 and "
@@ -207,90 +205,151 @@ class EMPMDifferentiableSimulator(nn.Module):
             ) from exc
 
         xyz = backend_output["gaussians"]["xyz"]
-        if xyz.shape[0] != 1:
-            raise ValueError("The initial differentiable EMPM adapter requires batch size 1")
+        if xyz.shape[0] < 1:
+            raise ValueError("EMPM batch cannot be empty")
+        wp.set_mempool_enabled(str(xyz.device), True)
+        wp.set_mempool_release_threshold(str(xyz.device), 0)
+        return self._forward_batch(backend_output, batch, wp)
+
+    def _forward_batch(self, backend_output, batch, wp) -> dict[str, torch.Tensor]:
+        """Run multiple scenes in one packed Warp grid and kernel sequence."""
+
+        from .empm_mpm.interface import MPMDifferentiableSimulationTrail
+        from .empm_mpm.mpm_data_structure import MPMModelStruct, MPMStateStruct
+        from .empm_mpm.mpm_solver_diff import MPMWARPDiff
+
+        xyz = backend_output["gaussians"]["xyz"]
+        batch_size = xyz.shape[0]
         device = xyz.device
-        rollout = batch.get("rollout", {})
-        target = rollout.get("object_points_m")
-        controllers = rollout.get("controller_points_m")
-        if not isinstance(target, torch.Tensor) or not isinstance(
-            controllers, torch.Tensor
+        object_values = batch["rollout"]["object_points_m"]
+        controller_values = batch["rollout"]["controller_points_m"]
+        visibility_values = batch["rollout"]["point_visibility"]
+        motion_values = batch["rollout"]["motion_valid"]
+        if not all(
+            isinstance(value, torch.Tensor) and value.shape[0] == batch_size
+            for value in (
+                object_values,
+                controller_values,
+                visibility_values,
+                motion_values,
+            )
         ):
-            raise KeyError("EMPM rollout requires object and controller trajectories")
-
-        frames = min(self.config.max_frames, target.shape[1])
-        if frames < 2:
-            raise ValueError("EMPM rollout needs at least two target frames")
+            raise TypeError("Batched EMPM requires fixed-shape rollout tensors")
+        frames = min(self.config.max_frames, object_values.shape[1])
+        sample_ids = batch.get(
+            "sample_id", list(map(str, range(batch_size)))
+        )
+        target_tensor = object_values[:, :frames]
+        visibility_tensor = visibility_values[:, :frames].bool()
+        motion_tensor = motion_values[:, :frames].bool()
         gaussian_indices = None
+        particle_count = self.config.max_particles
+        if target_tensor.shape[2] != particle_count:
+            raise ValueError("Dataset object point count must equal max_particles")
+
         if self.config.particle_source == "rollout":
-            initial_metric = target[0, 0]
+            initial_metric = target_tensor[:, 0]
         else:
-            sample_ids = batch.get("sample_id", [])
-            sample_key = (
-                str(sample_ids[0])
-                if isinstance(sample_ids, list) and len(sample_ids) == 1
-                else None
-            )
-            initial_model, gaussian_indices = self._select_gaussians(
-                backend_output, sample_key=sample_key
-            )
-            initial_metric = transform_points(
-                initial_model.unsqueeze(0), batch["metric"]["model_to_world"]
-            )[0]
-            if self.config.align_gaussians_to_observation:
-                initial_metric = self._align_to_observation(
-                    initial_metric, target[0, 0]
+            cache_key = tuple(str(value) for value in sample_ids)
+            cached = self._batch_selection_cache.get(cache_key)
+            if self.config.cache_particle_selection and cached is not None:
+                gaussian_indices = cached.to(device)
+            else:
+                opacity = backend_output["gaussians"]["opacity"].reshape(
+                    batch_size, -1
                 )
-
-        if self.config.coordinate_mode == "empm":
-            domain_size_m = self.config.grid_lim
-            origin_m = torch.zeros(3, device=device)
-            initial_grid = (
-                0.5 + initial_metric / self.config.empm_coordinate_scale_m
-            ).contiguous().float()
-            controller_grid = (
-                0.5
-                + controllers[0, :frames] / self.config.empm_coordinate_scale_m
-            ).contiguous().float()
-        else:
-            initial_grid, controller_grid, origin_m, domain_size_m = (
-                self._metric_domain(initial_metric, controllers[0, :frames])
+                if self.config.opacity_selection == "topk":
+                    gaussian_indices = opacity.topk(particle_count, dim=1).indices
+                else:
+                    gaussian_indices = torch.arange(
+                        particle_count, device=device
+                    ).expand(batch_size, -1)
+                if self.config.cache_particle_selection:
+                    self._batch_selection_cache[cache_key] = (
+                        gaussian_indices.detach().cpu()
+                    )
+            batch_index = torch.arange(batch_size, device=device)[:, None]
+            initial_model = backend_output["gaussians"]["xyz"][
+                batch_index, gaussian_indices
+            ]
+            initial_metric = transform_points(
+                initial_model, batch["metric"]["model_to_world"]
             )
-        particle_count = initial_grid.shape[0]
-        e_pa, nu, bulk_pa, shear_pa = self._decode_material(
-            backend_output, device
-        )
-        substeps = max(1, int(self.config.frame_dt / self.config.sim_dt))
-        effective_sim_dt = self.config.sim_dt
-        total_substeps = (frames - 1) * substeps
+            if self.config.align_gaussians_to_observation:
+                predicted_center = initial_metric.detach().mean(dim=1, keepdim=True)
+                observed_center = target_tensor[:, 0].detach().mean(
+                    dim=1, keepdim=True
+                )
+                predicted_radius = torch.linalg.vector_norm(
+                    initial_metric.detach() - predicted_center, dim=-1
+                ).quantile(self.config.alignment_quantile, dim=1)
+                observed_radius = torch.linalg.vector_norm(
+                    target_tensor[:, 0].detach() - observed_center, dim=-1
+                ).quantile(self.config.alignment_quantile, dim=1)
+                scale = (
+                    observed_radius.clamp_min(self.config.alignment_min_radius_m)
+                    / predicted_radius.clamp_min(
+                        self.config.alignment_min_radius_m
+                    )
+                ).clamp(
+                    self.config.alignment_scale_min,
+                    self.config.alignment_scale_max,
+                )
+                initial_metric = (
+                    initial_metric - predicted_center
+                ) * scale[:, None, None] + observed_center
 
-        zero_velocity = torch.zeros_like(initial_grid)
-        particle_volume = (
-            self.config.fixed_particle_volume
-            if self.config.particle_volume_mode == "fixed"
-            else self._particle_volume_m3(initial_grid, domain_size_m)
-        )
+        scene_offsets = torch.arange(
+            batch_size, device=device, dtype=torch.float32
+        ).view(batch_size, 1, 1)
+        initial_sim = 0.5 + initial_metric / self.config.empm_coordinate_scale_m
+        initial_sim[..., :1] = initial_sim[..., :1] + scene_offsets
+        initial_packed = initial_sim.reshape(-1, 3).contiguous().float()
+
+        controller_sim = (
+            0.5
+            + controller_values[:, :frames] / self.config.empm_coordinate_scale_m
+        ).clone()
+        controller_sim[..., 0] += torch.arange(
+            batch_size, device=device, dtype=controller_sim.dtype
+        ).view(batch_size, 1, 1)
+        controller_packed = controller_sim.permute(1, 0, 2, 3).reshape(
+            frames, -1, 3
+        ).contiguous().float()
+
+        e_pa, nu, bulk_pa, shear_pa = self._decode_material(backend_output, device)
+        e_particles = e_pa.repeat_interleave(particle_count)
+        nu_particles = nu.repeat_interleave(particle_count)
+        substeps = max(1, int(self.config.frame_dt / self.config.sim_dt))
+        total_substeps = (frames - 1) * substeps
+        total_particles = initial_packed.shape[0]
+        zero_velocity = torch.zeros_like(initial_packed)
         volume = torch.full(
-            (particle_count,), particle_volume, device=device, dtype=torch.float32
+            (total_particles,),
+            self.config.fixed_particle_volume,
+            device=device,
+            dtype=torch.float32,
         )
         density = torch.full(
-            (particle_count,), self.config.density, device=device, dtype=torch.float32
+            (total_particles,), self.config.density, device=device, dtype=torch.float32
         )
-        selection = torch.ones(
-            particle_count, device=device, dtype=torch.bool
+        selection = torch.ones(total_particles, device=device, dtype=torch.bool)
+        grid_shape = (
+            batch_size * self.config.grid_size,
+            self.config.grid_size,
+            self.config.grid_size,
         )
-        e_input = e_pa[0] / 1e6
-        nu_input = nu[0]
+        grid_lim = float(batch_size) * self.config.grid_lim
 
         state = MPMStateStruct()
-        state.init(particle_count, device=str(device), requires_grad=True)
+        state.init(total_particles, device=str(device), requires_grad=True)
         state.from_torch(
-            initial_grid,
+            initial_packed,
             volume,
             None,
             zero_velocity,
-            n_grid=self.config.grid_size,
-            grid_lim=domain_size_m,
+            n_grid=grid_shape,
+            grid_lim=grid_lim,
             device=str(device),
             requires_grad=True,
         )
@@ -301,61 +360,52 @@ class EMPMDifferentiableSimulator(nn.Module):
             update_mass=True,
         )
         model = MPMModelStruct()
-        model.init(particle_count, device=str(device), requires_grad=True)
+        model.init(total_particles, device=str(device), requires_grad=True)
         model.init_other_params(
-            n_grid=self.config.grid_size,
-            grid_lim=domain_size_m,
-            device=str(device),
+            n_grid=grid_shape, grid_lim=grid_lim, device=str(device)
         )
         model.gravitational_accelaration = wp.vec3(*self.config.gravity)
         solver = MPMWARPDiff()
         solver.initialize(
-            particle_count,
-            n_grid=self.config.grid_size,
-            grid_lim=domain_size_m,
+            total_particles,
+            n_grid=grid_shape,
+            grid_lim=grid_lim,
             device=str(device),
         )
-        material_parameters = {
-            "material": self.config.material,
-            "rpic_damping": self.config.rpic_damping,
-            "grid_v_damping_scale": self.config.grid_v_damping_scale,
-            "plastic_viscosity": self.config.plastic_viscosity,
-            "softening": self.config.softening,
-            "friction_angle": self.config.friction_angle,
-        }
-        for name in ("yield_stress", "hardening", "xi"):
-            value = getattr(self.config, name)
-            if value is not None:
-                material_parameters[name] = value
         solver.set_parameters_dict(
-            model, state, material_parameters, device=str(device)
+            model,
+            state,
+            {
+                "material": self.config.material,
+                "rpic_damping": self.config.rpic_damping,
+                "grid_v_damping_scale": self.config.grid_v_damping_scale,
+                "plastic_viscosity": self.config.plastic_viscosity,
+                "softening": self.config.softening,
+                "friction_angle": self.config.friction_angle,
+            },
+            device=str(device),
         )
-        if self.config.add_bounding_box:
-            solver.add_bounding_box()
-        if self.config.add_empm_ground:
-            solver.add_surface_collider(
-                (0.0, 0.0, 0.5), (0.0, 0.0, 1.0), "sticky", 0.0
-            )
+        solver.add_surface_collider(
+            (0.0, 0.0, 0.5), (0.0, 0.0, 1.0), "sticky", 0.0
+        )
         boundary_diagnostics = self._add_controller_boundaries(
-            solver, controller_grid, initial_grid, substeps, domain_size_m, wp
+            solver,
+            controller_packed,
+            initial_packed,
+            substeps,
+            self.config.grid_lim,
         )
-        if self.config.coordinate_mode == "empm":
-            boundary_diagnostics["controller_particle_min_distance_m"] = (
-                boundary_diagnostics["controller_particle_min_distance_m"]
-                * self.config.empm_coordinate_scale_m
-            )
-
-        simulated_grid, simulated_F = MPMDifferentiableSimulationTrail.apply(
+        simulated, simulated_F = MPMDifferentiableSimulationTrail.apply(
             solver,
             state,
             model,
             substeps,
-            effective_sim_dt,
+            self.config.sim_dt,
             total_substeps,
-            initial_grid,
+            initial_packed,
             zero_velocity,
-            e_input,
-            nu_input,
+            e_particles,
+            nu_particles,
             density,
             selection,
             None,
@@ -365,53 +415,51 @@ class EMPMDifferentiableSimulator(nn.Module):
             True,
             0,
         )
-        simulated_grid = torch.cat([initial_grid.unsqueeze(0), simulated_grid], dim=0)
-        identity_F = torch.eye(3, device=device).expand(1, particle_count, 3, 3)
-        simulated_F = torch.cat([identity_F, simulated_F], dim=0)
+        simulated = torch.cat([initial_packed.unsqueeze(0), simulated], dim=0)
+        identity = torch.eye(3, device=device).expand(1, total_particles, 3, 3)
+        simulated_F = torch.cat([identity, simulated_F], dim=0)
+        simulated = simulated.view(frames, batch_size, particle_count, 3)
+        simulated[..., 0] -= torch.arange(
+            batch_size, device=device, dtype=simulated.dtype
+        ).view(1, batch_size, 1)
         simulated_metric = (
-            (simulated_grid - 0.5) * self.config.empm_coordinate_scale_m
-            if self.config.coordinate_mode == "empm"
-            else simulated_grid + origin_m
-        )
+            simulated - 0.5
+        ) * self.config.empm_coordinate_scale_m
+        simulated_metric = simulated_metric.permute(1, 0, 2, 3).contiguous()
+        deformation = simulated_F.view(
+            frames, batch_size, particle_count, 3, 3
+        ).permute(1, 0, 2, 3, 4).contiguous()
         output = {
-            "object_points_m": simulated_metric.unsqueeze(0),
+            "object_points_m": simulated_metric,
+            "target_object_points_m": target_tensor,
+            "target_visibility": visibility_tensor,
+            "target_motion_valid": motion_tensor,
             "E_pa": e_pa,
             "nu": nu,
             "bulk_modulus_pa": bulk_pa,
             "shear_modulus_pa": shear_pa,
-            "mpm_domain_size_m": torch.tensor(
-                domain_size_m
-                * (
-                    self.config.empm_coordinate_scale_m
-                    if self.config.coordinate_mode == "empm"
-                    else 1.0
-                ),
-                device=device,
-            ),
             "substeps_per_frame": torch.tensor(float(substeps), device=device),
-            "effective_sim_dt": torch.tensor(effective_sim_dt, device=device),
+            "effective_sim_dt": torch.tensor(self.config.sim_dt, device=device),
+            "particle_volume_sim": torch.tensor(
+                self.config.fixed_particle_volume, device=device
+            ),
             **boundary_diagnostics,
         }
-        output[
-            "particle_volume_sim"
-            if self.config.coordinate_mode == "empm"
-            else "particle_volume_m3"
-        ] = torch.tensor(particle_volume, device=device)
         if gaussian_indices is not None:
             simulated_model = transform_points(
-                simulated_metric.unsqueeze(0), batch["metric"]["world_to_model"]
-            )[0]
-            output["gaussian_xyz_model"] = simulated_model.unsqueeze(0)
-            output["gaussian_indices"] = gaussian_indices.unsqueeze(0)
-            world_to_model = batch["metric"]["world_to_model"][0, :3, :3]
-            model_to_world = batch["metric"]["model_to_world"][0, :3, :3]
-            deformation_model = (
-                world_to_model.view(1, 1, 3, 3)
-                @ simulated_F
-                @ model_to_world.view(1, 1, 3, 3)
+                simulated_metric, batch["metric"]["world_to_model"]
             )
-            output["deformation_gradients_model"] = deformation_model.unsqueeze(0)
-            output["deformed_gaussians"] = self._deform_gaussians(
+            output["gaussian_xyz_model"] = simulated_model
+            output["gaussian_indices"] = gaussian_indices
+            world_to_model = batch["metric"]["world_to_model"][:, :3, :3]
+            model_to_world = batch["metric"]["model_to_world"][:, :3, :3]
+            deformation_model = (
+                world_to_model[:, None, None]
+                @ deformation
+                @ model_to_world[:, None, None]
+            )
+            output["deformation_gradients_model"] = deformation_model
+            output["deformed_gaussians"] = self._deform_gaussians_batched(
                 backend_output,
                 gaussian_indices,
                 simulated_model,
@@ -444,18 +492,17 @@ class EMPMDifferentiableSimulator(nn.Module):
         bulk_pa = e_pa / (3.0 * (1.0 - 2.0 * nu))
         return e_pa, nu, bulk_pa, shear_pa
 
-    def _deform_gaussians(
+    def _deform_gaussians_batched(
         self,
         backend_output: Mapping[str, Any],
         indices: torch.Tensor,
         xyz_model: torch.Tensor,
         deformation_model: torch.Tensor,
     ) -> dict[str, torch.Tensor]:
-        """Transport the selected Gaussian state with MPM x and F."""
-
         gaussians = backend_output["gaussians"]
-        scale = gaussians["scale"][0, indices].float().exp()
-        rotation = gaussians["rotation"][0, indices].float()
+        batch_index = torch.arange(indices.shape[0], device=indices.device)[:, None]
+        scale = gaussians["scale"][batch_index, indices].float().exp()
+        rotation = gaussians["rotation"][batch_index, indices].float()
         rotation_matrix = _quaternion_to_matrix(rotation)
         covariance_initial = (
             rotation_matrix
@@ -464,7 +511,7 @@ class EMPMDifferentiableSimulator(nn.Module):
         )
         covariance = (
             deformation_model
-            @ covariance_initial.unsqueeze(0)
+            @ covariance_initial[:, None]
             @ deformation_model.transpose(-1, -2)
         )
         covariance = 0.5 * (covariance + covariance.transpose(-1, -2))
@@ -472,110 +519,15 @@ class EMPMDifferentiableSimulator(nn.Module):
             3, device=covariance.device
         )
         return {
-            "xyz": xyz_model.unsqueeze(0),
-            "covariance": covariance.unsqueeze(0),
-            "feature": gaussians["feature"][0, indices].unsqueeze(0),
-            "opacity": gaussians["opacity"][0, indices].unsqueeze(0),
-            "indices": indices.unsqueeze(0),
+            "xyz": xyz_model,
+            "covariance": covariance,
+            "feature": gaussians["feature"][batch_index, indices],
+            "opacity": gaussians["opacity"][batch_index, indices],
+            "indices": indices,
         }
 
-    def _select_gaussians(
-        self,
-        backend_output: Mapping[str, Any],
-        *,
-        sample_key: str | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        gaussians = backend_output["gaussians"]
-        xyz = gaussians["xyz"][0]
-        count = min(xyz.shape[0], self.config.max_particles)
-        if self.config.cache_particle_selection and sample_key is not None:
-            cached = self._particle_selection_cache.get(sample_key)
-            if cached is not None:
-                indices = cached.to(xyz.device)
-                if indices.numel() == count and indices.max() < xyz.shape[0]:
-                    return xyz[indices], indices
-        opacity = gaussians.get("opacity")
-        if isinstance(opacity, torch.Tensor) and self.config.opacity_selection == "topk":
-            scores = opacity[0].reshape(-1)
-            indices = scores.topk(count).indices
-        else:
-            indices = torch.arange(count, device=xyz.device)
-        if self.config.cache_particle_selection and sample_key is not None:
-            self._particle_selection_cache[sample_key] = indices.detach().cpu()
-        return xyz[indices], indices
-
-    def _metric_domain(
-        self, points_m: torch.Tensor, controllers_m: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, float]:
-        """Translate metric coordinates into a metric MPM domain without scaling."""
-
-        per_gripper = self.config.controller_points_per_gripper
-        if controllers_m.shape[1] % per_gripper != 0:
-            raise ValueError(
-                "Controller point count must be divisible by controller_points_per_gripper"
-            )
-        gripper_centers = controllers_m.detach().reshape(
-            controllers_m.shape[0], -1, per_gripper, 3
-        ).mean(dim=2)
-        domain_points = torch.cat(
-            [points_m.detach(), gripper_centers.reshape(-1, 3)], dim=0
-        )
-        lower = domain_points.amin(dim=0)
-        upper = domain_points.amax(dim=0)
-        center = 0.5 * (lower + upper)
-        span = float((upper - lower).amax().cpu())
-        domain_size_m = max(
-            span / self.config.grid_usable_fraction,
-            self.config.min_domain_size_m,
-        )
-        origin_m = center - 0.5 * domain_size_m
-        particles_local_m = (points_m - origin_m).contiguous().float()
-        controllers_local_m = (
-            controllers_m - origin_m.view(1, 1, 3)
-        ).contiguous().float()
-        return particles_local_m, controllers_local_m, origin_m, domain_size_m
-
-    def _particle_volume_m3(
-        self, particles_local_m: torch.Tensor, domain_size_m: float
-    ) -> float:
-        """Estimate SI particle volume from occupied metric grid cells."""
-
-        cell_size_m = domain_size_m / self.config.grid_size
-        cell_indices = torch.floor(
-            particles_local_m.detach() / cell_size_m
-        ).long().clamp(0, self.config.grid_size - 1)
-        occupied_cells = int(torch.unique(cell_indices, dim=0).shape[0])
-        total_volume_m3 = (
-            occupied_cells
-            * cell_size_m**3
-            * self.config.particle_volume_scale
-        )
-        return total_volume_m3 / particles_local_m.shape[0]
-
-    def _align_to_observation(
-        self, predicted_m: torch.Tensor, observed_m: torch.Tensor
-    ) -> torch.Tensor:
-        """Apply a detached isotropic similarity alignment for interaction."""
-
-        predicted_center = predicted_m.detach().mean(dim=0)
-        observed_center = observed_m.detach().mean(dim=0)
-        predicted_radius = torch.linalg.vector_norm(
-            predicted_m.detach() - predicted_center, dim=-1
-        ).quantile(self.config.alignment_quantile).clamp_min(
-            self.config.alignment_min_radius_m
-        )
-        observed_radius = torch.linalg.vector_norm(
-            observed_m.detach() - observed_center, dim=-1
-        ).quantile(self.config.alignment_quantile).clamp_min(
-            self.config.alignment_min_radius_m
-        )
-        scale = (observed_radius / predicted_radius).clamp(
-            self.config.alignment_scale_min, self.config.alignment_scale_max
-        )
-        return (predicted_m - predicted_center) * scale + observed_center
-
     def _add_controller_boundaries(
-        self, solver, controllers, particles, substeps, domain_size_m, wp
+        self, solver, controllers, particles, substeps, domain_size_m
     ) -> dict[str, torch.Tensor]:
         per_gripper = self.config.controller_points_per_gripper
         total_points = controllers.shape[1]
@@ -584,60 +536,55 @@ class EMPMDifferentiableSimulator(nn.Module):
                 f"Controller point count {total_points} is not divisible by {per_gripper}"
             )
         grippers = total_points // per_gripper
-        centers = []
-        minimum_distances = []
-        initial_contact_counts = []
-        for gripper in range(grippers):
-            block = controllers[
-                :, gripper * per_gripper : (gripper + 1) * per_gripper
-            ]
-            center = block.mean(dim=1)
-            half_size = (block[0] - center[0]).abs().amax(dim=0)
-            half_size = half_size + (
-                self.config.controller_padding_cells
-                * domain_size_m
-                / self.config.grid_size
+        blocks = controllers.reshape(
+            controllers.shape[0], grippers, per_gripper, 3
+        )
+        centers = blocks.mean(dim=2)
+        half_sizes = (blocks[0] - centers[0, :, None]).abs().amax(dim=1)
+        half_sizes = half_sizes + (
+            self.config.controller_padding_cells
+            * domain_size_m
+            / self.config.grid_size
+        )
+        total_steps = (controllers.shape[0] - 1) * substeps
+        step_indices = torch.arange(total_steps, device=controllers.device)
+        frame_indices = torch.div(step_indices, substeps, rounding_mode="floor")
+        frame_indices = frame_indices.clamp_max(controllers.shape[0] - 2)
+        start = centers[frame_indices]
+        end = centers[frame_indices + 1]
+        if self.config.controller_velocity_mode == "empm_displacement":
+            velocities = (
+                end - start
+            ) * self.config.empm_controller_velocity_scale
+            local_steps = torch.remainder(step_indices, substeps).to(
+                controllers.dtype
             )
-            distance = torch.linalg.vector_norm(
-                particles - center[0].unsqueeze(0), dim=-1
+            substep_centers = (
+                start
+                + local_steps[:, None, None]
+                * self.config.sim_dt
+                * velocities
             )
-            minimum_distances.append(distance.min())
-            initial_contact_counts.append(
-                ((particles - center[0]).abs() < half_size).all(dim=-1).sum()
-            )
-            centers.append(center)
-            solver.set_velocity_on_cuboid(
-                center[0].detach().cpu().tolist(),
-                half_size.detach().cpu().tolist(),
-                [0.0, 0.0, 0.0],
-            )
-
-        def callback(step: int) -> None:
-            frame = min(step // substeps, controllers.shape[0] - 2)
-            fraction = (step % substeps) / float(substeps)
-            for gripper, center in enumerate(centers):
-                start = center[frame]
-                end = center[frame + 1]
-                param = solver.collider_params[1 + gripper]
-                if self.config.controller_velocity_mode == "empm_displacement":
-                    velocity = (
-                        (end - start)
-                        * self.config.empm_controller_velocity_scale
-                    )
-                else:
-                    point = start + fraction * (end - start)
-                    velocity = (end - start) / self.config.frame_dt
-                    param.point = wp.vec3(*point.detach().cpu().tolist())
-                param.velocity = wp.vec3(*velocity.detach().cpu().tolist())
-
-        solver.step_callback = callback
+        else:
+            velocities = (end - start) / self.config.frame_dt
+            fractions = torch.remainder(step_indices, substeps).to(
+                controllers.dtype
+            ) / float(substeps)
+            substep_centers = start + fractions[:, None, None] * (end - start)
+        solver.set_velocity_on_batched_cuboids(
+            substep_centers.detach(),
+            half_sizes.detach(),
+            velocities.detach(),
+            device=str(controllers.device),
+        )
+        distances = torch.cdist(particles, centers[0])
+        contact = (
+            (particles[None] - centers[0, :, None]).abs()
+            < half_sizes[:, None]
+        ).all(dim=-1)
         return {
-            "controller_particle_min_distance_m": torch.stack(
-                minimum_distances
-            ).min(),
-            "controller_initial_contact_count": torch.stack(
-                initial_contact_counts
-            ).sum(),
+            "controller_particle_min_distance_m": distances.min(),
+            "controller_initial_contact_count": contact.sum(),
         }
 
 
@@ -670,6 +617,11 @@ class DifferentiableMPM(nn.Module):
         gaussian = self.gaussian(material_backend, batch)
         output = dict(gaussian)
         output["tracked_object_points_m"] = tracked["object_points_m"]
+        output["tracked_target_object_points_m"] = tracked[
+            "target_object_points_m"
+        ]
+        output["tracked_target_visibility"] = tracked["target_visibility"]
+        output["tracked_target_motion_valid"] = tracked["target_motion_valid"]
         output["tracked_E_pa"] = tracked["E_pa"]
         output["tracked_nu"] = tracked["nu"]
         output["E_delta_mpa"] = material["E_delta_mpa"]

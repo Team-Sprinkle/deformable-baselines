@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import torch
+import pytest
 from torch import nn
 
 from joint_training.trainer import UnifiedTrainer, UnifiedTrainerConfig
@@ -19,6 +20,17 @@ class _Model(nn.Module):
         super().__init__()
         self.backend = nn.Module()
         self.backend.model = _Heads()
+
+
+class _ScalarModel(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.value = nn.Parameter(torch.tensor(0.0))
+
+    def forward(self, batch):
+        target = batch["target"]
+        loss = (self.value - target).square().mean()
+        return {"loss": {"total_loss": loss}, "validation": {}}
 
 
 def test_material_heads_are_normalized_and_clipped_independently() -> None:
@@ -46,4 +58,31 @@ def test_material_heads_are_normalized_and_clipped_independently() -> None:
     assert clipped["gaussian"] == 2.0
     for parameter in model.parameters():
         assert parameter.grad is None or torch.isfinite(parameter.grad).all()
+
+
+def test_ragged_batch_updates_once_with_mean_gradient(tmp_path) -> None:
+    model = _ScalarModel()
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+    dataloader = [
+        {
+            "input_images": torch.zeros(2, 1, 3, 1, 1),
+            "target": torch.tensor([1.0, 3.0]),
+            "sample_id": ["first", "second"],
+        }
+    ]
+    trainer = UnifiedTrainer(
+        model,
+        dataloader=dataloader,
+        optimizer=optimizer,
+        config=UnifiedTrainerConfig(
+            device="cpu",
+            max_steps=1,
+            use_amp=False,
+            output_dir=str(tmp_path),
+        ),
+    )
+    metrics = trainer.fit()
+    assert model.value.item() == pytest.approx(0.4)
+    assert metrics[0]["batch_size"] == 2.0
+    assert metrics[0]["loss"] == pytest.approx(5.0)
 

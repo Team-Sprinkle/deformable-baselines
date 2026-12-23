@@ -156,7 +156,7 @@ class PipelineValidator:
             value = output.get(key)
             if isinstance(value, torch.Tensor):
                 _finite(value, f"mpm.{key}")
-                metrics[key] = float(value.detach())
+                metrics[key] = float(value.detach().float().mean())
         contact_count = output.get("controller_initial_contact_count")
         if (
             isinstance(contact_count, torch.Tensor)

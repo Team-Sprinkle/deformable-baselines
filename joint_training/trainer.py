@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import gc
 import json
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
@@ -83,6 +85,7 @@ class UnifiedTrainer:
         sample_last_losses: dict[str, float] = {}
         amp_dtype = torch.bfloat16 if self.config.amp_dtype == "bf16" else torch.float16
         for step in range(1, self.config.max_steps + 1):
+            step_start = time.perf_counter()
             try:
                 batch = next(iterator)
             except StopIteration:
@@ -92,6 +95,10 @@ class UnifiedTrainer:
                 iterator = iter(self.dataloader)
                 batch = next(iterator)
             batch = move_batch_to_device(batch, self.device)
+            if not isinstance(batch, Mapping):
+                raise TypeError("Training batch must be a collated mapping")
+            logical_batch_size = int(batch["input_images"].shape[0])
+            sample_ids = list(map(str, batch.get("sample_id", [])))
             sampled_parameter = next(
                 parameter
                 for parameter in self.model.parameters()
@@ -107,13 +114,22 @@ class UnifiedTrainer:
                 try:
                     output = self.model(batch)
                 except RuntimeError as exc:
-                    raise RuntimeError(
-                        f"{exc}; sample_id={batch.get('sample_id')}"
-                    ) from exc
+                    raise RuntimeError(f"{exc}; sample_ids={sample_ids}") from exc
                 loss = output["loss"]["total_loss"]
             if not torch.isfinite(loss):
                 raise RuntimeError(f"Non-finite loss at step {step}: {loss}")
+            if loss.is_cuda:
+                torch.cuda.empty_cache()
             loss.backward()
+            loss_averages = {
+                name: float(value.detach())
+                for name, value in output["loss"].items()
+                if isinstance(value, torch.Tensor) and value.numel() == 1
+            }
+            stage_averages = output.get("validation", {})
+            step_sample_losses = {
+                sample_id: loss_averages["total_loss"] for sample_id in sample_ids
+            }
             parameter_groups = self._gradient_parameter_groups()
             raw_grad_norms, normalization_scales, preclip_norms = (
                 self._normalize_and_clip_gradients(parameter_groups)
@@ -127,8 +143,8 @@ class UnifiedTrainer:
                 )
             except RuntimeError as exc:
                 raise RuntimeError(
-                    f"{exc}; sample_id={batch.get('sample_id')}; "
-                    f"stage_validation={output.get('validation')}"
+                    f"{exc}; sample_ids={list(step_sample_losses)}; "
+                    f"stage_validation={stage_averages}"
                 ) from exc
             parameters = [
                 parameter
@@ -149,8 +165,10 @@ class UnifiedTrainer:
                 )
             item = {
                 "step": float(step),
-                "loss": float(loss.detach()),
+                "loss": loss_averages["total_loss"],
                 "grad_norm": float(grad_norm.detach()),
+                "batch_size": float(logical_batch_size),
+                "step_time_seconds": time.perf_counter() - step_start,
             }
             if self.device.type == "cuda":
                 item["gpu_memory_allocated_bytes"] = float(
@@ -168,20 +186,20 @@ class UnifiedTrainer:
                 item[f"raw_grad_norm/{group}"] = float(norm.detach())
             for group, scale in normalization_scales.items():
                 item[f"gradient_normalization_scale/{group}"] = float(scale)
-            for name, value in output["loss"].items():
-                if isinstance(value, torch.Tensor) and value.numel() == 1:
-                    item[name] = float(value.detach())
-            for stage, stage_metrics in output.get("validation", {}).items():
+            item.update(loss_averages)
+            for stage, stage_metrics in stage_averages.items():
                 for name, value in stage_metrics.items():
-                    item[f"validation/{stage}/{name}"] = float(value)
+                    item[f"validation/{stage}/{name}"] = value
             item.update(validation_metrics)
             metrics.append(item)
-            sample_ids = batch.get("sample_id", [])
-            if isinstance(sample_ids, list) and len(sample_ids) == 1:
-                sample_last_losses[str(sample_ids[0])] = float(loss.detach())
+            sample_last_losses.update(step_sample_losses)
             print(json.dumps(item, sort_keys=True), flush=True)
             if step % self.config.checkpoint_every == 0:
                 self.save_checkpoint(output_dir / f"checkpoint_{step:06d}.pt", step, resolved_config)
+            del output, loss, batch
+            gc.collect()
+            if self.device.type == "cuda":
+                torch.cuda.empty_cache()
         self.save_checkpoint(output_dir / "last.pt", self.config.max_steps, resolved_config)
         if self.config.overfit_target_loss is not None:
             summary = {

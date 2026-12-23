@@ -43,6 +43,8 @@ class Deform360DatasetConfig:
     select_motion_window: bool = False
     max_controller_object_distance_m: float | None = None
     include_dynamic_masks: bool = False
+    fixed_object_points: int | None = None
+    fixed_controller_points: int | None = None
     seed: int = 0
     image: ImageTransformConfig = field(default_factory=ImageTransformConfig)
 
@@ -135,6 +137,7 @@ class Deform360Dataset(Dataset):
 
         if has_trajectory:
             rollout = self._slice_rollout(rollout, frame_index)
+            rollout = self._fix_rollout_shapes(rollout)
         tactile = None
         if self.config.include_tactile:
             with self.tactile_loader_factory(episode_dir) as tactile_dataset:
@@ -185,6 +188,48 @@ class Deform360Dataset(Dataset):
             )
         validate_unified_sample(sample)
         return sample
+
+    def _fix_rollout_shapes(self, rollout: dict[str, Any]) -> dict[str, Any]:
+        object_count = self.config.fixed_object_points
+        points = rollout.get("object_points_m")
+        if object_count is not None and isinstance(points, torch.Tensor):
+            if points.shape[1] < object_count:
+                raise ValueError("Not enough tracked points for fixed batch shape")
+            indices = torch.linspace(
+                0, points.shape[1] - 1, object_count
+            ).long()
+            original_count = points.shape[1]
+            for key in (
+                "object_points_m",
+                "object_colors",
+                "point_visibility",
+                "motion_valid",
+            ):
+                value = rollout.get(key)
+                if isinstance(value, torch.Tensor) and value.shape[1] == original_count:
+                    rollout[key] = value[:, indices]
+
+        controller_count = self.config.fixed_controller_points
+        controllers = rollout.get("controller_points_m")
+        if controller_count is not None and isinstance(controllers, torch.Tensor):
+            current = controllers.shape[1]
+            if current > controller_count:
+                indices = torch.linspace(0, current - 1, controller_count).long()
+                controllers = controllers[:, indices]
+            elif current < controller_count:
+                padding = torch.full(
+                    (
+                        controllers.shape[0],
+                        controller_count - current,
+                        3,
+                    ),
+                    1000.0,
+                    dtype=controllers.dtype,
+                    device=controllers.device,
+                )
+                controllers = torch.cat([controllers, padding], dim=1)
+            rollout["controller_points_m"] = controllers
+        return rollout
 
     def _dynamic_frame_indices(self, start_frame: int, length: int) -> list[int]:
         if self.config.num_dynamic_frames > 0:

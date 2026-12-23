@@ -4,3 +4,4 @@ config:
   enabled: true
   net: vgg
   background_rgb: ${render_background_rgb}
+  max_resolution: 128

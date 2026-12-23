@@ -21,7 +21,10 @@ def _trajectory_inputs(
     if mpm_output is None:
         raise RuntimeError("Trajectory loss requires MPM output")
     predicted = mpm_output.get("object_points_m")
-    target = batch.get("rollout", {}).get("object_points_m")
+    target = mpm_output.get(
+        "target_object_points_m",
+        batch.get("rollout", {}).get("object_points_m"),
+    )
     if not isinstance(predicted, torch.Tensor) or not isinstance(target, torch.Tensor):
         raise KeyError("Trajectory loss requires predicted and target point tensors")
     if predicted.shape[0] != target.shape[0] or predicted.shape[-1] != 3:
@@ -30,8 +33,12 @@ def _trajectory_inputs(
         raise ValueError("Predicted trajectory is longer than target")
     time_steps = predicted.shape[1]
     target = target[:, :time_steps]
-    visibility = batch["rollout"]["point_visibility"][:, :time_steps].bool()
-    motion_valid = batch["rollout"]["motion_valid"][:, :time_steps].bool()
+    visibility = mpm_output.get(
+        "target_visibility", batch["rollout"]["point_visibility"]
+    )[:, :time_steps].bool()
+    motion_valid = mpm_output.get(
+        "target_motion_valid", batch["rollout"]["motion_valid"]
+    )[:, :time_steps].bool()
     return predicted, target, visibility, motion_valid
 
 
@@ -61,6 +68,11 @@ class TrackedTrajectoryLoss(nn.Module):
             mpm_output, batch
         )
         tracked = mpm_output.get("tracked_object_points_m", predicted)
+        target = mpm_output.get("tracked_target_object_points_m", target)
+        visibility = mpm_output.get("tracked_target_visibility", visibility).bool()
+        motion_valid = mpm_output.get(
+            "tracked_target_motion_valid", motion_valid
+        ).bool()
         if tracked.shape != target.shape:
             raise ValueError("Tracked trajectory requires one-to-one point correspondence")
         valid = visibility & motion_valid
@@ -106,22 +118,25 @@ class ChamferTrajectoryLoss(nn.Module):
         if not has_trajectory:
             return {"chamfer_loss": zero}
         predicted, target, visibility, _ = _trajectory_inputs(mpm_output, batch)
-        losses = []
-        for batch_index in range(predicted.shape[0]):
-            for frame_index in range(predicted.shape[1]):
-                target_mask = visibility[batch_index, frame_index]
-                if not target_mask.any():
-                    continue
-                first = predicted[batch_index, frame_index]
-                second = target[batch_index, frame_index, target_mask]
-                distances = torch.cdist(first.unsqueeze(0), second.unsqueeze(0))[0]
-                losses.append(
-                    self.config.predicted_to_target_weight
-                    * distances.min(1).values.mean()
-                    + self.config.target_to_predicted_weight
-                    * distances.min(0).values.mean()
-                )
-        loss = torch.stack(losses).mean() if losses else zero
+        batch_frames = predicted.shape[0] * predicted.shape[1]
+        first = predicted.reshape(batch_frames, predicted.shape[2], 3)
+        second = target.reshape(batch_frames, target.shape[2], 3)
+        target_mask = visibility.reshape(batch_frames, visibility.shape[2])
+        distances = torch.cdist(first, second)
+        predicted_to_target = distances.masked_fill(
+            ~target_mask[:, None, :], torch.inf
+        ).amin(dim=2).mean(dim=1)
+        target_to_predicted = distances.amin(dim=1)
+        target_to_predicted = (
+            (target_to_predicted * target_mask).sum(dim=1)
+            / target_mask.sum(dim=1).clamp_min(1)
+        )
+        valid_frames = target_mask.any(dim=1)
+        frame_losses = (
+            self.config.predicted_to_target_weight * predicted_to_target
+            + self.config.target_to_predicted_weight * target_to_predicted
+        )
+        loss = frame_losses[valid_frames].mean() if valid_frames.any() else zero
         if self.config.normalize_by_object_scale:
             initial = target[:, 0]
             object_scale = (initial.amax(dim=1) - initial.amin(dim=1)).amax()
@@ -197,6 +212,7 @@ class DynamicLPIPSLossConfig:
     enabled: bool = False
     net: str = "vgg"
     background_rgb: tuple[float, float, float] = (1.0, 1.0, 1.0)
+    max_resolution: int | None = None
 
 
 class DynamicLPIPSLoss(nn.Module):
@@ -240,6 +256,17 @@ class DynamicLPIPSLoss(nn.Module):
             target_rgb = target[..., :3, :, :]
         predicted_rgb = predicted_rgb.flatten(0, 2) * 2.0 - 1.0
         target_rgb = target_rgb.flatten(0, 2) * 2.0 - 1.0
+        if (
+            self.config.max_resolution is not None
+            and max(predicted_rgb.shape[-2:]) > self.config.max_resolution
+        ):
+            size = (self.config.max_resolution, self.config.max_resolution)
+            predicted_rgb = F.interpolate(
+                predicted_rgb, size=size, mode="bilinear", align_corners=False
+            )
+            target_rgb = F.interpolate(
+                target_rgb, size=size, mode="bilinear", align_corners=False
+            )
         return {
             "dynamic_lpips_loss": self.metric(predicted_rgb, target_rgb).mean()
         }

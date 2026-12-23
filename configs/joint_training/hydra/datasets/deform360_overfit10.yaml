@@ -15,6 +15,9 @@ deform360:
   min_controller_motion_m: 0.00001
   max_controller_object_distance_m: 0.02
   max_samples: 10
+  cache_samples: true
+  fixed_object_points: 256
+  fixed_controller_points: 1536
   exclude_sequence_ids:
     - 141-eraser/episode_1
   resize: ${image_size}

@@ -102,6 +102,9 @@ class PreparedDeform360Dataset(Deform360Dataset):
         include_dynamic_masks: bool = True,
         max_samples: int | None = None,
         exclude_sequence_ids: tuple[str, ...] = (),
+        cache_samples: bool = False,
+        fixed_object_points: int | None = None,
+        fixed_controller_points: int | None = None,
         resize: int = 256,
         seed: int = 0,
     ):
@@ -144,6 +147,8 @@ class PreparedDeform360Dataset(Deform360Dataset):
                 select_motion_window=select_motion_window,
                 max_controller_object_distance_m=max_controller_object_distance_m,
                 include_dynamic_masks=include_dynamic_masks,
+                fixed_object_points=fixed_object_points,
+                fixed_controller_points=fixed_controller_points,
                 seed=seed,
                 image=ImageTransformConfig(
                     resize_height=resize,
@@ -153,6 +158,17 @@ class PreparedDeform360Dataset(Deform360Dataset):
                 ),
             )
         )
+        self.cache_samples = bool(cache_samples)
+        self._sample_cache: dict[int, dict] = {}
+
+    def __getitem__(self, index: int):
+        normalized_index = index if index >= 0 else len(self) + index
+        if self.cache_samples and normalized_index in self._sample_cache:
+            return self._sample_cache[normalized_index]
+        sample = super().__getitem__(index)
+        if self.cache_samples:
+            self._sample_cache[normalized_index] = sample
+        return sample
 
     @staticmethod
     def _controller_motion(path: Path) -> float:

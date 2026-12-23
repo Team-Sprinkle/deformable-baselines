@@ -299,6 +299,12 @@ class MPMDifferentiableSimulationTrail(autograd.Function):
 
         # from IPython import embed; embed()
         tape.zero()
+        ctx.next_state_list.clear()
+        ctx.output_states = []
+        ctx.tape = None
+        ctx.mpm_solver = None
+        ctx.mpm_state = None
+        ctx.mpm_model = None
         # print(density_grad.abs().sum(), velo_grad.abs().sum(), E_grad.abs().item(), nu_grad.abs().item(), "in sim func")
 
         return (None, None, None, None, None, None,

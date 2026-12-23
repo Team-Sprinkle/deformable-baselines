@@ -60,6 +60,8 @@ class UnifiedModelWrapper(nn.Module):
         has_dynamic_images = isinstance(batch.get("dynamic", {}).get("images"), torch.Tensor)
         simulation_output = None
         if has_trajectory or has_dynamic_images:
+            if backend_output["gaussians"]["xyz"].is_cuda:
+                torch.cuda.empty_cache()
             simulation_output = self.mpm(backend_output, batch)
             if not isinstance(simulation_output, Mapping):
                 raise TypeError("DifferentiableMPM must return a mapping")

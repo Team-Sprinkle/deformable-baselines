@@ -6,8 +6,18 @@ import warp as wp
 sys.path.append(os.path.dirname(os.path.realpath(__file__)))
 from .mpm_data_structure import *
 from .mpm_utils import *
+from .warp_utils import from_torch_safe
 from typing import Optional, Union, Sequence, Any, Tuple
 from jaxtyping import Float, Int, Shaped
+
+
+@wp.struct
+class BatchedCuboidCollider:
+    centers: wp.array(dtype=wp.vec3, ndim=2)
+    half_sizes: wp.array(dtype=wp.vec3)
+    velocities: wp.array(dtype=wp.vec3, ndim=2)
+    num_steps: int
+    num_cuboids: int
 
 
 class MPMWARPDiff(object):
@@ -23,6 +33,7 @@ class MPMWARPDiff(object):
         self.grid_postprocess = []
         self.collider_params = []
         self.modify_bc = []
+        self.step_callback = None
 
         self.tailored_struct_for_bc = MPMtailoredStruct()
         self.pre_p2g_operations = []
@@ -803,6 +814,60 @@ class MPMWARPDiff(object):
     # all grid nodes lie within the cubiod will have their speed set to velocity
     # the cuboid itself is also moving with const speed = velocity
     # set the speed to zero to fix BC
+    def set_velocity_on_batched_cuboids(
+        self, centers, half_sizes, velocities, device="cuda:0"
+    ):
+        param = BatchedCuboidCollider()
+        param.centers = from_torch_safe(
+            centers.contiguous(), dtype=wp.vec3, requires_grad=False
+        )
+        param.half_sizes = from_torch_safe(
+            half_sizes.contiguous(), dtype=wp.vec3, requires_grad=False
+        )
+        param.velocities = from_torch_safe(
+            velocities.contiguous(), dtype=wp.vec3, requires_grad=False
+        )
+        param.num_steps = centers.shape[0]
+        param.num_cuboids = centers.shape[1]
+        self.collider_params.append(param)
+
+        @wp.kernel
+        def collide_batched_cuboids(
+            time: float,
+            dt: float,
+            state: MPMStateStruct,
+            model: MPMModelStruct,
+            collider: BatchedCuboidCollider,
+        ):
+            grid_x, grid_y, grid_z = wp.tid()
+            step = wp.min(
+                wp.int(time / dt + 0.5), collider.num_steps - 1
+            )
+            position = wp.vec3(
+                wp.float(grid_x) * model.dx,
+                wp.float(grid_y) * model.dx,
+                wp.float(grid_z) * model.dx,
+            )
+            selected = wp.vec3(0.0)
+            matched = int(0)
+            for cuboid in range(collider.num_cuboids):
+                center = collider.centers[step, cuboid]
+                half_size = collider.half_sizes[cuboid]
+                offset = position - center
+                inside = (
+                    wp.abs(offset[0]) < half_size[0]
+                    and wp.abs(offset[1]) < half_size[1]
+                    and wp.abs(offset[2]) < half_size[2]
+                )
+                if inside:
+                    selected = collider.velocities[step, cuboid]
+                    matched = 1
+            if matched == 1:
+                state.grid_v_out[grid_x, grid_y, grid_z] = selected
+
+        self.grid_postprocess.append(collide_batched_cuboids)
+        self.modify_bc.append(None)
+
     def set_velocity_on_cuboid(
         self,
         point,

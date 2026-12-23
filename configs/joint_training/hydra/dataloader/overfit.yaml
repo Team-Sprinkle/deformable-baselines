@@ -1,6 +1,6 @@
 _target_: joint_training.dataloader.UnifiedDataLoader
 batch_sizes:
-  deform360: 1
+  deform360: 10
 config:
   _target_: joint_training.dataloader.UnifiedDataLoaderConfig
   num_workers: 0

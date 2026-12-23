@@ -95,22 +95,30 @@ class MPMStateStruct(object):
         )
 
     def init_grid(
-        self, grid_res: int, device: wp.context.Devicelike = None, requires_grad=False
+        self,
+        grid_res: int | Sequence[int],
+        device: wp.context.Devicelike = None,
+        requires_grad=False,
     ):
+        grid_shape = (
+            (grid_res, grid_res, grid_res)
+            if isinstance(grid_res, int)
+            else tuple(grid_res)
+        )
         self.grid_m = wp.zeros(
-            (grid_res, grid_res, grid_res),
+            grid_shape,
             dtype=float,
             device=device,
             requires_grad=False,
         )
         self.grid_v_in = wp.zeros(
-            (grid_res, grid_res, grid_res),
+            grid_shape,
             dtype=wp.vec3,
             device=device,
             requires_grad=requires_grad,
         )
         self.grid_v_out = wp.zeros(
-            (grid_res, grid_res, grid_res),
+            grid_shape,
             dtype=wp.vec3,
             device=device,
             requires_grad=requires_grad,
@@ -122,7 +130,7 @@ class MPMStateStruct(object):
         tensor_volume: Tensor,
         tensor_cov: Optional[Tensor] = None,
         tensor_velocity: Optional[Tensor] = None,
-        n_grid: int = 100,
+        n_grid: int | Sequence[int] = 100,
         grid_lim=1.0,
         device="cuda:0",
         requires_grad=True,
@@ -372,7 +380,9 @@ class MPMStateStruct(object):
 
         # init grid to zero with grid res.
         new_state.init_grid(
-            grid_res=self.grid_v_in.shape[0], device=device, requires_grad=requires_grad
+            grid_res=self.grid_v_in.shape,
+            device=device,
+            requires_grad=requires_grad,
         )
 
         # init some matrix to identity
@@ -454,16 +464,21 @@ class MPMModelStruct(object):
         )
 
     def init_other_params(self, n_grid=100, grid_lim=1.0, device="cuda:0"):
+        grid_shape = (
+            (n_grid, n_grid, n_grid)
+            if isinstance(n_grid, int)
+            else tuple(n_grid)
+        )
         self.grid_lim = grid_lim
-        self.n_grid = n_grid
-        self.grid_dim_x = n_grid
-        self.grid_dim_y = n_grid
-        self.grid_dim_z = n_grid
+        self.n_grid = grid_shape[0]
+        self.grid_dim_x = grid_shape[0]
+        self.grid_dim_y = grid_shape[1]
+        self.grid_dim_z = grid_shape[2]
         (
             self.dx,
             self.inv_dx,
-        ) = self.grid_lim / self.n_grid, float(
-            n_grid / grid_lim
+        ) = self.grid_lim / self.grid_dim_x, float(
+            self.grid_dim_x / grid_lim
         )  # [0-1]?
 
         self.update_cov_with_F = False

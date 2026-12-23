@@ -40,6 +40,7 @@ def test_default_hydra_graph_composes() -> None:
     assert cfg.frame_dt == pytest.approx(0.01)
     assert cfg.renderer.config.near_plane == pytest.approx(0.001)
     assert cfg.loss.components.physics.config.variance_floor == pytest.approx(0.01)
+    assert cfg.loss.components.perceptual.config.max_resolution == 128
     assert cfg.loss.components.trajectory.config.normalize_by_target_motion is True
     assert cfg.loss.components.chamfer.config.normalize_by_object_scale is True
     assert cfg.trainer.config.e_grad_clip_norm == pytest.approx(1.0)
@@ -85,11 +86,13 @@ def test_overfit_config_disables_stochastic_training(tmp_path) -> None:
     del tmp_path
     cfg = compose_cfg(config_name="overfit10")
     assert cfg.datasets.deform360.max_samples == 10
+    assert cfg.datasets.deform360.cache_samples is True
     assert cfg.dataloader.config.shuffle is False
     assert cfg.dataloader.config.num_workers == 0
     assert cfg.dataloader.config.persistent_workers is False
+    assert cfg.dataloader.batch_sizes.deform360 == 10
     assert cfg.optimizer.weight_decay == 0.0
-    assert cfg.trainer.config.use_amp is False
+    assert cfg.trainer.config.use_amp is True
     assert cfg.trainer.config.deterministic is True
     assert cfg.trainer.config.expected_overfit_samples == 10
     assert cfg.trainer.config.require_overfit_target is True

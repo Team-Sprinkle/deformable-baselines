@@ -39,52 +39,19 @@ def test_known_deformation_transports_covariance_exactly() -> None:
         EMPMSimulatorConfig(covariance_epsilon=1e-6)
     )
     backend = _gaussian_backend()
-    deformation = torch.diag(torch.tensor([2.0, 1.0, 0.5])).reshape(1, 1, 3, 3)
-    result = simulator._deform_gaussians(
+    deformation = torch.diag(torch.tensor([2.0, 1.0, 0.5])).reshape(
+        1, 1, 1, 3, 3
+    )
+    result = simulator._deform_gaussians_batched(
         backend,
-        torch.tensor([0]),
-        torch.zeros(1, 1, 3),
+        torch.tensor([[0]]),
+        torch.zeros(1, 1, 1, 3),
         deformation,
     )
     expected = torch.diag(torch.tensor([4.0, 4.0, 2.25])) + 1e-6 * torch.eye(3)
     torch.testing.assert_close(result["covariance"][0, 0, 0], expected)
     result["covariance"].sum().backward()
     assert backend["gaussians"]["scale"].grad is not None
-
-
-def test_opacity_topk_particle_selection() -> None:
-    simulator = EMPMDifferentiableSimulator(
-        EMPMSimulatorConfig(max_particles=2, opacity_selection="topk")
-    )
-    points, indices = simulator._select_gaussians(_gaussian_backend())
-    assert indices.tolist() == [1, 2]
-    torch.testing.assert_close(points[:, 0], torch.tensor([1.0, 2.0]))
-
-
-def test_first_particle_selection_is_configurable() -> None:
-    simulator = EMPMDifferentiableSimulator(
-        EMPMSimulatorConfig(max_particles=2, opacity_selection="first")
-    )
-    _, indices = simulator._select_gaussians(_gaussian_backend())
-    assert indices.tolist() == [0, 1]
-
-
-def test_particle_selection_cache_keeps_indices_fixed_per_sample() -> None:
-    simulator = EMPMDifferentiableSimulator(
-        EMPMSimulatorConfig(
-            max_particles=2,
-            opacity_selection="topk",
-            cache_particle_selection=True,
-        )
-    )
-    backend = _gaussian_backend()
-    _, first = simulator._select_gaussians(backend, sample_key="sample-a")
-    backend["gaussians"]["opacity"] = torch.tensor([[[1.0], [0.1], [0.2]]])
-    _, repeated = simulator._select_gaussians(backend, sample_key="sample-a")
-    _, other = simulator._select_gaussians(backend, sample_key="sample-b")
-    assert repeated.tolist() == first.tolist()
-    assert other.tolist() != first.tolist()
-
 
 def test_material_head_starts_at_empm_bias_for_any_image() -> None:
     config = EMPMSimulatorConfig()
@@ -126,28 +93,6 @@ def test_material_decode_gradient_matches_finite_difference() -> None:
         minus_value = minus_e / 1e6 if key == "empm_E_mpa" else minus_nu
         numeric = ((plus_value - minus_value) / (2 * epsilon)).item()
         assert analytic == pytest.approx(numeric, rel=2e-3, abs=2e-4)
-
-
-def test_metric_domain_only_translates_si_coordinates() -> None:
-    simulator = EMPMDifferentiableSimulator(
-        EMPMSimulatorConfig(grid_size=16, grid_usable_fraction=0.6)
-    )
-    points = torch.tensor(
-        [[0.10, 0.20, 0.30], [0.14, 0.22, 0.35], [0.11, 0.25, 0.31]]
-    )
-    controller = torch.zeros(2, 768, 3)
-    controller[..., :] = torch.tensor([0.12, 0.22, 0.32])
-    local, controller_local, origin, domain_size = simulator._metric_domain(
-        points, controller
-    )
-    torch.testing.assert_close(torch.cdist(local, local), torch.cdist(points, points))
-    torch.testing.assert_close(local + origin, points)
-    torch.testing.assert_close(controller_local + origin, controller)
-    assert domain_size == pytest.approx(
-        0.05 / simulator.config.grid_usable_fraction, rel=1e-6
-    )
-    volume = simulator._particle_volume_m3(local, domain_size)
-    assert 0 < volume * points.shape[0] <= domain_size**3
 
 
 def test_direct_empm_E_nu_produces_constitutive_moduli() -> None:
