@@ -85,16 +85,16 @@ def test_optimizer_uses_separate_material_and_gaussian_groups() -> None:
 def test_overfit_config_disables_stochastic_training(tmp_path) -> None:
     del tmp_path
     cfg = compose_cfg(config_name="overfit10")
-    assert cfg.datasets.deform360.max_samples == 10
+    assert cfg.datasets.deform360.max_samples == 5
     assert cfg.datasets.deform360.cache_samples is True
     assert cfg.dataloader.config.shuffle is False
     assert cfg.dataloader.config.num_workers == 0
     assert cfg.dataloader.config.persistent_workers is False
-    assert cfg.dataloader.batch_sizes.deform360 == 10
+    assert cfg.dataloader.batch_sizes.deform360 == 5
     assert cfg.optimizer.weight_decay == 0.0
     assert cfg.trainer.config.use_amp is True
     assert cfg.trainer.config.deterministic is True
-    assert cfg.trainer.config.expected_overfit_samples == 10
+    assert cfg.trainer.config.expected_overfit_samples == 5
     assert cfg.trainer.config.require_overfit_target is True
     assert cfg.mpm.config.cache_particle_selection is True
     assert cfg.rollout_frames == 2

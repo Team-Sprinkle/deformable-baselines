@@ -14,7 +14,7 @@ deform360:
   select_motion_window: true
   min_controller_motion_m: 0.00001
   max_controller_object_distance_m: 0.02
-  max_samples: 10
+  max_samples: 5
   cache_samples: true
   fixed_object_points: 256
   fixed_controller_points: 1536

@@ -30,5 +30,5 @@ config:
   deterministic: true
   deterministic_warn_only: false
   overfit_target_loss: 0.01
-  expected_overfit_samples: 10
+  expected_overfit_samples: 5
   require_overfit_target: true

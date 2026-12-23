@@ -192,6 +192,7 @@ class EMPMDifferentiableSimulator(nn.Module):
         self.config.validate()
         self._particle_selection_cache: dict[str, torch.Tensor] = {}
         self._batch_selection_cache: dict[tuple[str, ...], torch.Tensor] = {}
+        self._runtime = None
 
     def forward(
         self, backend_output: Mapping[str, Any], batch: Mapping[str, Any]
@@ -341,59 +342,68 @@ class EMPMDifferentiableSimulator(nn.Module):
         )
         grid_lim = float(batch_size) * self.config.grid_lim
 
-        state = MPMStateStruct()
-        state.init(total_particles, device=str(device), requires_grad=True)
-        state.from_torch(
-            initial_packed,
-            volume,
-            None,
-            zero_velocity,
-            n_grid=grid_shape,
-            grid_lim=grid_lim,
-            device=str(device),
-            requires_grad=True,
-        )
-        state.reset_density(
-            tensor_density=density,
-            selection_mask=None,
-            device=str(device),
-            update_mass=True,
-        )
-        model = MPMModelStruct()
-        model.init(total_particles, device=str(device), requires_grad=True)
-        model.init_other_params(
-            n_grid=grid_shape, grid_lim=grid_lim, device=str(device)
-        )
-        model.gravitational_accelaration = wp.vec3(*self.config.gravity)
-        solver = MPMWARPDiff()
-        solver.initialize(
-            total_particles,
-            n_grid=grid_shape,
-            grid_lim=grid_lim,
-            device=str(device),
-        )
-        solver.set_parameters_dict(
-            model,
-            state,
-            {
-                "material": self.config.material,
-                "rpic_damping": self.config.rpic_damping,
-                "grid_v_damping_scale": self.config.grid_v_damping_scale,
-                "plastic_viscosity": self.config.plastic_viscosity,
-                "softening": self.config.softening,
-                "friction_angle": self.config.friction_angle,
-            },
-            device=str(device),
-        )
-        solver.add_surface_collider(
-            (0.0, 0.0, 0.5), (0.0, 0.0, 1.0), "sticky", 0.0
-        )
+        runtime_key = (str(device), total_particles, grid_shape)
+        if self._runtime is None or self._runtime[0] != runtime_key:
+            state = MPMStateStruct()
+            state.init(total_particles, device=str(device), requires_grad=True)
+            state.from_torch(
+                initial_packed,
+                volume,
+                None,
+                zero_velocity,
+                n_grid=grid_shape,
+                grid_lim=grid_lim,
+                device=str(device),
+                requires_grad=True,
+            )
+            state.reset_density(
+                tensor_density=density,
+                selection_mask=None,
+                device=str(device),
+                update_mass=True,
+            )
+            model = MPMModelStruct()
+            model.init(total_particles, device=str(device), requires_grad=True)
+            model.init_other_params(
+                n_grid=grid_shape, grid_lim=grid_lim, device=str(device)
+            )
+            model.gravitational_accelaration = wp.vec3(*self.config.gravity)
+            solver = MPMWARPDiff()
+            solver.initialize(
+                total_particles,
+                n_grid=grid_shape,
+                grid_lim=grid_lim,
+                device=str(device),
+            )
+            solver.set_parameters_dict(
+                model,
+                state,
+                {
+                    "material": self.config.material,
+                    "rpic_damping": self.config.rpic_damping,
+                    "grid_v_damping_scale": self.config.grid_v_damping_scale,
+                    "plastic_viscosity": self.config.plastic_viscosity,
+                    "softening": self.config.softening,
+                    "friction_angle": self.config.friction_angle,
+                },
+                device=str(device),
+            )
+            solver.add_surface_collider(
+                (0.0, 0.0, 0.5), (0.0, 0.0, 1.0), "sticky", 0.0
+            )
+            register_boundaries = True
+            self._runtime = (runtime_key, state, model, solver)
+        else:
+            _, state, model, solver = self._runtime
+            register_boundaries = False
+        solver.time = 0.0
         boundary_diagnostics = self._add_controller_boundaries(
             solver,
             controller_packed,
             initial_packed,
             substeps,
             self.config.grid_lim,
+            register=register_boundaries,
         )
         simulated, simulated_F = MPMDifferentiableSimulationTrail.apply(
             solver,
@@ -527,7 +537,14 @@ class EMPMDifferentiableSimulator(nn.Module):
         }
 
     def _add_controller_boundaries(
-        self, solver, controllers, particles, substeps, domain_size_m
+        self,
+        solver,
+        controllers,
+        particles,
+        substeps,
+        domain_size_m,
+        *,
+        register: bool,
     ) -> dict[str, torch.Tensor]:
         per_gripper = self.config.controller_points_per_gripper
         total_points = controllers.shape[1]
@@ -571,12 +588,13 @@ class EMPMDifferentiableSimulator(nn.Module):
                 controllers.dtype
             ) / float(substeps)
             substep_centers = start + fractions[:, None, None] * (end - start)
-        solver.set_velocity_on_batched_cuboids(
-            substep_centers.detach(),
-            half_sizes.detach(),
-            velocities.detach(),
-            device=str(controllers.device),
-        )
+        if register:
+            solver.set_velocity_on_batched_cuboids(
+                substep_centers.detach(),
+                half_sizes.detach(),
+                velocities.detach(),
+                device=str(controllers.device),
+            )
         distances = torch.cdist(particles, centers[0])
         contact = (
             (particles[None] - centers[0, :, None]).abs()
