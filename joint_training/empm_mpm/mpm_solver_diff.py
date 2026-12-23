@@ -408,14 +408,6 @@ class MPMWARPDiff(object):
                 device=device,
             )  # x, v, C, F_trial are updated
 
-        #### CFL check ####
-        # particle_v = self.mpm_state.particle_v.numpy()
-        # if np.max(np.abs(particle_v)) > self.mpm_model.dx / dt:
-        #     print("max particle v: ", np.max(np.abs(particle_v)))
-        #     print("max allowed  v: ", self.mpm_model.dx / dt)
-        #     print("does not allow v*dt>dx")
-        #     input()
-        #### CFL check ####
         with wp.ScopedTimer(
             "clip_particle_x", synchronize=True, print=False, dict=self.time_profile
         ):

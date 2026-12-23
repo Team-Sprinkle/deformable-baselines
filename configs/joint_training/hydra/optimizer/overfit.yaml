@@ -7,10 +7,10 @@ parameter_groups:
     tokens: [.phys_token_decoder.]
     lr: 0.00001
   youngs_modulus:
-    tokens: [.E_token_decoder.]
+    tokens: [.E_token_decoder., .material_head.E_head.]
     lr: 0.00001
   poisson_ratio:
-    tokens: [.nu_token_decoder.]
+    tokens: [.nu_token_decoder., .material_head.nu_head.]
     lr: 0.00001
   gaussian:
     tokens: [.dpt_head.]

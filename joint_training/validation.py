@@ -147,7 +147,6 @@ class PipelineValidator:
             "controller_initial_contact_count",
             "substeps_per_frame",
             "effective_sim_dt",
-            "elastic_wave_speed",
             "mpm_domain_size_m",
             "particle_volume_m3",
             "particle_volume_sim",

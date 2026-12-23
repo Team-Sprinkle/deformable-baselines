@@ -32,8 +32,7 @@ def test_default_hydra_graph_composes() -> None:
     assert cfg.mpm.config.grid_usable_fraction == pytest.approx(0.6)
     assert cfg.mpm.config.material_parameterization == "empm_E_nu"
     assert cfg.mpm.config.nu_max == pytest.approx(0.45)
-    assert cfg.mpm.config.E_mpa_mean == pytest.approx(0.008)
-    assert cfg.mpm.config.adaptive_cfl is False
+    assert cfg.mpm.config.E_mpa_bias == pytest.approx(0.008)
     assert cfg.mpm.config.sim_dt == pytest.approx(1e-3)
     assert cfg.mpm.config.coordinate_mode == "empm"
     assert cfg.mpm.config.grid_size == 100
@@ -96,3 +95,12 @@ def test_overfit_config_disables_stochastic_training(tmp_path) -> None:
     assert cfg.trainer.config.require_overfit_target is True
     assert cfg.mpm.config.cache_particle_selection is True
     assert cfg.rollout_frames == 2
+
+
+def test_pretraining_ablation_configs_are_distinct() -> None:
+    full = compose_cfg(config_name="overfit10_full_pretrained")
+    backbone = compose_cfg(config_name="overfit10_backbone_pretrained")
+    assert full.backend.checkpoint_scope == "full"
+    assert backbone.backend.checkpoint_scope == "backbone_pretrained"
+    assert full.mpm.config.grid_size == backbone.mpm.config.grid_size == 100
+    assert full.mpm == backbone.mpm

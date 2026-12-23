@@ -1,0 +1,6 @@
+defaults:
+  - overfit10
+  - _self_
+
+backend:
+  checkpoint_scope: full

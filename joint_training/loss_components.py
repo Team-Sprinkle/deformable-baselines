@@ -10,9 +10,6 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from .data.common import E_MEAN, E_STD, NU_MEAN, NU_STD
-
-
 def _zero(backend_output: Mapping[str, Any]) -> torch.Tensor:
     return backend_output["gaussians"]["xyz"].sum() * 0.0
 
@@ -252,10 +249,6 @@ class DynamicLPIPSLoss(nn.Module):
 class PhysicsLabelLossConfig:
     variance_floor: float = 1e-2
     nll_max: float = 100.0
-    E_mpa_mean: float = 0.008
-    E_mpa_std: float = 0.01
-    nu_mean: float = 0.3
-    nu_std: float = 0.1
 
 
 class PhysicsLabelLoss(nn.Module):
@@ -285,10 +278,6 @@ class PhysicsLabelLoss(nn.Module):
         ).mean(dim=-1)[mask].mean()
         e_target = batch["E"]
         nu_target = batch["nu"]
-        e_pa = 10.0 ** (e_target.float() * E_STD + E_MEAN)
-        nu_physical = nu_target.float() * NU_STD + NU_MEAN
-        e_target = (e_pa / 1e6 - self.config.E_mpa_mean) / self.config.E_mpa_std
-        nu_target = (nu_physical - self.config.nu_mean) / self.config.nu_std
         return {
             "material_loss": material,
             "E_loss": self._regression(

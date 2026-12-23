@@ -5,6 +5,7 @@ import torch
 
 from joint_training.empm_simulator import (
     EMPMDifferentiableSimulator,
+    EMPMMaterialHead,
     EMPMSimulatorConfig,
 )
 
@@ -22,6 +23,14 @@ def _gaussian_backend():
             "feature": torch.zeros(1, 3, 1, 3),
             "opacity": torch.tensor([[[0.1], [0.9], [0.5]]]),
         }
+    }
+
+
+def _physics_backend(value: float = 0.0):
+    return {
+        "E_mu": torch.tensor([value], requires_grad=True),
+        "nu_mu": torch.tensor([-value], requires_grad=True),
+        "phys_logits": torch.full((1, 14), value, requires_grad=True),
     }
 
 
@@ -77,71 +86,46 @@ def test_particle_selection_cache_keeps_indices_fixed_per_sample() -> None:
     assert other.tolist() != first.tolist()
 
 
-def test_material_decode_preserves_normalized_center_and_has_finite_gradients() -> None:
-    simulator = EMPMDifferentiableSimulator(EMPMSimulatorConfig())
-    e_latent = torch.tensor([0.0], requires_grad=True)
-    nu_latent = torch.tensor([0.0], requires_grad=True)
-    e_pa, nu, bulk_pa, shear_pa = simulator._decode_material(
-        {"E_mu": e_latent, "nu_mu": nu_latent}, torch.device("cpu")
-    )
-    assert e_pa.item() == pytest.approx(8000.0)
-    assert nu.item() == pytest.approx(0.3)
-    (e_pa / 1e6).sum().backward(retain_graph=True)
-    nu.sum().backward()
-    assert torch.isfinite(e_latent.grad).all() and e_latent.grad.abs().sum() > 0
-    assert nu_latent.grad.item() == pytest.approx(
-        simulator.config.nu_std, rel=1e-5
-    )
+def test_material_head_starts_at_empm_bias_for_any_image() -> None:
+    config = EMPMSimulatorConfig()
+    head = EMPMMaterialHead(config)
+    first = head(_physics_backend(-2.0))
+    second = head(_physics_backend(3.0))
+    for output in (first, second):
+        assert output["empm_E_mpa"].item() == pytest.approx(0.008)
+        assert output["empm_nu"].item() == pytest.approx(0.3)
+        assert output["E_delta_mpa"].item() == 0.0
+        assert output["nu_delta"].item() == 0.0
+    (first["empm_E_mpa"] + first["empm_nu"]).sum().backward()
+    assert head.E_head.weight.grad is not None
+    assert head.nu_head.weight.grad is not None
 
 
 def test_material_decode_gradient_matches_finite_difference() -> None:
     simulator = EMPMDifferentiableSimulator(EMPMSimulatorConfig())
     epsilon = 1e-3
-    for key in ("E_mu", "nu_mu"):
-        latent = torch.tensor([0.2], requires_grad=True)
-        inputs = {
-            "E_mu": latent if key == "E_mu" else torch.tensor([0.2]),
-            "nu_mu": latent if key == "nu_mu" else torch.tensor([0.2]),
-        }
+    for key, center in (("empm_E_mpa", 0.008), ("empm_nu", 0.3)):
+        latent = torch.tensor([center], requires_grad=True)
+        inputs = {**_physics_backend(), key: latent}
         e_pa, nu, _, _ = simulator._decode_material(
             inputs, torch.device("cpu")
         )
-        value = e_pa / 1e6 if key == "E_mu" else nu
+        value = e_pa / 1e6 if key == "empm_E_mpa" else nu
         analytic = torch.autograd.grad(value, latent)[0].item()
         plus = dict(inputs)
         minus = dict(inputs)
-        plus[key] = torch.tensor([0.2 + epsilon])
-        minus[key] = torch.tensor([0.2 - epsilon])
+        plus[key] = torch.tensor([center + epsilon])
+        minus[key] = torch.tensor([center - epsilon])
         plus_e, plus_nu, _, _ = simulator._decode_material(
             plus, torch.device("cpu")
         )
         minus_e, minus_nu, _, _ = simulator._decode_material(
             minus, torch.device("cpu")
         )
-        plus_value = plus_e / 1e6 if key == "E_mu" else plus_nu
-        minus_value = minus_e / 1e6 if key == "E_mu" else minus_nu
+        plus_value = plus_e / 1e6 if key == "empm_E_mpa" else plus_nu
+        minus_value = minus_e / 1e6 if key == "empm_E_mpa" else minus_nu
         numeric = ((plus_value - minus_value) / (2 * epsilon)).item()
         assert analytic == pytest.approx(numeric, rel=2e-3, abs=2e-4)
-
-
-def test_adaptive_cfl_increases_substeps_for_stiff_material() -> None:
-    simulator = EMPMDifferentiableSimulator(
-        EMPMSimulatorConfig(
-            grid_size=16,
-            frame_dt=1.0 / 30.0,
-            sim_dt=1.0 / 6000.0,
-            adaptive_cfl=True,
-            cfl_number=0.25,
-            max_substeps_per_frame=10000,
-        )
-    )
-    base = round(simulator.config.frame_dt / simulator.config.sim_dt)
-    substeps, effective_dt, wave_speed = simulator._compute_substeps(
-        torch.tensor([2e7]), torch.tensor([2e6]), 0.05
-    )
-    assert substeps > base
-    assert effective_dt < simulator.config.sim_dt
-    assert wave_speed > 0
 
 
 def test_metric_domain_only_translates_si_coordinates() -> None:
@@ -169,7 +153,11 @@ def test_metric_domain_only_translates_si_coordinates() -> None:
 def test_direct_empm_E_nu_produces_constitutive_moduli() -> None:
     simulator = EMPMDifferentiableSimulator(EMPMSimulatorConfig())
     e_pa, nu, bulk_pa, shear_pa = simulator._decode_material(
-        {"E_mu": torch.tensor([0.3]), "nu_mu": torch.tensor([-0.2])},
+        {
+            **_physics_backend(),
+            "empm_E_mpa": torch.tensor([0.011]),
+            "empm_nu": torch.tensor([0.28]),
+        },
         torch.device("cpu"),
     )
     torch.testing.assert_close(e_pa, torch.tensor([11000.0]))
@@ -190,8 +178,6 @@ def test_direct_empm_E_nu_produces_constitutive_moduli() -> None:
         {"nu_min": 0.4, "nu_max": 0.3},
         {"opacity_selection": "random"},
         {"particle_volume_scale": 0.0},
-        {"cfl_number": 0.0},
-        {"max_substeps_per_frame": 0},
         {"material_parameterization": "invalid"},
         {"min_domain_size_m": 0.0},
     ],

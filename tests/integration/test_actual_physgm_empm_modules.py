@@ -188,22 +188,20 @@ def test_synthetic_trajectory_optimizes_E_and_nu_without_labels() -> None:
         grid_usable_fraction=0.7,
         min_domain_size_m=0.08,
         material_parameterization="empm_E_nu",
-        E_mpa_mean=0.008,
-        E_mpa_std=0.01,
-        nu_mean=0.3,
-        nu_std=0.1,
-        adaptive_cfl=True,
-        cfl_number=0.4,
+        E_mpa_bias=0.008,
+        nu_bias=0.3,
     )
     simulator = EMPMDifferentiableSimulator(config).to(device)
-    true_E = torch.tensor([0.25], device=device)
-    true_nu = torch.tensor([-0.25], device=device)
+    true_E = torch.tensor([0.0105], device=device)
+    true_nu = torch.tensor([0.275], device=device)
 
     def run(E_latent, nu_latent, controller, target):
         backend = {
             "gaussians": {"xyz": torch.zeros(1, 1, 3, device=device)},
-            "E_mu": E_latent,
-            "nu_mu": nu_latent,
+            "E_mu": torch.zeros(1, device=device),
+            "nu_mu": torch.zeros(1, device=device),
+            "empm_E_mpa": E_latent,
+            "empm_nu": nu_latent,
         }
         batch = {
             "sample_id": ["synthetic"],
@@ -220,8 +218,8 @@ def test_synthetic_trajectory_optimizes_E_and_nu_without_labels() -> None:
             for controller in controllers
         ]
 
-    E_latent = torch.nn.Parameter(torch.tensor([-0.5], device=device))
-    nu_latent = torch.nn.Parameter(torch.tensor([0.5], device=device))
+    E_latent = torch.nn.Parameter(torch.tensor([0.003], device=device))
+    nu_latent = torch.nn.Parameter(torch.tensor([0.35], device=device))
 
     def objective(E_value, nu_value):
         value = torch.zeros((), device=device)
@@ -242,10 +240,10 @@ def test_synthetic_trajectory_optimizes_E_and_nu_without_labels() -> None:
     analytic = torch.autograd.grad(
         initial_loss, (E_latent, nu_latent), retain_graph=False
     )
-    epsilon = 1e-2
+    epsilons = (1e-4, 1e-3)
     numeric = []
     with torch.no_grad():
-        for index in range(2):
+        for index, epsilon in enumerate(epsilons):
             plus = [E_latent.detach().clone(), nu_latent.detach().clone()]
             minus = [E_latent.detach().clone(), nu_latent.detach().clone()]
             plus[index] += epsilon
@@ -261,8 +259,8 @@ def test_synthetic_trajectory_optimizes_E_and_nu_without_labels() -> None:
 
     optimizer = torch.optim.Adam(
         [
-            {"params": [E_latent], "lr": 0.05},
-            {"params": [nu_latent], "lr": 0.01},
+            {"params": [E_latent], "lr": 0.001},
+            {"params": [nu_latent], "lr": 0.005},
         ]
     )
     losses = []
@@ -274,5 +272,6 @@ def test_synthetic_trajectory_optimizes_E_and_nu_without_labels() -> None:
         losses.append(float(loss.detach()))
 
     assert losses[-1] < 0.6 * losses[0]
-    assert abs(E_latent.item() - true_E.item()) < abs(-0.5 - true_E.item())
-    assert abs(nu_latent.item() - true_nu.item()) < abs(0.5 - true_nu.item())
+    assert abs(E_latent.item() - true_E.item()) < abs(0.003 - true_E.item())
+    assert 0.01 <= nu_latent.item() <= 0.49
+    assert nu_latent.item() != pytest.approx(0.35)

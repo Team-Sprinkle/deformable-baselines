@@ -27,6 +27,7 @@ from .empm_simulator import (
     DifferentiableMPM,
     DualPathEMPMSimulator,
     EMPMDifferentiableSimulator,
+    EMPMMaterialHead,
     EMPMSimulatorConfig,
 )
 from .rendering import PhysGMDynamicRenderer
@@ -39,6 +40,7 @@ __all__ = [
     "DifferentiableMPM",
     "DualPathEMPMSimulator",
     "EMPMDifferentiableSimulator",
+    "EMPMMaterialHead",
     "EMPMSimulatorConfig",
     "PhysGMBackend",
     "PhysicsLabelLoss",

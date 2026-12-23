@@ -107,6 +107,24 @@ class ModuleFactory:
             checkpoint.get("model", checkpoint),
             strict=bool(self.cfg.backend.checkpoint_strict),
         )
+        checkpoint_scope = str(self.cfg.backend.get("checkpoint_scope", "full"))
+        if checkpoint_scope == "backbone_pretrained":
+            for decoder_name in (
+                "phys_token_decoder",
+                "E_token_decoder",
+                "nu_token_decoder",
+            ):
+                decoder = getattr(model, decoder_name)
+                for module in decoder.modules():
+                    reset = getattr(module, "reset_parameters", None)
+                    if callable(reset):
+                        reset()
+            for decoder_name in ("E_token_decoder", "nu_token_decoder"):
+                decoder = getattr(model, decoder_name)
+                torch.nn.init.normal_(decoder[-1].weight, std=0.01)
+                torch.nn.init.zeros_(decoder[-1].bias)
+        elif checkpoint_scope != "full":
+            raise ValueError(f"Unknown PhysGM checkpoint_scope: {checkpoint_scope}")
         prefixes = tuple(self.cfg.backend.trainable_prefixes)
         for name, parameter in model.named_parameters():
             parameter.requires_grad_(name.startswith(prefixes))

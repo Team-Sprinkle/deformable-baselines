@@ -3,6 +3,7 @@ source_root: ${repo_root}/outputs/physgm_training/source-empm
 model_config: ${repo_root}/configs/physgm/train_a10_smoke.yaml
 checkpoint: ${repo_root}/PhysGM/checkpoints/checkpoint.pt
 checkpoint_strict: false
+checkpoint_scope: full
 trainable_prefixes:
   - phys_token_decoder
   - E_token_decoder

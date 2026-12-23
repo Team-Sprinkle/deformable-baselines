@@ -69,9 +69,12 @@ bash scripts/joint_training/run_overfit10.sh
 Use `OVERFIT_STEPS` and `OVERFIT_TARGET_LOSS` to change the default 2000 steps
 and 0.01 all-sample loss threshold.
 
-Material optimization directly predicts EMPM's `E` in MPa and dimensionless
-`nu`; `E` is multiplied by `1e6` at the Warp boundary. The two heads use
-separate optimizer groups and EMA-RMS gradient normalization.
+An EMPM material head consumes PhysGM's image-conditioned physics outputs and
+predicts residuals around `E=0.008 MPa`, `nu=0.3`. Its final E/nu layers are
+zero-initialized, so an unfine-tuned model executes with safe EMPM defaults;
+after dataset training it produces image-specific corrections without
+per-object retraining. `E` is multiplied by `1e6` only at the Warp boundary.
+The two residual heads use separate optimizer groups and gradient normalization.
 The default forward path matches EMPM's internal convention: metric observations
 are mapped with `x_sim = 0.5 + x_m / 5` into a unit grid, simulated with
 `grid_size=100`, `frame_dt=0.01`, `sim_dt=0.001`, fixed particle volume `1e-5`,

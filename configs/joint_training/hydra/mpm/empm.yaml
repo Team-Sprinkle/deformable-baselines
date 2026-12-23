@@ -29,12 +29,11 @@ config:
   xi: null
   add_bounding_box: false
   material_parameterization: empm_E_nu
-  E_mpa_mean: 0.008
-  E_mpa_std: 0.01
+  E_mpa_bias: 0.008
   E_mpa_min: 0.000001
   E_mpa_max: 1.0
-  nu_mean: 0.3
-  nu_std: 0.1
+  nu_bias: 0.3
+  material_hidden_dim: 32
   controller_points_per_gripper: 768
   controller_padding_cells: 1.0
   align_gaussians_to_observation: true
@@ -47,9 +46,6 @@ config:
   alignment_scale_max: 100.0
   nu_min: 0.01
   nu_max: 0.45
-  adaptive_cfl: false
-  cfl_number: 0.4
-  max_substeps_per_frame: 10000
   opacity_selection: topk
   cache_particle_selection: false
   adjoint_max_abs: 10000.0

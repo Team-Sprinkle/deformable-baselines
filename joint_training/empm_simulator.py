@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass, replace
 from typing import Any, Mapping
 
@@ -51,12 +50,11 @@ class EMPMSimulatorConfig:
     empm_controller_velocity_scale: float = 100.0
     add_empm_ground: bool = False
     material_parameterization: str = "empm_E_nu"
-    E_mpa_mean: float = 0.008
-    E_mpa_std: float = 0.01
+    E_mpa_bias: float = 0.008
     E_mpa_min: float = 1e-6
     E_mpa_max: float = 1.0
-    nu_mean: float = 0.3
-    nu_std: float = 0.1
+    nu_bias: float = 0.3
+    material_hidden_dim: int = 32
     material: str = "jelly"
     gravity: tuple[float, float, float] = (0.0, 0.0, 0.0)
     rpic_damping: float = 0.0
@@ -80,9 +78,6 @@ class EMPMSimulatorConfig:
     alignment_scale_max: float = 100.0
     nu_min: float = 0.01
     nu_max: float = 0.45
-    adaptive_cfl: bool = True
-    cfl_number: float = 0.4
-    max_substeps_per_frame: int = 10000
     opacity_selection: str = "topk"
     cache_particle_selection: bool = False
     adjoint_max_abs: float = 1e4
@@ -128,12 +123,58 @@ class EMPMSimulatorConfig:
             raise ValueError("Poisson-ratio bounds must be ordered below 0.5")
         if not 0 < self.E_mpa_min < self.E_mpa_max:
             raise ValueError("EMPM E bounds must be positive and ordered")
-        if not 0 < self.cfl_number <= 1:
-            raise ValueError("cfl_number must be in (0,1]")
-        if self.max_substeps_per_frame <= 0:
-            raise ValueError("max_substeps_per_frame must be positive")
+        if self.material_hidden_dim <= 0:
+            raise ValueError("material_hidden_dim must be positive")
         if not self.alignment_scale_min <= self.alignment_scale_max:
             raise ValueError("Alignment scale bounds are inverted")
+
+
+class EMPMMaterialHead(nn.Module):
+    """Predict image-conditioned residuals around EMPM's safe defaults."""
+
+    def __init__(self, config: EMPMSimulatorConfig):
+        super().__init__()
+        self.config = config
+        self.encoder = nn.Sequential(
+            nn.Linear(16, config.material_hidden_dim),
+            nn.SiLU(),
+        )
+        self.E_head = nn.Linear(config.material_hidden_dim, 1)
+        self.nu_head = nn.Linear(config.material_hidden_dim, 1)
+        nn.init.zeros_(self.E_head.weight)
+        nn.init.zeros_(self.E_head.bias)
+        nn.init.zeros_(self.nu_head.weight)
+        nn.init.zeros_(self.nu_head.bias)
+
+    def forward(self, backend_output: Mapping[str, Any]) -> dict[str, torch.Tensor]:
+        e_feature = backend_output["E_mu"].float().reshape(-1, 1)
+        nu_feature = backend_output["nu_mu"].float().reshape(-1, 1)
+        material_feature = backend_output["phys_logits"].float().reshape(
+            e_feature.shape[0], -1
+        )
+        if material_feature.shape[1] != 14:
+            raise ValueError("EMPMMaterialHead expects 14 PhysGM material logits")
+        hidden = self.encoder(
+            torch.cat([e_feature, nu_feature, material_feature], dim=-1)
+        )
+        e_delta = self.E_head(hidden).squeeze(-1)
+        nu_delta = self.nu_head(hidden).squeeze(-1)
+        e_base_mpa = torch.full_like(e_delta, self.config.E_mpa_bias)
+        nu_base = torch.full_like(nu_delta, self.config.nu_bias)
+        e_mpa = (e_base_mpa + e_delta).clamp(
+            self.config.E_mpa_min, self.config.E_mpa_max
+        )
+        nu = (nu_base + nu_delta).clamp(
+            self.config.nu_min, self.config.nu_max
+        )
+        return {
+            "empm_E_mpa": e_mpa,
+            "empm_nu": nu,
+            "E_base_mpa": e_base_mpa,
+            "nu_base": nu_base,
+            "E_delta_mpa": e_delta,
+            "nu_delta": nu_delta,
+        }
 
 
 class EMPMDifferentiableSimulator(nn.Module):
@@ -219,9 +260,8 @@ class EMPMDifferentiableSimulator(nn.Module):
         e_pa, nu, bulk_pa, shear_pa = self._decode_material(
             backend_output, device
         )
-        substeps, effective_sim_dt, wave_speed = self._compute_substeps(
-            bulk_pa, shear_pa, domain_size_m
-        )
+        substeps = max(1, int(self.config.frame_dt / self.config.sim_dt))
+        effective_sim_dt = self.config.sim_dt
         total_substeps = (frames - 1) * substeps
 
         zero_velocity = torch.zeros_like(initial_grid)
@@ -350,7 +390,6 @@ class EMPMDifferentiableSimulator(nn.Module):
             ),
             "substeps_per_frame": torch.tensor(float(substeps), device=device),
             "effective_sim_dt": torch.tensor(effective_sim_dt, device=device),
-            "elastic_wave_speed": torch.tensor(wave_speed, device=device),
             **boundary_diagnostics,
         }
         output[
@@ -386,55 +425,24 @@ class EMPMDifferentiableSimulator(nn.Module):
         """Decode dimensionless PhysGM latents into bounded physical values."""
 
         del device
-        e_mpa = (
-            backend_output["E_mu"].float() * self.config.E_mpa_std
-            + self.config.E_mpa_mean
-        ).clamp(self.config.E_mpa_min, self.config.E_mpa_max)
+        e_mpa = backend_output.get("empm_E_mpa")
+        nu = backend_output.get("empm_nu")
+        if not isinstance(e_mpa, torch.Tensor):
+            e_mpa = torch.full_like(
+                backend_output["E_mu"].float(), self.config.E_mpa_bias
+            )
+        if not isinstance(nu, torch.Tensor):
+            nu = torch.full_like(
+                backend_output["nu_mu"].float(), self.config.nu_bias
+            )
+        e_mpa = e_mpa.float().clamp(
+            self.config.E_mpa_min, self.config.E_mpa_max
+        )
         e_pa = e_mpa * 1e6
-        nu = (
-            backend_output["nu_mu"].float() * self.config.nu_std
-            + self.config.nu_mean
-        ).clamp(self.config.nu_min, self.config.nu_max)
+        nu = nu.float().clamp(self.config.nu_min, self.config.nu_max)
         shear_pa = e_pa / (2.0 * (1.0 + nu))
         bulk_pa = e_pa / (3.0 * (1.0 - 2.0 * nu))
         return e_pa, nu, bulk_pa, shear_pa
-
-    def _compute_substeps(
-        self,
-        bulk_pa: torch.Tensor,
-        shear_pa: torch.Tensor,
-        domain_size_m: float,
-    ) -> tuple[int, float, float]:
-        """Choose an explicit MPM timestep satisfying a material CFL bound."""
-
-        # Match EMPM's fixed-step convention: int(frame_dt / sim_dt).
-        base_substeps = max(1, int(self.config.frame_dt / self.config.sim_dt))
-        wave_speed = torch.sqrt(
-            (bulk_pa.detach() + 4.0 * shear_pa.detach() / 3.0)
-            / self.config.density
-        )
-        max_wave_speed = float(wave_speed.max().cpu())
-        required_substeps = base_substeps
-        if self.config.adaptive_cfl:
-            cell_size = domain_size_m / self.config.grid_size
-            stable_dt = self.config.cfl_number * cell_size / max(
-                max_wave_speed, 1e-12
-            )
-            required_substeps = max(
-                base_substeps, int(math.ceil(self.config.frame_dt / stable_dt))
-            )
-        if required_substeps > self.config.max_substeps_per_frame:
-            raise RuntimeError(
-                "Material CFL requires "
-                f"{required_substeps} substeps, above configured maximum "
-                f"{self.config.max_substeps_per_frame}"
-            )
-        effective_dt = (
-            self.config.sim_dt
-            if required_substeps == base_substeps
-            else self.config.frame_dt / required_substeps
-        )
-        return required_substeps, effective_dt, max_wave_speed
 
     def _deform_gaussians(
         self,
@@ -644,6 +652,7 @@ class DifferentiableMPM(nn.Module):
     def __init__(self, config: EMPMSimulatorConfig | None = None):
         super().__init__()
         base = config or EMPMSimulatorConfig()
+        self.material_head = EMPMMaterialHead(base)
         self.tracked = EMPMDifferentiableSimulator(
             replace(base, particle_source="rollout")
         )
@@ -654,12 +663,19 @@ class DifferentiableMPM(nn.Module):
     def forward(
         self, backend_output: Mapping[str, Any], batch: Mapping[str, Any]
     ) -> dict[str, torch.Tensor]:
-        tracked = self.tracked(backend_output, batch)
-        gaussian = self.gaussian(backend_output, batch)
+        material = self.material_head(backend_output)
+        material_backend = dict(backend_output)
+        material_backend.update(material)
+        tracked = self.tracked(material_backend, batch)
+        gaussian = self.gaussian(material_backend, batch)
         output = dict(gaussian)
         output["tracked_object_points_m"] = tracked["object_points_m"]
         output["tracked_E_pa"] = tracked["E_pa"]
         output["tracked_nu"] = tracked["nu"]
+        output["E_delta_mpa"] = material["E_delta_mpa"]
+        output["nu_delta"] = material["nu_delta"]
+        output["E_base_mpa"] = material["E_base_mpa"]
+        output["nu_base"] = material["nu_base"]
         return output
 
 
