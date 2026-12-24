@@ -54,6 +54,78 @@ three-step Hydra training. Logs and checkpoints are grouped under a timestamped
 `RUN_UNIT_TESTS=0`, `RUN_ACTUAL_DATA_TESTS=0`, `RUN_ACTUAL_MODEL_TESTS=0`, or
 `RUN_TRAINING_INTEGRATION=0`; change steps with `INTEGRATION_TRAIN_STEPS`.
 
+## Shared EMPM with optional PhysGM
+
+```bash
+python -m joint_training.main config_name=empm_deform360 backend=disabled
+python -m joint_training.main config_name=empm_deform360 backend=physgm
+```
+
+Both commands use the same data, tracked particles, differentiable EMPM, and
+trajectory and Chamfer losses. With PhysGM off, the optimizer fits one `E` and
+`nu` per sequence. With PhysGM on, the material head reads PhysGM features.
+Set `mpm.gaussian_rollout=true` with PhysGM on to include the Gaussian rollout
+and rendering losses. Set `+mpm.fixed_nu=0.3` to fix the Poisson ratio in either mode.
+
+Select the MPM implementation independently of `backend`:
+
+```bash
+python -m joint_training.main config_name=empm_deform360 backend=physgm mpm=empm
+python -m joint_training.main config_name=empm_deform360 backend=physgm mpm=empm_native
+```
+
+`mpm=empm` is the default batched implementation. `mpm=empm_native` loads the
+upstream EMPM Warp solver and adjoint from the `empm` submodule. Both use the
+same data, contact rules, gravity, and losses. The upstream solver requires
+batch size 1 on `cuda:0`. With gradients enabled it keeps the upstream fitting
+samples. Under `torch.no_grad()` it emits end-of-frame samples, matching the
+upstream `advance_to` inference path. Native gripper centers advance with the
+upstream cuboid callback. The Gaussian rollout can render the upstream deformation.
+Its adjoint supplies material gradients from positions, with no gradient through
+initial positions or deformation tensors. Use `mpm=empm` to train geometry
+through the simulated motion.
+
+When comparing the native paths, use the same observed particles, controller
+tracks, material values, and frame window. The upstream CUDA kernels use
+floating-point atomic reductions, so repeated rollouts can differ in their
+least significant bits.
+
+Use `config_name=empm` with `datasets.empm.root` pointing to prepared EMPM
+sequences for the shared training path on the original dataset.
+
+## Upstream EMPM reference
+
+Run in the EMPM environment with `hydra-core` installed. On a headless node,
+run the command under `xvfb-run -a` for the original visualizations.
+
+```bash
+python -m joint_training.main config_name=empm_native_reference \
+  empm_native.sequence_root=/path/to/processed/empm/sequences
+```
+
+The first five cases in the upstream experiment list use their own `split.json`
+and `final_data.pkl`. Set `empm_native.max_samples=null` for every case. Fitted
+parameters and the full native rollout are saved under `empm_native.output_dir`.
+On an A10G, `empm_native.release_warp_tape=true` releases completed Warp states
+after each native backward call so the next rollout can use that memory.
+
+## Upstream EMPM reference on Deform360
+
+```bash
+python -m joint_training.main config_name=empm_deform360_reference \
+  'empm_native.cases=[053-squeezer/episode_3]'
+```
+
+The adapter keeps the published track window and train/test boundary. Each
+tracked jaw uses a native EMPM contact cuboid. The cuboid imposes velocity only
+while its measured taxels are near the current simulated particles. An initially
+touching jaw is anchored at the nearest initial object point. A distant jaw
+starts at its measured position.
+The tabletop clips use +Y as up and a configurable support plane at `y=-0.01 m`.
+The plane is rasterized onto the nearest native EMPM grid layer.
+Native fitting uses up to 35 frames, with a rollout over the contiguous clip.
+Set `empm_native.max_iterations=1` to verify one optimizer step and rollout.
+
 ## Five-sample deterministic overfit
 
 `config_name=overfit10` derives from the base Hydra graph and overrides only
@@ -81,13 +153,19 @@ are mapped with `x_sim = 0.5 + x_m / 5` into a unit grid, simulated with
 gravity, sticky ground, and per-frame controller displacement as velocity, then
 mapped back with `x_m = (x_sim - 0.5) * 5`. This is EMPM-compatible rather than
 an SI-internal MPM. Trajectory and Chamfer losses remain metric after inversion.
-Deform360 has no EMPM `ctrl_param.pkl`, so its controller point-cloud bounding
-box receives EMPM's 0.01-unit (`csize`) padding and the default controller
-`vscale=100`.
+The joint Deform360 path uses the same jaw tracks, per-frame contact check,
+native `csize=0.015`, and default controller `vscale=100`. Padded grippers do
+not contribute any boundary velocity.
 The direct parameter centers correspond to EMPM's default approximately
 `E=0.008 MPa`, `nu=0.3` initial guess.
 The deterministic profile also caches each sample's initial opacity-selected
 particle indices so head updates cannot discontinuously change the MPM object.
+
+For a Deform360 geometry reference, set
+`mpm.config.gaussian_initialization=observed_depth`. It locates foreground
+Gaussian pixels using the input-view masks and their first-frame observed
+depths. The rollout still uses PhysGM's appearance and material outputs.
+Use the next-frame Chamfer when comparing this reference.
 
 ## Per-step validation
 

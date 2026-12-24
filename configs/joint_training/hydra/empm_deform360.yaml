@@ -1,0 +1,17 @@
+defaults:
+  - train
+  - override /backend: disabled
+  - _self_
+
+rollout_frames: 35
+datasets:
+  deform360:
+    select_motion_window: false
+mpm:
+  gaussian_rollout: false
+validator:
+  config:
+    min_controller_motion_m: 0.0
+trainer:
+  config:
+    output_dir: ${repo_root}/outputs/empm_deform360_shared

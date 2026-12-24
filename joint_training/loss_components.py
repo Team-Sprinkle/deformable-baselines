@@ -10,8 +10,10 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-def _zero(backend_output: Mapping[str, Any]) -> torch.Tensor:
-    return backend_output["gaussians"]["xyz"].sum() * 0.0
+def _zero(backend_output: Mapping[str, Any], mpm_output: Mapping[str, Any] | None) -> torch.Tensor:
+    if "gaussians" in backend_output:
+        return backend_output["gaussians"]["xyz"].sum() * 0.0
+    return mpm_output["object_points_m"].sum() * 0.0
 
 
 def _trajectory_inputs(
@@ -57,7 +59,7 @@ class TrackedTrajectoryLoss(nn.Module):
         self.config = config or TrackedTrajectoryLossConfig()
 
     def forward(self, backend_output, mpm_output, batch):
-        zero = _zero(backend_output)
+        zero = _zero(backend_output, mpm_output)
         has_trajectory = torch.as_tensor(
             batch.get("supervision", {}).get("has_trajectory", False),
             device=zero.device,
@@ -110,7 +112,7 @@ class ChamferTrajectoryLoss(nn.Module):
         self.config = config or ChamferTrajectoryLossConfig()
 
     def forward(self, backend_output, mpm_output, batch):
-        zero = _zero(backend_output)
+        zero = _zero(backend_output, mpm_output)
         has_trajectory = torch.as_tensor(
             batch.get("supervision", {}).get("has_trajectory", False),
             device=zero.device,
@@ -159,7 +161,7 @@ class DynamicRenderingLoss(nn.Module):
         self.config = config or DynamicRenderingLossConfig()
 
     def forward(self, backend_output, mpm_output, batch):
-        zero = _zero(backend_output)
+        zero = _zero(backend_output, mpm_output)
         target = batch.get("dynamic", {}).get("images")
         if not isinstance(target, torch.Tensor):
             return {
@@ -231,7 +233,7 @@ class DynamicLPIPSLoss(nn.Module):
             self.metric.requires_grad_(False)
 
     def forward(self, backend_output, mpm_output, batch):
-        zero = _zero(backend_output)
+        zero = _zero(backend_output, mpm_output)
         target = batch.get("dynamic", {}).get("images")
         if not self.config.enabled or not isinstance(target, torch.Tensor):
             return {"dynamic_lpips_loss": zero}
@@ -286,8 +288,7 @@ class PhysicsLabelLoss(nn.Module):
         self.config = config or PhysicsLabelLossConfig()
 
     def forward(self, backend_output, mpm_output, batch):
-        del mpm_output
-        zero = _zero(backend_output)
+        zero = _zero(backend_output, mpm_output)
         mask = torch.as_tensor(
             batch.get("supervision", {}).get("has_physics_label", False),
             dtype=torch.bool,

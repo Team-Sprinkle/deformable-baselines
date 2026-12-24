@@ -29,7 +29,7 @@ from joint_training.data import (
     validate_unified_sample,
     write_physassets_data_list,
 )
-from joint_training.data.common import ImageTransformConfig, prepare_mask_arrays
+from joint_training.data.common import ImageTransformConfig, canonicalize_cameras, prepare_mask_arrays
 from joint_training.data.common import load_rollout
 from joint_training.data.deform360_processed import parse_metric_camera_file
 
@@ -46,6 +46,19 @@ def _camera(tx: float, ty: float = 0.0) -> np.ndarray:
     c2w = np.eye(4, dtype=np.float64)
     c2w[:3, 3] = (tx, ty, 1.5)
     return c2w
+
+
+def test_physgm_camera_normalization_scales_origins_and_keeps_unit_axes() -> None:
+    cameras = torch.tensor(np.stack([_camera(-0.2), _camera(0.2)]), dtype=torch.float32)
+    normalized = canonicalize_cameras(cameras, cameras)
+    assert normalized["scene_scale"].item() == pytest.approx(5.0)
+    for name in ("input_c2ws", "test_c2ws"):
+        actual = normalized[name]
+        torch.testing.assert_close(actual[:, :3, :3], torch.eye(3).expand(2, -1, -1))
+        torch.testing.assert_close(
+            actual[:, :3, 3],
+            transform_points(cameras[:, :3, 3], normalized["metric"]["world_to_model"]),
+        )
 
 
 def _write_rgba(path: Path, value: int, *, width: int = 48, height: int = 40) -> None:
@@ -324,6 +337,7 @@ def test_deform360_adapter_loads_dynamic_rendering_targets(tmp_path: Path) -> No
     assert sample["dynamic"]["images"].shape == (2, 3, 4, 32, 32)
     assert sample["dynamic"]["intr"].shape == (2, 3, 4)
     assert sample["dynamic"]["c2ws"].shape == (2, 3, 4, 4)
+    torch.testing.assert_close(sample["dynamic"]["c2ws"][0], sample["test_c2ws"])
     assert sample["dynamic"]["frame_indices"].tolist() == [0, 1]
 
 

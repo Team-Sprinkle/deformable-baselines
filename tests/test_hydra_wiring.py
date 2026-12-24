@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 import pytest
+import yaml
 from torch import nn
 from omegaconf import OmegaConf
 
@@ -55,6 +59,106 @@ def test_hydra_groups_are_swappable() -> None:
     assert cfg.backend.name == "splatt3r"
     assert set(cfg.datasets) == {"physassets", "empm", "deform360"}
     assert set(cfg.dataloader.batch_sizes) == {"physassets", "empm", "deform360"}
+
+
+@pytest.mark.parametrize("backend", ["disabled", "physgm"])
+def test_empm_solver_switch_preserves_the_shared_graph(backend) -> None:
+    overrides = [f"backend={backend}"]
+    default = compose_cfg("empm_deform360", overrides)
+    native = compose_cfg("empm_deform360", [*overrides, "mpm=empm_native"])
+    default_values = OmegaConf.to_container(default, resolve=True)
+    native_values = OmegaConf.to_container(native, resolve=True)
+    assert default_values["mpm"]["config"]["implementation"] == "batched"
+    assert native_values["mpm"]["config"].pop("implementation") == "native"
+    default_values["mpm"]["config"].pop("implementation")
+    assert native_values == default_values
+
+    native = compose_cfg("empm_deform360", [
+        "backend=physgm", "mpm=empm_native", "mpm.gaussian_rollout=true",
+    ])
+    simulator = ModuleFactory(native)._instantiate(native.mpm)
+    assert simulator.tracked.config.implementation == "native"
+    assert simulator.gaussian.config.implementation == "native"
+
+
+def test_shared_empm_graph_switches_only_material_provider(monkeypatch) -> None:
+    class Sequences:
+        sequence_ids = ("sample_a", "sample_b")
+
+    off_cfg = compose_cfg("empm_deform360", ["device=cpu", "+mpm.fixed_nu=0.3"])
+    on_cfg = compose_cfg("empm_deform360", ["device=cpu", "backend=physgm", "+mpm.fixed_nu=0.3"])
+    for config in (off_cfg, on_cfg):
+        assert config.mpm.gaussian_rollout is False
+    off_factory, on_factory = ModuleFactory(off_cfg), ModuleFactory(on_cfg)
+    for factory in (off_factory, on_factory):
+        monkeypatch.setattr(factory, "create_datasets", lambda: {"deform360": Sequences()})
+        monkeypatch.setattr(factory, "create_dataloader", lambda datasets: ())
+    backend = nn.Linear(1, 1)
+    monkeypatch.setattr(on_factory, "create_backend", lambda device: backend)
+
+    off = off_factory.create_training_components()
+    on = on_factory.create_training_components()
+    assert off.backend is None and on.backend is backend
+    assert type(off.model) is type(on.model)
+    assert type(off.mpm) is type(on.mpm)
+    assert off.mpm.tracked.config == on.mpm.tracked.config
+    assert off.mpm.gaussian is None and on.mpm.gaussian is None
+    assert off.renderer is None and on.renderer is None
+    material = off.mpm.material_head({"dataset_name": ["deform360"], "sequence_id": ["sample_b"]})
+    assert material["empm_nu"].item() == pytest.approx(0.3)
+    material["empm_E_mpa"].sum().backward()
+    assert list(off.mpm.material_head.E_head.values())[0].grad is None
+    assert list(off.mpm.material_head.E_head.values())[1].grad is not None
+
+
+@pytest.mark.parametrize("release_warp_tape", [False, True])
+def test_native_empm_keeps_episode_splits_and_replays_fitted_parameters(
+    tmp_path, monkeypatch, release_warp_tape
+) -> None:
+    cfg = compose_cfg(config_name="empm_native_reference", overrides=[f"repo_root={tmp_path}"])
+    cfg.empm_native.sequence_root = str(tmp_path / "sequences")
+    cfg.empm_native.max_samples = 1
+    cfg.empm_native.release_warp_tape = release_warp_tape
+    factory = ModuleFactory(cfg)
+    monkeypatch.setattr(factory, "create_backend", lambda *_: pytest.fail("PhysGM loaded"))
+    trainer = factory.create_trainer()
+    configs = trainer.source_root / "configs"
+    configs.mkdir(parents=True)
+    experiments = [{"case_name": "first", "category": "rope"}, {"case_name": "second"}]
+    (configs / "experiments.yaml").write_text(yaml.safe_dump({"experiments": experiments}))
+    (trainer.source_root / "scripts").mkdir()
+    sequence = trainer.sequence_root / "first"
+    sequence.mkdir(parents=True)
+    for filename in ("final_data.pkl", "calibrate.pkl", "metadata.json"):
+        (sequence / filename).touch()
+    split = {"train": [0, 41], "test": [41, 59]}
+    (sequence / "split.json").write_text(json.dumps(split))
+
+    calls = []
+
+    def run(args, *, cwd, env, check):
+        assert cwd.joinpath("configs").resolve() == configs
+        launch = yaml.safe_load(Path(args[-1]).read_text())
+        assert launch["experiments"] == experiments[:1]
+        root = Path(launch["data_path"])
+        input_split = root / "data" / "different_types" / "first" / "split.json"
+        assert json.loads(input_split.read_text()) == split
+        name = Path(args[-3]).name
+        assert (Path(args[1]).name == "empm_native.py") == (
+            release_warp_tape and name == "train_empm.py"
+        )
+        calls.append(name)
+        case_dir = root / "experiments" / "first"
+        fitted = case_dir / "train" / "optimal_param.pt"
+        if name == "train_empm.py":
+            fitted.parent.mkdir(parents=True)
+            fitted.touch()
+        else:
+            assert (case_dir / "best_model_param.pt").resolve() == fitted
+
+    monkeypatch.setattr("joint_training.empm_native.subprocess.run", run)
+    trainer.fit(resolved_config=cfg)
+    assert calls == ["train_empm.py", "test_empm.py"]
 
 
 def test_module_factory_rejects_untrusted_target() -> None:

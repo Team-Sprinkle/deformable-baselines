@@ -1,0 +1,16 @@
+defaults:
+  - train
+  - override /datasets: empm_prepared
+  - override /dataloader: empm
+  - override /backend: disabled
+  - _self_
+
+rollout_frames: 35
+mpm:
+  gaussian_rollout: false
+validator:
+  config:
+    min_controller_motion_m: 0.0
+trainer:
+  config:
+    output_dir: ${repo_root}/outputs/empm_shared

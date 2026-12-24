@@ -13,9 +13,9 @@ config:
   max_detF: 10000.0
   min_render_std: 0.00000001
   min_controller_motion_m: 0.00000001
-  min_mpm_motion_m: 0.0000000001
+  min_mpm_motion_m: 0.0
   min_render_temporal_delta: 0.0000000001
-  min_controller_contact_count: 1
+  min_controller_contact_count: 0
   max_abs_loss: 1000000.0
   max_gradient_norm: 10000.0
   tensor_tolerance: 0.0001

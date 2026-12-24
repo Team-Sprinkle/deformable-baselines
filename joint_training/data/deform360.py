@@ -19,6 +19,7 @@ from .common import (
     prepare_mask_arrays,
     physics_targets,
     select_views,
+    transform_camera_poses,
 )
 from .schema import validate_unified_sample
 
@@ -90,6 +91,10 @@ class Deform360Dataset(Dataset):
 
     def __len__(self) -> int:
         return len(self.episode_dirs)
+
+    @property
+    def sequence_ids(self) -> tuple[str, ...]:
+        return tuple(f"{path.parent.name}/{path.name}" for path in self.episode_dirs)
 
     def __getitem__(self, index: int) -> dict[str, Any]:
         episode_dir = self.episode_dirs[index]
@@ -361,7 +366,7 @@ class Deform360Dataset(Dataset):
                 for mask_file in mask_files:
                     mask_file.close()
         metric = torch.stack(c2ws_metric)
-        model = world_to_model.view(1, 1, 4, 4) @ metric
+        model = transform_camera_poses(metric, world_to_model)
         result = {
             "images": torch.stack(images),
             "intr": torch.stack(intrinsics),

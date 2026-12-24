@@ -1,0 +1,6 @@
+empm:
+  _target_: joint_training.datasets.ReleasedEMPMDataset
+  root: ${data_root}/empm/processed
+  rollout_filename: final_data.pkl
+  resize: ${image_size}
+  seed: ${seed}

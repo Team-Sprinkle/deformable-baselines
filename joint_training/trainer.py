@@ -99,12 +99,6 @@ class UnifiedTrainer:
                 raise TypeError("Training batch must be a collated mapping")
             logical_batch_size = int(batch["input_images"].shape[0])
             sample_ids = list(map(str, batch.get("sample_id", [])))
-            sampled_parameter = next(
-                parameter
-                for parameter in self.model.parameters()
-                if parameter.requires_grad
-            )
-            parameter_before = sampled_parameter.detach().clone()
             self.optimizer.zero_grad(set_to_none=True)
             with torch.autocast(
                 device_type=self.device.type,
@@ -156,6 +150,12 @@ class UnifiedTrainer:
             ).norm()
             if not torch.isfinite(grad_norm):
                 raise RuntimeError(f"Non-finite gradient at step {step}")
+            if validator is not None:
+                sampled_parameter = next(
+                    (param for param in parameters if torch.count_nonzero(param.grad) > 0),
+                    parameters[0],
+                )
+                parameter_before = sampled_parameter.detach().clone()
             self.optimizer.step()
             if validator is not None:
                 validation_metrics.update(
@@ -190,13 +190,27 @@ class UnifiedTrainer:
             for stage, stage_metrics in stage_averages.items():
                 for name, value in stage_metrics.items():
                     item[f"validation/{stage}/{name}"] = value
+            simulation = output.get("mpm")
+            if isinstance(simulation, Mapping):
+                e_values = simulation.get("E_pa")
+                nu_values = simulation.get("nu")
+                if isinstance(e_values, torch.Tensor):
+                    item["sample_ids"] = sample_ids
+                    item["E_pa_by_sample"] = (
+                        e_values.detach().float().cpu().tolist()
+                    )
+                if isinstance(nu_values, torch.Tensor):
+                    item["nu_by_sample"] = (
+                        nu_values.detach().float().cpu().tolist()
+                    )
+                del e_values, nu_values
             item.update(validation_metrics)
             metrics.append(item)
             sample_last_losses.update(step_sample_losses)
             print(json.dumps(item, sort_keys=True), flush=True)
             if step % self.config.checkpoint_every == 0:
                 self.save_checkpoint(output_dir / f"checkpoint_{step:06d}.pt", step, resolved_config)
-            del output, loss, batch
+            del output, loss, batch, simulation
             gc.collect()
             if self.device.type == "cuda":
                 torch.cuda.empty_cache()

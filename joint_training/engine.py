@@ -34,9 +34,9 @@ def compose_cfg(
 class TrainingComponents:
     datasets: Mapping[str, Any]
     dataloader: Any
-    backend: torch.nn.Module
+    backend: torch.nn.Module | None
     mpm: torch.nn.Module
-    renderer: torch.nn.Module
+    renderer: torch.nn.Module | None
     loss: torch.nn.Module
     validator: Any
     model: torch.nn.Module
@@ -85,7 +85,9 @@ class ModuleFactory:
     def create_dataloader(self, datasets: Mapping[str, Any]):
         return self._instantiate(self.cfg.dataloader, datasets=datasets)
 
-    def create_backend(self, device: torch.device) -> torch.nn.Module:
+    def create_backend(self, device: torch.device) -> torch.nn.Module | None:
+        if self.cfg.backend.name == "disabled":
+            return None
         if self.cfg.backend.name != "physgm":
             raise NotImplementedError(
                 "Splatt3R source/checkpoint adapter is not installed yet"
@@ -187,9 +189,28 @@ class ModuleFactory:
         datasets = self.create_datasets()
         dataloader = self.create_dataloader(datasets)
         backend = self.create_backend(device)
-        mpm = self._instantiate(self.cfg.mpm)
-        renderer = self._instantiate(self.cfg.renderer)
-        loss = self._instantiate(self.cfg.loss)
+        material_sequences = None
+        if backend is None:
+            material_sequences = []
+            for source, dataset in datasets.items():
+                if not hasattr(dataset, "sequence_ids"):
+                    raise ValueError(f"Direct EMPM requires trajectory sequences, got {source!r}")
+                material_sequences.extend((source, sequence) for sequence in dataset.sequence_ids)
+        mpm = (
+            self._instantiate(self.cfg.mpm, material_sequences=material_sequences)
+            if material_sequences is not None else self._instantiate(self.cfg.mpm)
+        )
+        renderer = (
+            self._instantiate(self.cfg.renderer)
+            if backend is not None and self.cfg.mpm.get("gaussian_rollout", True) else None
+        )
+        loss_cfg = OmegaConf.create(OmegaConf.to_container(self.cfg.loss, resolve=True))
+        if renderer is None:
+            loss_cfg.components.pop("rendering", None)
+            loss_cfg.components.pop("perceptual", None)
+        if backend is None:
+            loss_cfg.components.pop("physics", None)
+        loss = self._instantiate(loss_cfg)
         validator = self._instantiate(self.cfg.validator)
         model = self._instantiate(
             self.cfg.model,
@@ -198,7 +219,7 @@ class ModuleFactory:
             dynamic_renderer=renderer,
             loss_module=loss,
             validator=validator,
-        )
+        ).to(device)
         optimizer = self.create_optimizer(model)
         trainer = self._instantiate(
             self.cfg.trainer,
@@ -218,3 +239,10 @@ class ModuleFactory:
             optimizer=optimizer,
             trainer=trainer,
         )
+
+    def create_trainer(self):
+        if "empm_native" in self.cfg:
+            if self.cfg.backend.name != "disabled":
+                raise ValueError("The upstream EMPM reference uses backend=disabled")
+            return self._instantiate(self.cfg.empm_native)
+        return self.create_training_components().trainer

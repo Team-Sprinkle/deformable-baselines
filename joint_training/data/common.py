@@ -323,7 +323,6 @@ def canonicalize_cameras(
     )
     pos_avg_inv = torch.linalg.inv(canonical_to_world)
 
-    input_centered = pos_avg_inv.unsqueeze(0) @ input_c2ws_metric
     target_centered = pos_avg_inv.unsqueeze(0) @ target_c2ws_metric
     position_max = target_centered[:, :3, 3].abs().max()
     if not torch.isfinite(position_max) or position_max <= 1e-8:
@@ -336,8 +335,8 @@ def canonicalize_cameras(
     scale_transform[2, 2] = scene_scale
     world_to_model = scale_transform @ pos_avg_inv
     model_to_world = torch.linalg.inv(world_to_model)
-    input_model = world_to_model.unsqueeze(0) @ input_c2ws_metric
-    target_model = world_to_model.unsqueeze(0) @ target_c2ws_metric
+    input_model = transform_camera_poses(input_c2ws_metric, world_to_model)
+    target_model = transform_camera_poses(target_c2ws_metric, world_to_model)
 
     return {
         "input_c2ws": input_model,
@@ -351,6 +350,14 @@ def canonicalize_cameras(
             "model_to_world": model_to_world,
         },
     }
+
+
+def transform_camera_poses(poses: torch.Tensor, world_to_model: torch.Tensor) -> torch.Tensor:
+    """Apply the scene similarity to camera origins and rotate unit camera axes."""
+    model_poses = world_to_model @ poses
+    scale = torch.linalg.vector_norm(world_to_model[:3, 0])
+    model_poses[..., :3, :3] = model_poses[..., :3, :3] / scale
+    return model_poses
 
 
 def transform_points(points: torch.Tensor, transform: torch.Tensor) -> torch.Tensor:

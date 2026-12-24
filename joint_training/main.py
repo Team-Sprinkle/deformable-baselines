@@ -24,8 +24,8 @@ def main() -> None:
     if print_config:
         print(OmegaConf.to_yaml(cfg, resolve=True))
         return
-    components = ModuleFactory(cfg).create_training_components()
-    components.trainer.fit(resolved_config=cfg)
+    trainer = ModuleFactory(cfg).create_trainer()
+    trainer.fit(resolved_config=cfg)
 
 
 if __name__ == "__main__":

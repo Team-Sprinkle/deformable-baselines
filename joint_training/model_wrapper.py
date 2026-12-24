@@ -16,7 +16,7 @@ class UnifiedModelWrapper(nn.Module):
 
     def __init__(
         self,
-        backend: nn.Module,
+        backend: nn.Module | None,
         *,
         mpm: nn.Module | None = None,
         simulator: nn.Module | None = None,
@@ -46,21 +46,26 @@ class UnifiedModelWrapper(nn.Module):
         validation = {}
         if self.validator is not None:
             validation["batch"] = self.validator.validate_batch(batch)
-        backend_output = self.backend(batch)
-        validate_backend_output(backend_output)
-        if self.validator is not None:
-            validation["perception"] = self.validator.validate_perception(
-                backend_output
-            )
-            self.validator.attach_perception_gradient_hooks(backend_output)
         supervision = batch.get("supervision", {})
         has_trajectory = torch.as_tensor(
             supervision.get("has_trajectory", False)
         ).any()
+        if self.backend is None:
+            if not has_trajectory:
+                raise ValueError("Direct EMPM requires observed 3D trajectories")
+            backend_output = {}
+            points = batch["rollout"]["object_points_m"]
+        else:
+            backend_output = self.backend(batch)
+            validate_backend_output(backend_output)
+            points = backend_output["gaussians"]["xyz"]
+            if self.validator is not None:
+                validation["perception"] = self.validator.validate_perception(backend_output)
+                self.validator.attach_perception_gradient_hooks(backend_output)
         has_dynamic_images = isinstance(batch.get("dynamic", {}).get("images"), torch.Tensor)
         simulation_output = None
         if has_trajectory or has_dynamic_images:
-            if backend_output["gaussians"]["xyz"].is_cuda:
+            if points.is_cuda:
                 torch.cuda.empty_cache()
             simulation_output = self.mpm(backend_output, batch)
             if not isinstance(simulation_output, Mapping):

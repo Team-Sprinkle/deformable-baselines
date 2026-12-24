@@ -14,6 +14,7 @@ from .loss_components import (
     DynamicLPIPSLoss,
     PhysicsLabelLoss,
     TrackedTrajectoryLoss,
+    _zero,
 )
 
 
@@ -90,7 +91,7 @@ class UnifiedTrainingLoss(nn.Module):
                 if not isinstance(value, torch.Tensor) or value.numel() != 1:
                     raise TypeError(f"Loss {loss_name} must be a scalar tensor")
                 losses[loss_name] = value
-        zero = backend_output["gaussians"]["xyz"].sum() * 0.0
+        zero = _zero(backend_output, mpm_output)
         total = zero
         for loss_name, value in losses.items():
             weight = self.weights.get(loss_name, 1.0)

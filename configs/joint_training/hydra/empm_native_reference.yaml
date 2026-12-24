@@ -1,0 +1,14 @@
+defaults:
+  - backend: disabled
+  - _self_
+
+repo_root: ${oc.env:DEFORMABLE_REPO_ROOT,.}
+data_root: ${oc.env:DEFORMABLE_DATA_ROOT,/home/ubuntu/data/deformable-baselines}
+empm_native:
+  _target_: joint_training.empm_native.OriginalEMPMTrainer
+  source_root: ${repo_root}/empm
+  sequence_root: ${data_root}/empm/processed
+  output_dir: ${repo_root}/outputs/empm_native
+  cases: []
+  max_samples: 5
+  release_warp_tape: false

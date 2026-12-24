@@ -1,0 +1,18 @@
+defaults:
+  - empm_native_reference
+  - _self_
+
+empm_native:
+  output_dir: ${repo_root}/outputs/empm_deform360
+  release_warp_tape: true
+  max_iterations: null
+  input_adapter:
+    _target_: joint_training.empm_deform360.Deform360EMPMInputs
+    episodes_root: ${data_root}/deform360_prepared_1pct/processed
+    splits_root: ${data_root}/deform360_processed_1pct/processed
+    start_at_contact: false
+    contact_distance_m: 0.003
+    contact_radius_cells: 0.51
+    contact_model: native_empm
+    support_y_m: -0.01
+    material: jelly

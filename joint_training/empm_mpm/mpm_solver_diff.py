@@ -14,7 +14,7 @@ from jaxtyping import Float, Int, Shaped
 @wp.struct
 class BatchedCuboidCollider:
     centers: wp.array(dtype=wp.vec3, ndim=2)
-    half_sizes: wp.array(dtype=wp.vec3)
+    half_sizes: wp.array(dtype=wp.vec3, ndim=2)
     velocities: wp.array(dtype=wp.vec3, ndim=2)
     num_steps: int
     num_cuboids: int
@@ -815,9 +815,11 @@ class MPMWARPDiff(object):
     # the cuboid itself is also moving with const speed = velocity
     # set the speed to zero to fix BC
     def set_velocity_on_batched_cuboids(
-        self, centers, half_sizes, velocities, device="cuda:0"
+        self, centers, half_sizes, velocities, device="cuda:0", *, update=False
     ):
         param = BatchedCuboidCollider()
+        if half_sizes.ndim == 2:
+            half_sizes = half_sizes.expand(centers.shape[0], -1, -1)
         param.centers = from_torch_safe(
             centers.contiguous(), dtype=wp.vec3, requires_grad=False
         )
@@ -829,6 +831,10 @@ class MPMWARPDiff(object):
         )
         param.num_steps = centers.shape[0]
         param.num_cuboids = centers.shape[1]
+        if update:
+            # The batched boundary is installed after the fixed ground collider.
+            self.collider_params[-1] = param
+            return
         self.collider_params.append(param)
 
         @wp.kernel
@@ -852,7 +858,7 @@ class MPMWARPDiff(object):
             matched = int(0)
             for cuboid in range(collider.num_cuboids):
                 center = collider.centers[step, cuboid]
-                half_size = collider.half_sizes[cuboid]
+                half_size = collider.half_sizes[step, cuboid]
                 offset = position - center
                 inside = (
                     wp.abs(offset[0]) < half_size[0]

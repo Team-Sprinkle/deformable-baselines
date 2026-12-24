@@ -64,6 +64,10 @@ class EMPMDataset(Dataset):
     def __len__(self) -> int:
         return len(self.sequence_dirs)
 
+    @property
+    def sequence_ids(self) -> tuple[str, ...]:
+        return tuple(path.name for path in self.sequence_dirs)
+
     def __getitem__(self, index: int) -> dict[str, Any]:
         sequence_dir = self.sequence_dirs[index]
         metadata = json.loads(
