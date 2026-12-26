@@ -25,7 +25,7 @@ empm:
     yield_stress_pa: null
     viscosity_pa_s: null
   double_lift_sloth_test:
-    E_mpa: 0.1
+    E_mpa: 0.3  # from the whole clip: it hardly moves in the first half
     nu: 0.3
     density_kg_m3: 2000.0
     yield_stress_pa: null

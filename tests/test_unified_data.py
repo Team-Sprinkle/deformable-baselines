@@ -577,3 +577,15 @@ def test_empm_hands_hold_where_their_points_touch() -> None:
     held = held_positions(points, torch.stack((start, start + move)), 2, 0.02)
     torch.testing.assert_close(held[0], points[[0, 1, 1]])  # the far point of the first hand does not hold
     torch.testing.assert_close(held[1] - held[0], move[[0, 2, 3]])
+
+
+def test_a_contact_label_adds_a_place_that_moves_with_its_hand() -> None:
+    from joint_training.data.empm import labelled_positions
+
+    points = torch.tensor([[0.0, 0.0, 0.0], [0.0, 0.3, 0.0]])
+    start = torch.tensor([[0.02 * i, y, 0.05] for y in (0.0, 0.3) for i in range(4)])
+    move = torch.zeros(8, 3)
+    move[4:, 2] = 0.1
+    held = labelled_positions(points, torch.stack((start, start + move)), 2, [[0.0, 0.01, 0.0], [0.0, 0.28, 0.0]])
+    torch.testing.assert_close(held[0], points)
+    torch.testing.assert_close(held[1], points + torch.tensor([[0.0, 0.0, 0.0], [0.0, 0.0, 0.1]]))

@@ -16,21 +16,20 @@ FACE, SPHERE, GRIP, UNUSED = 0, 1, 2, -1
 SCENE_KEYS = (
     "intervals_s", "gravity", "plane_point", "plane_normal",
     "center", "half_u", "half_v", "normal", "radius", "kind", "pair_thickness_m", "underside_depth_m",
-    "friction", "plane_friction", "grip_rate",
+    "friction", "plane_friction",
 )
 
 
 def make_scene(
     intervals_s: torch.Tensor, gravity, *, plane: tuple | None = None, surfaces: Mapping[str, torch.Tensor] | None = None,
-    underside_depth_m: float = 0.0, friction: float = 0.0, plane_friction: float = 0.0, grip_rate: float = 0.0,
+    underside_depth_m: float = 0.0, friction: float = 0.0, plane_friction: float = 0.0,
 ) -> dict[str, torch.Tensor]:
     """``plane`` is (point, unit normal) of a fixed support, or None without one.
 
     Cameras rarely see the underside. Where the lowest point is less than ``underside_depth_m``
     above the support, the object is taken to rest on it there.
 
-    ``friction`` is that of the faces and spheres, ``plane_friction`` that of the support. ``grip_rate``
-    (per second) says how firmly grips carry what is near them: low lets it slip at their edge.
+    ``friction`` is that of the faces and spheres, ``plane_friction`` that of the support.
     """
     intervals_s = torch.as_tensor(intervals_s, dtype=torch.float32)
     point, normal = plane if plane is not None else ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
@@ -47,7 +46,6 @@ def make_scene(
         "underside_depth_m": torch.tensor(float(underside_depth_m)),
         "friction": torch.full((len(surfaces["kind"]),), float(friction)),
         "plane_friction": torch.tensor(float(plane_friction)),
-        "grip_rate": torch.tensor(float(grip_rate)),
         **surfaces,
     }
 
@@ -77,7 +75,7 @@ def sphere_surfaces(points: torch.Tensor, radius_m: float):
 
 
 def grip_surfaces(points: torch.Tensor, radius_m: float):
-    """Tracked points (T, S, 3) of hands that hold the object: what is near them moves with them."""
+    """Points (T, S, 3) where hands touch the object: what is within the radius in the first frame stays with them."""
     return {**sphere_surfaces(points, radius_m), "kind": torch.full((points.shape[1],), GRIP)}
 
 
@@ -91,7 +89,7 @@ def validate_scene(scene: Mapping[str, Any], frames: int | None = None) -> None:
     shapes = {
         "intervals_s": (count - 1,), "gravity": (3,), "plane_point": (3,), "plane_normal": (3,), "radius": (surfaces,),
         "kind": (surfaces,), "pair_thickness_m": (surfaces // 2,), "underside_depth_m": (),
-        "friction": (surfaces,), "plane_friction": (), "grip_rate": (),
+        "friction": (surfaces,), "plane_friction": (),
         **{key: (count, surfaces, 3) for key in ("center", "half_u", "half_v", "normal")},
     }
     if "held" in scene:
@@ -103,5 +101,5 @@ def validate_scene(scene: Mapping[str, Any], frames: int | None = None) -> None:
             raise ValueError(f"scene.{key} contains NaN or Inf")
     if (scene["intervals_s"] <= 0).any():
         raise ValueError("scene.intervals_s must be positive")
-    if any((scene[key] < 0).any() for key in ("friction", "plane_friction", "grip_rate")):
-        raise ValueError("scene friction and grip_rate must not be negative")
+    if any((scene[key] < 0).any() for key in ("friction", "plane_friction")):
+        raise ValueError("scene friction must not be negative")

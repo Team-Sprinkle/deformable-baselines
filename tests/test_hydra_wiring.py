@@ -239,8 +239,8 @@ def test_each_dataset_brings_its_own_contact_values() -> None:
     from joint_training.data.empm import EMPMSceneConfig
 
     cfg = compose_cfg(overrides=["device=cpu", "datasets=all", "datasets.deform360.scene.table_friction=0.4"])
-    assert not {"surface_friction", "plane_friction", "grip_rate"} & set(cfg.mpm.config)
+    assert not {"surface_friction", "plane_friction"} & set(cfg.mpm.config)
     for name, config in (("deform360", Deform360SceneConfig), ("empm", EMPMSceneConfig)):
         assert set(cfg.datasets[name].scene) == {field.name for field in fields(config)}
     assert Deform360SceneConfig(**cfg.datasets.deform360.scene).table_friction == 0.4
-    assert EMPMSceneConfig(**cfg.datasets.empm.scene).grip_rate == EMPMSceneConfig().grip_rate
+    assert EMPMSceneConfig(**cfg.datasets.empm.scene).grip_radius_m == EMPMSceneConfig().grip_radius_m

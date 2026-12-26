@@ -29,7 +29,7 @@ def scene(frames, *, batch=1, interval=0.01, surfaces=0, gravity=(0.0, -9.8, 0.0
         radius=torch.full((batch, surfaces), 0.0015, device=CUDA),
         kind=torch.full((batch, surfaces), FACE if surfaces else UNUSED, device=CUDA),
         friction=torch.full((batch, surfaces), 1.0, device=CUDA),
-        plane_friction=torch.full((batch,), 0.3, device=CUDA), grip_rate=torch.full((batch,), 1e5, device=CUDA),
+        plane_friction=torch.full((batch,), 0.3, device=CUDA),
     )
 
 
@@ -89,7 +89,7 @@ def test_a_grip_narrower_than_a_grid_cell_holds_wherever_the_grid_lies(offset):
         idle[name][:, :, 2:, index] = 0.001 if index < 2 else 1.0
     s = Scene(s.intervals_s, s.gravity, s.plane_point, s.plane_normal, **idle,
               radius=torch.full((1, 4), 0.0015, device=CUDA), kind=torch.full((1, 4), FACE, device=CUDA),
-              friction=torch.full((1, 4), 1.0, device=CUDA), plane_friction=s.plane_friction, grip_rate=s.grip_rate)
+              friction=torch.full((1, 4), 1.0, device=CUDA), plane_friction=s.plane_friction)
     x = x + values(0.0, 0.0, offset)
     out = simulate(x[None], values(3e5), values(0.3), s, CONFIG)
     held = x[:, 0] < 0.009
@@ -250,8 +250,9 @@ def test_a_grip_carries_what_is_near_it_and_keeps_the_gradient() -> None:
 
     E = values(5e4).requires_grad_()
     out, value = loss(E)
-    near = x[:, 0] < 0.003
-    torch.testing.assert_close((out[-1] - x)[near, 1].mean().item(), 0.006, rtol=0.1, atol=0)
+    held = (x - s.center[0, 0, 0]).norm(dim=-1) < 0.012
+    torch.testing.assert_close((out[-1] - x)[held], values(0.0, 0.006, 0.0).expand(int(held.sum()), 3), rtol=0, atol=2e-6)
+    assert (out[-1] - x)[~held, 1].mean() > 0.003  # the rest is pulled along through the grid
     value.backward()
     with torch.no_grad():
         numeric = (loss(values(5.1e4))[1] - loss(values(4.9e4))[1]) / 2e3

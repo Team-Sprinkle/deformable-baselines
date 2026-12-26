@@ -5,5 +5,12 @@ table_z_m: 0.0
 table_friction: 1.0
 resting_below_m: 0.05
 touch_reach_m: 0.02
-grip_radius_m: 0.02
-grip_rate: 100000.0
+grip_radius_m: 0.0125
+# Where each hand holds the object in the first frame (metres, world), one place per hand.
+# Set by a person: the released EMPM's modify_handler (empm/phys_sim/engine/utils.py) in metres.
+# Training labels only, never an input of the model. Clips without one use distances alone.
+contact_labels:
+  double_stretch_dough_test: [[0.45, -0.19, 0.15], [0.45, -0.35, 0.15]]
+  double_compress_playdoh_test: [[0.4, -0.195, 0.0], [0.45, -0.355, 0.0]]
+  double_lift_cloth_test: [[0.225, -0.09, 0.025], [0.225, -0.42, 0.025]]
+  double_hand_rope_test: [[0.3, 0.0, 0.2], [0.3, -0.55, 0.2]]
