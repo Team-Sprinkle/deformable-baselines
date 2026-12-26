@@ -1,3 +1,7 @@
+defaults:
+  - /scene@deform360.scene: deform360
+  - _self_
+
 deform360:
   _target_: joint_training.datasets.PreparedDeform360Dataset
   root: ${data_root}/deform360_prepared_1pct

@@ -1,3 +1,7 @@
+defaults:
+  - /scene@empm.scene: empm
+  - _self_
+
 empm:
   _target_: joint_training.datasets.ReleasedEMPMDataset
   root: ${data_root}/empm/processed

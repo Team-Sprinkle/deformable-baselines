@@ -231,3 +231,16 @@ def test_known_materials_reach_the_simulator_by_sequence() -> None:
     batch["sequence_id"][0] = "unknown"
     with pytest.raises(KeyError, match="No known material"):
         head(batch)
+
+
+def test_each_dataset_brings_its_own_contact_values() -> None:
+    from dataclasses import fields
+    from joint_training.data.deform360_scene import Deform360SceneConfig
+    from joint_training.data.empm import EMPMSceneConfig
+
+    cfg = compose_cfg(overrides=["device=cpu", "datasets=all", "datasets.deform360.scene.table_friction=0.4"])
+    assert not {"surface_friction", "plane_friction", "grip_rate"} & set(cfg.mpm.config)
+    for name, config in (("deform360", Deform360SceneConfig), ("empm", EMPMSceneConfig)):
+        assert set(cfg.datasets[name].scene) == {field.name for field in fields(config)}
+    assert Deform360SceneConfig(**cfg.datasets.deform360.scene).table_friction == 0.4
+    assert EMPMSceneConfig(**cfg.datasets.empm.scene).grip_rate == EMPMSceneConfig().grip_rate

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any, Mapping
 
 import numpy as np
 
@@ -15,6 +16,8 @@ from .data import (
     PhysAssetsDatasetConfig,
 )
 from .data.common import ImageTransformConfig
+from .data.deform360_scene import Deform360SceneConfig
+from .data.empm import EMPMSceneConfig
 
 
 class ReleasedPhysAssetsDataset(PhysAssetsDataset):
@@ -59,6 +62,7 @@ class ReleasedEMPMDataset(EMPMDataset):
         square_crop: bool = True,
         patch_size: int = 16,
         seed: int = 0,
+        scene: Mapping[str, Any] | None = None,
     ):
         root = Path(root)
         sequence_dirs = sorted(
@@ -73,6 +77,7 @@ class ReleasedEMPMDataset(EMPMDataset):
                 rollout_filename=rollout_filename,
                 target_has_input=target_has_input,
                 seed=seed,
+                scene=EMPMSceneConfig(**(scene or {})),
                 image=ImageTransformConfig(
                     resize_height=resize,
                     resize_width=resize,
@@ -111,6 +116,7 @@ class PreparedDeform360Dataset(Deform360Dataset):
         initial_surface_capacity: int | None = None,
         include_scene: bool = False,
         hold_labels_root: str | Path | None = None,
+        scene: Mapping[str, Any] | None = None,
     ):
         root = Path(root)
         episode_dirs = sorted(path.parent for path in root.rglob(".prepared.json"))
@@ -155,6 +161,7 @@ class PreparedDeform360Dataset(Deform360Dataset):
                 initial_surface_capacity=initial_surface_capacity,
                 include_scene=include_scene,
                 hold_labels_root=hold_labels_root,
+                scene=Deform360SceneConfig(**(scene or {})),
                 fixed_object_points=fixed_object_points,
                 fixed_controller_points=fixed_controller_points,
                 seed=seed,

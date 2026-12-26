@@ -36,6 +36,7 @@ class PhysAssetsDatasetConfig:
     scene_fps: float = 25.0
     gravity: tuple[float, float, float] = (0.0, -0.98, 0.0)
     floor_y: float = -0.75
+    floor_friction: float = 1.0
 
 
 class PhysAssetsDataset(Dataset):
@@ -135,7 +136,7 @@ class PhysAssetsDataset(Dataset):
         )
         sample["scene"] = make_scene(
             torch.full((self.config.scene_frames - 1,), 1.0 / self.config.scene_fps), self.config.gravity,
-            plane=((0.0, self.config.floor_y, 0.0), (0.0, 1.0, 0.0)),
+            plane=((0.0, self.config.floor_y, 0.0), (0.0, 1.0, 0.0)), plane_friction=self.config.floor_friction,
         )
         validate_unified_sample(sample)
         return sample

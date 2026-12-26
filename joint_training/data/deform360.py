@@ -22,7 +22,7 @@ from .common import (
     transform_camera_poses,
 )
 from .deform360_grippers import load_deform360_grippers
-from .deform360_scene import CLOSED_OPENING_M, FLOOR_Y_M, deform360_scene, lift_to_table
+from .deform360_scene import Deform360SceneConfig, deform360_scene, lift_to_table
 from .schema import validate_unified_sample
 
 
@@ -54,8 +54,7 @@ class Deform360DatasetConfig:
     initial_surface_capacity: int | None = None
     include_scene: bool = False
     max_grippers: int = 2
-    floor_y_m: float = FLOOR_Y_M
-    closed_opening_m: float = CLOSED_OPENING_M
+    scene: Deform360SceneConfig = Deform360SceneConfig()
     hold_labels_root: str | Path | None = None
 
 
@@ -169,13 +168,12 @@ class Deform360Dataset(Dataset):
                     episode_dir, frame_indices, gripper_count=gripper_count, expected_num_frames=total_frames,
                 )
             if self.config.include_scene:
-                rollout["object_points_m"] = lift_to_table(rollout["object_points_m"], self.config.floor_y_m)
+                rollout["object_points_m"] = lift_to_table(rollout["object_points_m"], self.config.scene.floor_y_m)
                 total_frames = rollout["object_points_m"].shape[0]
                 labels = self.config.hold_labels_root
                 scene, times = deform360_scene(
                     episode_dir, self._dynamic_frame_indices(frame_index, total_frames), total_frames,
-                    gripper_count=self.config.max_grippers, floor_y_m=self.config.floor_y_m,
-                    closed_opening_m=self.config.closed_opening_m,
+                    gripper_count=self.config.max_grippers, config=self.config.scene,
                     hold_labels=None if labels is None else Path(labels) / episode_dir.parent.name / f"{episode_dir.name}.npz",
                 )
             rollout = self._slice_rollout(rollout, frame_index)

@@ -574,6 +574,6 @@ def test_empm_hands_hold_where_their_points_touch() -> None:
     points = torch.tensor([[0.0, -0.1, 0.0], [0.0, 0.1, 0.0]])
     start = torch.tensor([[0.0, -0.11, 0.0], [0.0, -0.2, 0.0], [0.0, 0.15, 0.0], [0.0, 0.16, 0.0]])
     move = torch.tensor([[0.0, 0.0, 0.01], [0.0, 0.0, 0.02], [0.03, 0.0, 0.0], [0.0, 0.0, 0.04]])
-    held = held_positions(points, torch.stack((start, start + move)), 2)
+    held = held_positions(points, torch.stack((start, start + move)), 2, 0.02)
     torch.testing.assert_close(held[0], points[[0, 1, 1]])  # the far point of the first hand does not hold
     torch.testing.assert_close(held[1] - held[0], move[[0, 2, 3]])

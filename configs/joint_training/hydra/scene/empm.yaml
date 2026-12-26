@@ -1,0 +1,9 @@
+# How the hands and the table of the EMPM recordings touch the objects, the same for every object.
+# joint_training/data/empm.py says where each value comes from.
+gravity: [0.0, 0.0, -9.8]
+table_z_m: 0.0
+table_friction: 1.0
+resting_below_m: 0.05
+touch_reach_m: 0.02
+grip_radius_m: 0.02
+grip_rate: 100000.0

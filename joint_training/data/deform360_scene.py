@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
 
@@ -12,18 +13,26 @@ import torch
 from .deform360_grippers import load_deform360_grippers
 from .scene import face_surfaces, make_scene
 
-GRAVITY = (0.0, -9.8, 0.0)
-# Not recorded, so estimated from thin things lying flat (cords, wristbands, ropes, pipe cleaners):
-# their lowest 1% of points sit between -7 and -10 mm. The cameras, and so the table, never move.
-FLOOR_Y_M = -0.009
-# Cameras miss the underside, so points this close above the table are taken to rest on it.
-UNDERSIDE_DEPTH_M = 0.015
-# Recorded marker distance with nothing between the pads: the median over about 20
-# paper, thread, film and thin-cloth objects among all released episodes.
-CLOSED_OPENING_M = 0.0365
-# In the recordings, material up to about 8 mm past the sensor edge still travels with
-# the pad and then stops abruptly. It covers fingertip pinches and gripper pose error.
-PAD_REACH_M = 0.008
+
+@dataclass(frozen=True)
+class Deform360SceneConfig:
+    """How the recording rig touches the objects. Nothing here may depend on the object."""
+
+    gravity: tuple[float, float, float] = (0.0, -9.8, 0.0)
+    # Not recorded, so estimated from thin things lying flat (cords, wristbands, ropes, pipe cleaners):
+    # their lowest 1% of points sit between -7 and -10 mm. The cameras, and so the table, never move.
+    floor_y_m: float = -0.009
+    # Cameras miss the underside, so points this close above the table are taken to rest on it.
+    underside_depth_m: float = 0.015
+    # Recorded marker distance with nothing between the pads: the median over about 20
+    # paper, thread, film and thin-cloth objects among all released episodes.
+    closed_opening_m: float = 0.0365
+    # In the recordings, material up to about 8 mm past the sensor edge still travels with
+    # the pad and then stops abruptly. It covers fingertip pinches and gripper pose error.
+    pad_reach_m: float = 0.008
+    # Neither friction was measured.
+    table_friction: float = 1.0
+    pad_friction: float = 1.0
 
 
 def recorded_times_s(episode: Path, frames: int) -> torch.Tensor:
@@ -41,7 +50,7 @@ def recorded_times_s(episode: Path, frames: int) -> torch.Tensor:
     return torch.from_numpy((stamps - stamps[0]) / 1e6).float()
 
 
-def lift_to_table(points: torch.Tensor, floor_y_m: float = FLOOR_Y_M) -> torch.Tensor:
+def lift_to_table(points: torch.Tensor, floor_y_m: float = Deform360SceneConfig.floor_y_m) -> torch.Tensor:
     """Raise points reconstructed below the table onto it.
 
     The table is solid, so such points are depth errors, common on plain cloth.
@@ -71,20 +80,20 @@ def pads_from_grippers(grippers: dict[str, torch.Tensor], closed_opening_m: floa
 
 def deform360_scene(
     episode: str | Path, frame_indices: Sequence[int], total_frames: int, *, gripper_count: int = 2,
-    floor_y_m: float = FLOOR_Y_M, closed_opening_m: float = CLOSED_OPENING_M,
-    pad_reach_m: float = PAD_REACH_M, hold_labels: str | Path | None = None,
+    config: Deform360SceneConfig = Deform360SceneConfig(), hold_labels: str | Path | None = None,
 ) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
     """Return the scene and the recorded time of each requested frame."""
     episode, index = Path(episode), torch.as_tensor(list(frame_indices), dtype=torch.long)
     times = recorded_times_s(episode, total_frames)[index]
     grippers = load_deform360_grippers(episode, range(total_frames), gripper_count=gripper_count, expected_num_frames=total_frames)
-    corners, gap = pads_from_grippers(grippers, closed_opening_m)
+    corners, gap = pads_from_grippers(grippers, config.closed_opening_m)
     valid = grippers["valid_grippers"].repeat_interleave(2)
     # The object still fills the tightest gap of the recording, so that is its thickness in the grip.
     thickness = torch.where(grippers["valid_grippers"], gap.amin(0), 0.0)
     scene = make_scene(
-        times.diff(), GRAVITY, plane=((0.0, floor_y_m, 0.0), (0.0, 1.0, 0.0)),
-        surfaces=face_surfaces(corners[index], valid, thickness, pad_reach_m), underside_depth_m=UNDERSIDE_DEPTH_M,
+        times.diff(), config.gravity, plane=((0.0, config.floor_y_m, 0.0), (0.0, 1.0, 0.0)),
+        surfaces=face_surfaces(corners[index], valid, thickness, config.pad_reach_m), underside_depth_m=config.underside_depth_m,
+        friction=config.pad_friction, plane_friction=config.table_friction,
     )
     if hold_labels is not None:
         with np.load(hold_labels, allow_pickle=False) as data:

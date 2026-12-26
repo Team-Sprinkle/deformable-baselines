@@ -37,9 +37,13 @@ class Scene:
     normal: torch.Tensor  # (B, T, S, 3); towards the opposing face
     radius: torch.Tensor  # (B, S); sphere or grip radius, or lateral tolerance of a face
     kind: torch.Tensor  # (B, S); faces and spheres push and rub, a grip carries what is within its radius
+    friction: torch.Tensor  # (B, S); of faces and spheres
+    plane_friction: torch.Tensor  # (B,)
+    grip_rate: torch.Tensor  # (B,) per second, how fast a grip's centre takes material along; its edge lets it slip
     held: torch.Tensor | None = None  # (B, T, S//2) grasp labels, training only
 
-    KEYS = ("intervals_s", "gravity", "plane_point", "plane_normal", "center", "half_u", "half_v", "normal", "radius", "kind")
+    KEYS = ("intervals_s", "gravity", "plane_point", "plane_normal", "center", "half_u", "half_v", "normal", "radius", "kind",
+            "friction", "plane_friction", "grip_rate")
 
     def __post_init__(self):
         scenes, frames, surfaces, _ = self.center.shape
@@ -47,10 +51,13 @@ class Scene:
             "intervals_s": (scenes, frames - 1), "gravity": (scenes, 3), "plane_point": (scenes, 3),
             "plane_normal": (scenes, 3), "half_u": (scenes, frames, surfaces, 3), "half_v": (scenes, frames, surfaces, 3),
             "normal": (scenes, frames, surfaces, 3), "radius": (scenes, surfaces), "kind": (scenes, surfaces),
+            "friction": (scenes, surfaces), "plane_friction": (scenes,), "grip_rate": (scenes,),
         }
         for name, shape in expected.items():
             if tuple(getattr(self, name).shape) != shape:
                 raise ValueError(f"Scene {name} must have shape {shape}, got {tuple(getattr(self, name).shape)}")
+        if min(self.plane_friction.min(), self.grip_rate.min(), *self.friction.flatten().tolist()) < 0:
+            raise ValueError("Friction and grip rate must not be negative")
         if not (self.intervals_s > 0).all():
             raise ValueError("Frame intervals must be positive")
         if self.held is not None and tuple(self.held.shape) != (scenes, frames, surfaces // 2):
@@ -61,9 +68,6 @@ class Scene:
 class SceneMPMConfig:
     dx: float = 0.005
     density: float = 2000.0
-    surface_friction: float = 1.0
-    grip_rate: float = 1.0e5  # per second, how fast a grip's centre takes material along; its edge lets it slip
-    plane_friction: float = 0.3
     cfl: float = 0.3
     substeps_per_frame: int | None = None  # overrides the CFL choice
     margin_m: float = 0.08
@@ -72,8 +76,8 @@ class SceneMPMConfig:
     start_in_equilibrium: bool = False  # the first frame already carries its weight
 
     def __post_init__(self):
-        if min(self.dx, self.density, self.cfl, self.margin_m) <= 0 or min(self.surface_friction, self.plane_friction, self.grip_rate) < 0:
-            raise ValueError("MPM scales must be positive and friction non-negative")
+        if min(self.dx, self.density, self.cfl, self.margin_m) <= 0:
+            raise ValueError("MPM scales must be positive")
         if self.segment_substeps < 1:
             raise ValueError("A segment needs at least one substep")
 
@@ -220,6 +224,7 @@ class Surfaces:
     d_half_v: wp.array2d(dtype=wp.vec3)
     d_normal: wp.array2d(dtype=wp.vec3)
     radius: wp.array2d(dtype=float)
+    friction: wp.array2d(dtype=float)
     kind: wp.array2d(dtype=int)
     grasped: wp.array2d(dtype=int)
     count: int
@@ -247,15 +252,15 @@ def face_velocity(s: Surfaces, b: int, k: int, at: wp.vec3):
 
 
 @wp.func
-def surface_contact(v: wp.vec3, s: Surfaces, b: int, q: int, node: wp.vec3, t: float, dx: float, friction: float):
+def surface_contact(v: wp.vec3, s: Surfaces, b: int, q: int, node: wp.vec3, t: float, dx: float):
     if s.kind[b, q] == 0:
         at = face_coordinates(s, b, q, node, t)
         if at[0] <= 0.0 and at[0] >= -2.0 * dx:
-            return contact_velocity(v, face_velocity(s, b, q, at), wp.normalize(s.normal[b, q] + t * s.d_normal[b, q]), friction)
+            return contact_velocity(v, face_velocity(s, b, q, at), wp.normalize(s.normal[b, q] + t * s.d_normal[b, q]), s.friction[b, q])
     elif s.kind[b, q] == 1:
         d = node - s.center[b, q] - t * s.d_center[b, q]
         if wp.length(d) <= s.radius[b, q]:
-            return contact_velocity(v, s.d_center[b, q], wp.normalize(d), friction)
+            return contact_velocity(v, s.d_center[b, q], wp.normalize(d), s.friction[b, q])
     return v
 
 
@@ -276,15 +281,15 @@ def pull_contact(v: wp.vec3, surface_v: wp.vec3, n: wp.vec3, friction: float, g:
 
 
 @wp.func
-def pull_surface_contact(v: wp.vec3, s: Surfaces, b: int, q: int, node: wp.vec3, t: float, dx: float, friction: float, g: wp.vec3):
+def pull_surface_contact(v: wp.vec3, s: Surfaces, b: int, q: int, node: wp.vec3, t: float, dx: float, g: wp.vec3):
     if s.kind[b, q] == 0:
         at = face_coordinates(s, b, q, node, t)
         if at[0] <= 0.0 and at[0] >= -2.0 * dx:
-            return pull_contact(v, face_velocity(s, b, q, at), wp.normalize(s.normal[b, q] + t * s.d_normal[b, q]), friction, g)
+            return pull_contact(v, face_velocity(s, b, q, at), wp.normalize(s.normal[b, q] + t * s.d_normal[b, q]), s.friction[b, q], g)
     elif s.kind[b, q] == 1:
         d = node - s.center[b, q] - t * s.d_center[b, q]
         if wp.length(d) <= s.radius[b, q]:
-            return pull_contact(v, s.d_center[b, q], wp.normalize(d), friction, g)
+            return pull_contact(v, s.d_center[b, q], wp.normalize(d), s.friction[b, q], g)
     return g
 
 
@@ -325,10 +330,10 @@ def carried_by_grips(s: Surfaces, b: int, node: wp.vec3, t: float):
 
 
 @wp.func
-def apply_surfaces(v: wp.vec3, s: Surfaces, b: int, node: wp.vec3, t: float, dx: float, friction: float, drag: float):
+def apply_surfaces(v: wp.vec3, s: Surfaces, b: int, node: wp.vec3, t: float, dx: float, drag: float):
     out = v
     for q in range(s.count):
-        out = surface_contact(out, s, b, q, node, t, dx, friction)
+        out = surface_contact(out, s, b, q, node, t, dx)
     for pair in range(s.count // 2):
         # Material held between two facing surfaces moves with both, so it cannot turn in the grip.
         held = held_between(s, b, pair, node, t, dx)
@@ -342,7 +347,7 @@ def apply_surfaces(v: wp.vec3, s: Surfaces, b: int, node: wp.vec3, t: float, dx:
 
 
 @wp.func_grad(apply_surfaces)
-def adj_apply_surfaces(v: wp.vec3, s: Surfaces, b: int, node: wp.vec3, t: float, dx: float, friction: float, drag: float, adj_ret: wp.vec3):
+def adj_apply_surfaces(v: wp.vec3, s: Surfaces, b: int, node: wp.vec3, t: float, dx: float, drag: float, adj_ret: wp.vec3):
     # Warp does not restore values overwritten inside a run-time loop, so the chain
     # over surfaces is pulled back here, recomputing the velocity each one received.
     g = adj_ret
@@ -357,8 +362,8 @@ def adj_apply_surfaces(v: wp.vec3, s: Surfaces, b: int, node: wp.vec3, t: float,
         q = s.count - 1 - reverse
         before = v
         for earlier in range(q):
-            before = surface_contact(before, s, b, earlier, node, t, dx, friction)
-        g = pull_surface_contact(before, s, b, q, node, t, dx, friction, g)
+            before = surface_contact(before, s, b, earlier, node, t, dx)
+        g = pull_surface_contact(before, s, b, q, node, t, dx, g)
     wp.adjoint[v] += g
 
 
@@ -367,7 +372,7 @@ def update_grid(
     momentum: wp.array4d(dtype=wp.vec3), mass: wp.array4d(dtype=float),
     gravity: wp.array(dtype=wp.vec3), plane_point: wp.array(dtype=wp.vec3), plane_normal: wp.array(dtype=wp.vec3),
     s: Surfaces, step: wp.array(dtype=float), substep: int, dx: float, density: wp.array(dtype=float),
-    surface_friction: float, plane_friction: float, grip_rate: float,
+    plane_friction: wp.array(dtype=float), grip_rate: wp.array(dtype=float),
     velocity: wp.array4d(dtype=wp.vec3),
 ):
     b, i, j, k = wp.tid()
@@ -376,9 +381,9 @@ def update_grid(
         return
     node = wp.vec3(float(i), float(j), float(k)) * dx
     free = momentum[b, i, j, k] / m + step[b] * gravity[b]
-    touched = apply_surfaces(free, s, b, node, float(substep) * step[b], dx, surface_friction, step[b] * grip_rate)
+    touched = apply_surfaces(free, s, b, node, float(substep) * step[b], dx, step[b] * grip_rate[b])
     if wp.length_sq(plane_normal[b]) > 0.5 and wp.dot(node - plane_point[b], plane_normal[b]) <= 0.0:
-        velocity[b, i, j, k] = contact_velocity(touched, wp.vec3(0.0), plane_normal[b], plane_friction)
+        velocity[b, i, j, k] = contact_velocity(touched, wp.vec3(0.0), plane_normal[b], plane_friction[b])
     else:
         velocity[b, i, j, k] = touched
 
@@ -488,6 +493,7 @@ class _Rollout:
         self.gravity = vec(scene.gravity)
         self.yield_stress = wp.from_torch(yield_stress.float().clamp(max=ELASTIC).contiguous(), dtype=wp.float32)
         self.viscosity = wp.from_torch(viscosity.float().contiguous(), dtype=wp.float32)
+        self.plane_friction, self.grip_rate = (wp.from_torch(value.float().contiguous(), dtype=wp.float32) for value in (scene.plane_friction, scene.grip_rate))
         self.density_values, self.density = density, wp.from_torch(density.float().contiguous(), dtype=wp.float32)
         self.plane_point, self.plane_normal = vec(scene.plane_point - self.origin), vec(scene.plane_normal)
         self.scratch = None
@@ -515,6 +521,7 @@ class _Rollout:
             setattr(out, name, wp.from_torch(start.contiguous().float(), dtype=wp.vec3))
             setattr(out, "d_" + name, wp.from_torch(((value[:, frame + 1] - value[:, frame]) / interval).contiguous().float(), dtype=wp.vec3))
         out.radius = wp.from_torch(scene.radius.contiguous().float(), dtype=wp.float32)
+        out.friction = wp.from_torch(scene.friction.contiguous().float(), dtype=wp.float32)
         out.kind = wp.from_torch(scene.kind.int().contiguous(), dtype=wp.int32)
         out.grasped = wp.from_torch(grasped.int().contiguous(), dtype=wp.int32)
         out.count = scene.kind.shape[1]
@@ -588,7 +595,7 @@ class _Rollout:
             before.x, before.v, before.C, before.F, self.active, self.volume, self.initial, *material, step, self.density, c.dx], outputs=[momentum, mass])
         wp.launch(update_grid, dim=(self.batch, *self.shape), device=self.device, inputs=[
             momentum, mass, self.gravity, self.plane_point, self.plane_normal, surfaces, step, substep, c.dx, self.density,
-            c.surface_friction, c.plane_friction, c.grip_rate], outputs=[velocity])
+            self.plane_friction, self.grip_rate], outputs=[velocity])
         wp.launch(grid_to_particles, dim=(self.batch, self.count), device=self.device, inputs=[
             before.x, before.F, self.active, velocity, step, material[0], self.yield_stress, self.viscosity, c.dx, self.upper], outputs=[after.x, after.v, after.C, after.F])
 

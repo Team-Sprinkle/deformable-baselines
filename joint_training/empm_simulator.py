@@ -49,9 +49,6 @@ class EMPMSimulatorConfig:
     max_particles: int = 4096
     dx_m: float = 0.01
     density: float = 2000.0
-    surface_friction: float = 1.0
-    grip_rate: float = 1.0e5
-    plane_friction: float = 1.0
     cfl: float = 0.3
     domain_margin_m: float = 0.08
     segment_substeps: int = 32
@@ -87,7 +84,7 @@ class EMPMSimulatorConfig:
 
     def scene_mpm(self) -> SceneMPMConfig:
         return SceneMPMConfig(
-            dx=self.dx_m, density=self.density, surface_friction=self.surface_friction, plane_friction=self.plane_friction, grip_rate=self.grip_rate,
+            dx=self.dx_m, density=self.density,
             cfl=self.cfl, margin_m=self.domain_margin_m, segment_substeps=self.segment_substeps,
             start_in_equilibrium=self.start_in_equilibrium,
         )

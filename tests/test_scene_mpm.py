@@ -28,6 +28,8 @@ def scene(frames, *, batch=1, interval=0.01, surfaces=0, gravity=(0.0, -9.8, 0.0
         center=zeros.clone(), half_u=zeros.clone(), half_v=zeros.clone(), normal=zeros.clone(),
         radius=torch.full((batch, surfaces), 0.0015, device=CUDA),
         kind=torch.full((batch, surfaces), FACE if surfaces else UNUSED, device=CUDA),
+        friction=torch.full((batch, surfaces), 1.0, device=CUDA),
+        plane_friction=torch.full((batch,), 0.3, device=CUDA), grip_rate=torch.full((batch,), 1e5, device=CUDA),
     )
 
 
@@ -86,7 +88,8 @@ def test_a_grip_narrower_than_a_grid_cell_holds_wherever_the_grid_lies(offset):
     for index, name in enumerate(("half_u", "half_v", "normal")):
         idle[name][:, :, 2:, index] = 0.001 if index < 2 else 1.0
     s = Scene(s.intervals_s, s.gravity, s.plane_point, s.plane_normal, **idle,
-              radius=torch.full((1, 4), 0.0015, device=CUDA), kind=torch.full((1, 4), FACE, device=CUDA))
+              radius=torch.full((1, 4), 0.0015, device=CUDA), kind=torch.full((1, 4), FACE, device=CUDA),
+              friction=torch.full((1, 4), 1.0, device=CUDA), plane_friction=s.plane_friction, grip_rate=s.grip_rate)
     x = x + values(0.0, 0.0, offset)
     out = simulate(x[None], values(3e5), values(0.3), s, CONFIG)
     held = x[:, 0] < 0.009
@@ -161,12 +164,13 @@ def test_segment_length_does_not_change_the_gradient():
 
 def test_sliding_friction_gradient_matches_a_finite_difference():
     """Faces squeeze and slip along the block, so both branches of Coulomb friction act."""
-    config = SceneMPMConfig(density=1000.0, segment_substeps=8, substeps_per_frame=60, surface_friction=0.2)
+    config = SceneMPMConfig(density=1000.0, segment_substeps=8, substeps_per_frame=60)
     s = gripped(4, lift=0.006)
     squeeze = torch.linspace(0, 0.002, 4, device=CUDA)
     s.center[:, :, 0, 2] += squeeze
     s.center[:, :, 1, 2] -= squeeze
     s.held = torch.zeros(1, 4, 1, dtype=torch.bool, device=CUDA)
+    s.friction[:] = 0.2
     x = block()[None]
 
     def value(E):

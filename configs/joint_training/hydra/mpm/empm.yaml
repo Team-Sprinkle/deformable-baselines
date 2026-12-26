@@ -5,15 +5,11 @@ config:
   max_frames: ${rollout_frames}
   max_particles: 256
   # One physical setting for every dataset (metres, seconds, pascals). What a
-  # dataset recorded, such as gravity, time, table and contact surfaces, comes
+  # dataset recorded, such as gravity, time, table, contact surfaces and friction, comes
   # with each sample as batch["scene"].
   # 5 mm tears stretched dough, 15 mm loses thin cloth from the hands.
   dx_m: 0.01
   density: 2000.0
-  surface_friction: 1.0
-  # Hands known only as points (EMPM). Below 70000 cloth slips out; above, dough follows the hand too closely.
-  grip_rate: 100000.0
-  plane_friction: 1.0
   cfl: 0.3
   domain_margin_m: 0.08
   segment_substeps: 32

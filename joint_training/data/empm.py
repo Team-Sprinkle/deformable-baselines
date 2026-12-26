@@ -25,6 +25,26 @@ from .schema import validate_unified_sample
 
 
 @dataclass(frozen=True)
+class EMPMSceneConfig:
+    """How the hands and the table touch the objects. Nothing here may depend on the object.
+
+    ``touch_reach_m``, ``grip_radius_m`` and ``grip_rate`` were chosen on the five released recordings.
+    """
+
+    gravity: tuple[float, float, float] = (0.0, 0.0, -9.8)
+    table_z_m: float = 0.0
+    table_friction: float = 1.0  # not measured
+    # Clips either start on the table, with visible points up to about 3 cm above it, or held well above it.
+    resting_below_m: float = 0.05
+    # Tracked hand points this much farther from the object than the hand's closest one also hold it.
+    touch_reach_m: float = 0.02
+    grip_radius_m: float = 0.02
+    # How firmly a hand carries what is near it, per second. Below 70000 cloth slips out;
+    # above 100000 dough follows the hand too closely.
+    grip_rate: float = 1.0e5
+
+
+@dataclass(frozen=True)
 class EMPMDatasetConfig:
     sequence_dirs: Sequence[str | Path]
     num_input_views: int = 3
@@ -36,6 +56,7 @@ class EMPMDatasetConfig:
     trusted_pickle: bool = False
     seed: int = 0
     image: ImageTransformConfig = field(default_factory=ImageTransformConfig)
+    scene: EMPMSceneConfig = EMPMSceneConfig()
 
 
 class EMPMDataset(Dataset):
@@ -156,20 +177,12 @@ class EMPMDataset(Dataset):
             test_camera_idx=target_indices,
         )
         if has_trajectory:
-            sample["scene"] = empm_scene(rollout, hand_count=2 if sequence_dir.name.startswith("double") else 1)
+            sample["scene"] = empm_scene(rollout, hand_count=2 if sequence_dir.name.startswith("double") else 1, config=self.config.scene)
         validate_unified_sample(sample)
         return sample
 
 
-# Clips either start on the table, with visible points up to about 3 cm above it, or held well above it.
-RESTING_BELOW_M = 0.05
-# Tracked hand points this much farther from the object than the hand's closest one also hold it.
-# Both values were chosen on the five released recordings.
-TOUCH_REACH_M = 0.02
-GRIP_RADIUS_M = 0.02
-
-
-def held_positions(points: torch.Tensor, hands: torch.Tensor, count: int) -> torch.Tensor:
+def held_positions(points: torch.Tensor, hands: torch.Tensor, count: int, reach_m: float) -> torch.Tensor:
     """Where the hands hold the object, (T, S, 3): the object point nearest to each touching hand point.
 
     Two hands are told apart by y, as in the released EMPM trainer. Each place moves with its hand point.
@@ -179,18 +192,19 @@ def held_positions(points: torch.Tensor, hands: torch.Tensor, count: int) -> tor
     gap, nearest = torch.cdist(hands[0], points).min(1)
     touching = torch.zeros_like(low)
     for part in ((~low, low) if count == 2 else (torch.ones_like(low),)):
-        touching |= part & (gap <= gap[part].min() + TOUCH_REACH_M)
+        touching |= part & (gap <= gap[part].min() + reach_m)
     return points[nearest[touching]] + hands[:, touching] - hands[:1, touching]
 
 
-def empm_scene(rollout: dict[str, Any], hand_count: int) -> dict[str, torch.Tensor]:
-    """Hands that hold the object throughout, as in the released solver, over a table at z = 0."""
+def empm_scene(rollout: dict[str, Any], hand_count: int, config: EMPMSceneConfig = EMPMSceneConfig()) -> dict[str, torch.Tensor]:
+    """Hands that hold the object throughout, as in the released solver, over a table."""
     points = rollout["object_points_m"][0]
-    held = held_positions(points, rollout["controller_points_m"], hand_count)
+    held = held_positions(points, rollout["controller_points_m"], hand_count, config.touch_reach_m)
     return make_scene(
-        rollout["timestamps_s"].diff(), (0.0, 0.0, -9.8), plane=((0.0, 0.0, 0.0), (0.0, 0.0, 1.0)),
-        surfaces=grip_surfaces(held, GRIP_RADIUS_M),
-        underside_depth_m=1.0 if points[:, 2].quantile(0.02) < RESTING_BELOW_M else 0.0,
+        rollout["timestamps_s"].diff(), config.gravity, plane=((0.0, 0.0, config.table_z_m), (0.0, 0.0, 1.0)),
+        surfaces=grip_surfaces(held, config.grip_radius_m),
+        underside_depth_m=1.0 if points[:, 2].quantile(0.02) < config.table_z_m + config.resting_below_m else 0.0,
+        plane_friction=config.table_friction, grip_rate=config.grip_rate,
     )
 
 
