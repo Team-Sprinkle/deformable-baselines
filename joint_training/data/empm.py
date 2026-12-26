@@ -20,6 +20,7 @@ from .common import (
     select_views,
     trusted_pickle_load,
 )
+from .scene import grip_surfaces, make_scene
 from .schema import validate_unified_sample
 
 
@@ -154,8 +155,43 @@ class EMPMDataset(Dataset):
             input_camera_idx=input_indices,
             test_camera_idx=target_indices,
         )
+        if has_trajectory:
+            sample["scene"] = empm_scene(rollout, hand_count=2 if sequence_dir.name.startswith("double") else 1)
         validate_unified_sample(sample)
         return sample
+
+
+# Clips either start on the table, with visible points up to about 3 cm above it, or held well above it.
+RESTING_BELOW_M = 0.05
+# Tracked hand points this much farther from the object than the hand's closest one also hold it.
+# Both values were chosen on the five released recordings.
+TOUCH_REACH_M = 0.02
+GRIP_RADIUS_M = 0.02
+
+
+def held_positions(points: torch.Tensor, hands: torch.Tensor, count: int) -> torch.Tensor:
+    """Where the hands hold the object, (T, S, 3): the object point nearest to each touching hand point.
+
+    Two hands are told apart by y, as in the released EMPM trainer. Each place moves with its hand point.
+    """
+    side = hands[0, :, 1]
+    low = side < (side.min() + side.max()) / 2
+    gap, nearest = torch.cdist(hands[0], points).min(1)
+    touching = torch.zeros_like(low)
+    for part in ((~low, low) if count == 2 else (torch.ones_like(low),)):
+        touching |= part & (gap <= gap[part].min() + TOUCH_REACH_M)
+    return points[nearest[touching]] + hands[:, touching] - hands[:1, touching]
+
+
+def empm_scene(rollout: dict[str, Any], hand_count: int) -> dict[str, torch.Tensor]:
+    """Hands that hold the object throughout, as in the released solver, over a table at z = 0."""
+    points = rollout["object_points_m"][0]
+    held = held_positions(points, rollout["controller_points_m"], hand_count)
+    return make_scene(
+        rollout["timestamps_s"].diff(), (0.0, 0.0, -9.8), plane=((0.0, 0.0, 0.0), (0.0, 0.0, 1.0)),
+        surfaces=grip_surfaces(held, GRIP_RADIUS_M),
+        underside_hidden=bool(points[:, 2].quantile(0.02) < RESTING_BELOW_M),
+    )
 
 
 def _prepare_empm_views(

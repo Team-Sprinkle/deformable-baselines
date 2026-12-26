@@ -1,0 +1,12 @@
+defaults:
+  - overfit10
+  - _self_
+
+datasets:
+  deform360:
+    initial_surface_capacity: 2048
+    fixed_object_points: null
+mpm:
+  config:
+    gaussian_initialization: observed_surface
+    max_particles: ${datasets.deform360.initial_surface_capacity}

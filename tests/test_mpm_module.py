@@ -5,11 +5,13 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from joint_training.empm_native_simulator import NativeEMPMSimulator
 from joint_training.empm_simulator import (
     DifferentiableMPM,
     EMPMDifferentiableSimulator,
     EMPMMaterialHead,
     EMPMSimulatorConfig,
+    bounded_E_mpa,
 )
 
 
@@ -62,13 +64,24 @@ def test_material_head_starts_at_empm_bias_for_any_image() -> None:
     first = head(_physics_backend(-2.0))
     second = head(_physics_backend(3.0))
     for output in (first, second):
-        assert output["empm_E_mpa"].item() == pytest.approx(0.008)
+        assert output["empm_E_mpa"].item() == pytest.approx(config.E_mpa_bias)
         assert output["empm_nu"].item() == pytest.approx(0.3)
-        assert output["E_delta_mpa"].item() == 0.0
+        assert output["E_delta_mpa"].item() == pytest.approx(0.0, abs=1e-6)
         assert output["nu_delta"].item() == 0.0
     (first["empm_E_mpa"] + first["empm_nu"]).sum().backward()
     assert head.E_head.weight.grad is not None
     assert head.nu_head.weight.grad is not None
+
+
+def test_network_steps_scale_E_and_it_can_leave_its_limits() -> None:
+    config = EMPMSimulatorConfig()
+    raw = torch.tensor([-0.5, 0.0, 0.5, 6.0], requires_grad=True)
+    e = bounded_E_mpa(raw, config)
+    assert e[1].item() == pytest.approx(config.E_mpa_bias)
+    assert (e[2] / e[1]).item() == pytest.approx((e[1] / e[0]).item(), rel=0.1)
+    assert config.E_mpa_min < e.min() and 0.9 * config.E_mpa_max < e[3] < config.E_mpa_max
+    e.sum().backward()
+    assert (raw.grad > 0).all()
 
 
 def test_material_decode_gradient_matches_finite_difference() -> None:
@@ -112,7 +125,7 @@ def test_fixed_nu_stays_constant_in_a_batch_while_E_head_learns() -> None:
     assert not output["empm_nu"].requires_grad
     output["empm_E_mpa"].sum().backward()
     assert head.E_head.bias.grad is not None
-    assert head.E_head.bias.grad.item() == pytest.approx(5.0)
+    assert head.E_head.bias.grad.item() > 0
     assert not any(parameter.requires_grad for parameter in head.nu_head.parameters())
 
 
@@ -136,25 +149,6 @@ def test_direct_empm_E_nu_produces_constitutive_moduli() -> None:
     assert -1.0 < nu.item() < 0.5
 
 
-def test_deform360_batch_uses_native_jaws_without_anchoring_far_or_padded_tracks() -> None:
-    simulator = EMPMDifferentiableSimulator(
-        EMPMSimulatorConfig(controller_points_per_gripper=4)
-    )
-    controllers = torch.zeros(1, 2, 8, 3)
-    controllers[0, 0, :4, 0] = torch.tensor([0.003, 0.04, 0.006, 0.07])
-    controllers[0, 1, :4, 0] = torch.tensor([0.005, 0.035, 0.01, 0.07])
-    controllers[:, :, 4:] = 1000.0
-    points = torch.tensor([[[0.0, 0.0, 0.0]]])
-
-    tracks, half_sizes = simulator._deform360_controller_boundaries(controllers, points)
-
-    torch.testing.assert_close(
-        tracks[0, :, :2, 0], torch.tensor([[0.0, 0.04], [0.002, 0.035]])
-    )
-    torch.testing.assert_close(half_sizes[:2], torch.full((2, 3), 0.015))
-    torch.testing.assert_close(half_sizes[2:], torch.zeros(2, 3))
-
-
 def test_deform360_contact_requires_nearby_simulated_particles_for_each_jaw() -> None:
     from joint_training.empm_contacts import jaw_contact_mask
 
@@ -166,9 +160,7 @@ def test_deform360_contact_requires_nearby_simulated_particles_for_each_jaw() ->
 
 
 def test_upstream_jaw_uses_measured_frame_velocity_from_the_initial_anchor() -> None:
-    simulator = EMPMDifferentiableSimulator(EMPMSimulatorConfig(
-        implementation="native", controller_velocity_mode="empm_displacement",
-    ))
+    simulator = NativeEMPMSimulator()
     measured = torch.tensor([[[0.51, 0.5, 0.5]], [[0.52, 0.5, 0.5]], [[0.54, 0.5, 0.5]]])
     anchor = torch.tensor([[0.5, 0.5, 0.5]])
     half_sizes = torch.full_like(anchor, 0.015)
@@ -185,7 +177,7 @@ def test_upstream_jaw_uses_measured_frame_velocity_from_the_initial_anchor() -> 
 
 
 def test_observed_depth_seeds_take_only_input_view_foreground_pixels() -> None:
-    from joint_training.observed_geometry import observed_gaussian_seeds
+    from joint_training.observed_geometry import observed_gaussian_seeds, observed_surface_gaussian_indices
 
     masks = torch.zeros(1, 1, 2, 1, 3, 4)
     masks[0, 0, 0, 0, 0, 1] = 1
@@ -211,19 +203,50 @@ def test_observed_depth_seeds_take_only_input_view_foreground_pixels() -> None:
     torch.testing.assert_close(indices[0, order], torch.tensor([0, 6]))
     torch.testing.assert_close(points[0, order], surface[0])
 
+    padded = torch.cat((surface, surface[:, :1]), dim=1)
+    selected = observed_surface_gaussian_indices(batch, padded, torch.tensor([[True, True, False]]), opacity)
+    assert selected.tolist() == [[0, 6, 0]]
+
 
 @pytest.mark.parametrize(
     "kwargs",
     [
-        {"grid_usable_fraction": 0.0},
+        {"dx_m": 0.0},
         {"alignment_quantile": 1.1},
         {"nu_min": 0.4, "nu_max": 0.3},
         {"opacity_selection": "random"},
-        {"particle_volume_scale": 0.0},
+        {"fill_spacing_m": 0.0},
         {"material_parameterization": "invalid"},
-        {"min_domain_size_m": 0.0},
+        {"density": 0.0},
     ],
 )
 def test_mpm_config_rejects_invalid_parameters(kwargs) -> None:
     with pytest.raises(ValueError):
         EMPMDifferentiableSimulator(EMPMSimulatorConfig(**kwargs))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="the solver runs on CUDA")
+def test_a_scene_without_recorded_motion_falls_freely() -> None:
+    from joint_training.data.common import empty_rollout
+    from joint_training.data.scene import make_scene
+
+    side = torch.arange(4) * 0.005
+    xyz = torch.cartesian_prod(side, side, side)[None].cuda()
+    count = xyz.shape[1]
+    rotation = torch.zeros(1, count, 4, device="cuda")
+    rotation[..., 0] = 1
+    backend = {key: value.cuda() for key, value in _physics_backend().items()}
+    backend["gaussians"] = {
+        "xyz": xyz, "opacity": torch.ones(1, count, 1, device="cuda"), "rotation": rotation,
+        "scale": torch.full((1, count, 3), -6.0, device="cuda"), "feature": torch.zeros(1, count, 1, 3, device="cuda"),
+    }
+    identity = torch.eye(4, device="cuda")[None]
+    scene = make_scene(torch.full((4,), 0.02), (0.0, -9.8, 0.0))
+    batch = {
+        "rollout": empty_rollout(), "scene": {key: value[None].cuda() for key, value in scene.items()},
+        "metric": {"model_to_world": identity, "world_to_model": identity},
+    }
+    output = DifferentiableMPM(EMPMSimulatorConfig(max_frames=5, max_particles=count)).cuda()(backend, batch)
+    fallen = (output["object_points_m"][0, -1] - output["object_points_m"][0, 0]).mean(0)
+    assert fallen[1].item() == pytest.approx(-0.5 * 9.8 * 0.08**2, rel=0.05)
+    assert "target_object_points_m" not in output

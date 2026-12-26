@@ -32,5 +32,6 @@ deform360:
   include_dynamic_masks: true
   min_controller_motion_m: 0.00001
   max_controller_object_distance_m: 0.02
+  include_scene: true
   resize: ${image_size}
   seed: ${seed}

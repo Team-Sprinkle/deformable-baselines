@@ -10,5 +10,6 @@ The script builds the core image, downloads the selected public sample, processe
 
 ## Remaining tasks
 
+- [Deform360 contact and tactile TODO](TODO.md)
 - Verify optional GPU annotation stages, including SAM3, Splatfacto, depth, and tracking, with their required models.
 - Reproduce world-model training, rollout, and paper metrics when the implementation and checkpoints are released.

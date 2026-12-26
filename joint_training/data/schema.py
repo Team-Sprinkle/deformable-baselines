@@ -7,6 +7,7 @@ from typing import Any
 
 import torch
 
+from .scene import validate_scene
 
 PHYS_GM_INPUT_KEYS = (
     "input_images",
@@ -138,6 +139,8 @@ def validate_unified_sample(sample: Mapping[str, Any]) -> None:
         raise TypeError("Unbatched supervision flags must be bool")
 
     rollout = sample.get("rollout")
+    if sample.get("scene") is not None:
+        validate_scene(sample["scene"], rollout["object_points_m"].shape[0] if supervision["has_trajectory"] else None)
     if supervision["has_trajectory"]:
         if not isinstance(rollout, Mapping):
             raise TypeError("rollout must be a mapping when trajectory exists")
@@ -169,3 +172,13 @@ def validate_unified_sample(sample: Mapping[str, Any]) -> None:
             raise ValueError("timestamps_s must share the trajectory length")
         for key in ("object_points_m", "controller_points_m", "timestamps_s"):
             _finite(rollout[key], f"rollout.{key}")
+        surface = rollout.get("initial_surface_m")
+        if surface is not None:
+            mask = rollout["initial_surface_mask"]
+            if surface.shape != (points, 3) or mask.shape != (points,):
+                raise ValueError("Initial surface must share the tracked point indices")
+            if mask.dtype != torch.bool or not mask.any() or not mask[0]:
+                raise ValueError("Initial surface must begin with a valid point and use a boolean mask")
+            _finite(surface, "rollout.initial_surface_m")
+            if not torch.equal(surface, rollout["object_points_m"][0]):
+                raise ValueError("Initial surface must match the positions at the start of the tracked trajectory")

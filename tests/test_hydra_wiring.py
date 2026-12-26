@@ -33,15 +33,13 @@ def test_default_hydra_graph_composes() -> None:
     assert cfg.datasets.deform360.max_controller_object_distance_m == pytest.approx(
         0.02
     )
-    assert cfg.mpm.config.grid_usable_fraction == pytest.approx(0.6)
     assert cfg.mpm.config.material_parameterization == "empm_E_nu"
     assert cfg.mpm.config.nu_max == pytest.approx(0.45)
-    assert cfg.mpm.config.E_mpa_bias == pytest.approx(0.008)
-    assert cfg.mpm.config.sim_dt == pytest.approx(1e-3)
-    assert cfg.mpm.config.coordinate_mode == "empm"
-    assert cfg.mpm.config.grid_size == 100
-    assert cfg.mpm.config.fixed_particle_volume == pytest.approx(1e-5)
-    assert cfg.frame_dt == pytest.approx(0.01)
+    assert cfg.mpm.config.dx_m == pytest.approx(0.005)
+    assert cfg.mpm.config.train_with_hold_labels is False
+    # Whatever a dataset recorded must reach the simulator through batch["scene"].
+    assert not any(word in key for key in cfg.mpm.config for word in ("deform360", "gravity", "frame_dt", "controller"))
+    assert cfg.datasets.deform360.include_scene is True
     assert cfg.renderer.config.near_plane == pytest.approx(0.001)
     assert cfg.loss.components.physics.config.variance_floor == pytest.approx(0.01)
     assert cfg.loss.components.perceptual.config.max_resolution == 128
@@ -68,17 +66,17 @@ def test_empm_solver_switch_preserves_the_shared_graph(backend) -> None:
     native = compose_cfg("empm_deform360", [*overrides, "mpm=empm_native"])
     default_values = OmegaConf.to_container(default, resolve=True)
     native_values = OmegaConf.to_container(native, resolve=True)
-    assert default_values["mpm"]["config"]["implementation"] == "batched"
-    assert native_values["mpm"]["config"].pop("implementation") == "native"
-    default_values["mpm"]["config"].pop("implementation")
+    assert default_values.pop("mpm")["config"]["_target_"].endswith(".EMPMSimulatorConfig")
+    native_solver = native_values.pop("mpm")["config"]
+    assert native_solver["_target_"].endswith(".NativeEMPMSimulatorConfig")
+    assert native_solver["frame_dt"] == pytest.approx(0.01) and native_solver["deform360_contact_distance_m"] == pytest.approx(0.003)
     assert native_values == default_values
 
     native = compose_cfg("empm_deform360", [
         "backend=physgm", "mpm=empm_native", "mpm.gaussian_rollout=true",
     ])
     simulator = ModuleFactory(native)._instantiate(native.mpm)
-    assert simulator.tracked.config.implementation == "native"
-    assert simulator.gaussian.config.implementation == "native"
+    assert type(simulator.tracked).__name__ == type(simulator.gaussian).__name__ == "NativeEMPMSimulator"
 
 
 def test_shared_empm_graph_switches_only_material_provider(monkeypatch) -> None:
@@ -209,5 +207,4 @@ def test_pretraining_ablation_configs_are_distinct() -> None:
     backbone = compose_cfg(config_name="overfit10_backbone_pretrained")
     assert full.backend.checkpoint_scope == "full"
     assert backbone.backend.checkpoint_scope == "backbone_pretrained"
-    assert full.mpm.config.grid_size == backbone.mpm.config.grid_size == 100
     assert full.mpm == backbone.mpm

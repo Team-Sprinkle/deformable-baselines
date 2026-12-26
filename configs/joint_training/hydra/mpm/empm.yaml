@@ -1,58 +1,40 @@
 _target_: joint_training.empm_simulator.DifferentiableMPM
 config:
   _target_: joint_training.empm_simulator.EMPMSimulatorConfig
-  implementation: batched
-  native_source_root: ${repo_root}/empm
   particle_source: gaussians
   max_frames: ${rollout_frames}
   max_particles: 256
-  grid_size: 100
-  grid_lim: 1.0
-  frame_dt: ${frame_dt}
-  sim_dt: 0.001
+  # One physical setting for every dataset (metres, seconds, pascals). What a
+  # dataset recorded, such as gravity, time, table and contact surfaces, comes
+  # with each sample as batch["scene"].
+  dx_m: 0.005
   density: 2000.0
-  particle_volume_scale: 1.0
-  coordinate_mode: empm
-  empm_coordinate_scale_m: 5.0
-  particle_volume_mode: fixed
-  fixed_particle_volume: 0.00001
-  controller_velocity_mode: empm_displacement
-  empm_controller_velocity_scale: 100.0
-  add_empm_ground: true
-  material: jelly
-  gravity: [0.0, 0.0, -9.8]
-  rpic_damping: 0.0
-  grid_v_damping_scale: 0.98
-  plastic_viscosity: 0.0
-  softening: 0.1
-  friction_angle: 25.0
-  yield_stress: null
-  hardening: null
-  xi: null
-  add_bounding_box: false
+  surface_friction: 1.0
+  plane_friction: 1.0
+  cfl: 0.3
+  domain_margin_m: 0.08
+  segment_substeps: 32
+  fill_spacing_m: 0.0025
+  # Parts thinner than thin_below_m get closer particles. Their volume shrinks to match.
+  thin_fill_spacing_m: 0.00125
+  thin_below_m: 0.025
+  start_in_equilibrium: false
+  train_with_hold_labels: false
   material_parameterization: empm_E_nu
-  E_mpa_bias: 0.008
-  E_mpa_min: 0.000001
-  E_mpa_max: 1.0
+  E_mpa_bias: 0.2
+  E_mpa_min: 0.001
+  E_mpa_max: 40.0
   nu_bias: 0.3
+  nu_min: 0.01
+  nu_max: 0.45
   material_hidden_dim: 32
-  controller_points_per_gripper: 768
-  controller_padding_cells: 1.0
-  deform360_contact_distance_m: 0.003
-  deform360_support_y_m: -0.01
   align_gaussians_to_observation: true
   gaussian_initialization: physgm
   observed_depth_match_radius_px: 3.0
   covariance_epsilon: 0.000001
-  grid_usable_fraction: 0.6
-  min_domain_size_m: 0.02
   alignment_quantile: 0.95
   alignment_min_radius_m: 0.0001
   alignment_scale_min: 0.01
   alignment_scale_max: 100.0
-  nu_min: 0.01
-  nu_max: 0.45
   opacity_selection: topk
   cache_particle_selection: false
-  adjoint_max_abs: 10000.0
-  initial_position_grad_scale: 1.0

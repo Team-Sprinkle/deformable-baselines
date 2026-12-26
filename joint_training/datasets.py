@@ -107,6 +107,10 @@ class PreparedDeform360Dataset(Deform360Dataset):
         fixed_controller_points: int | None = None,
         resize: int = 256,
         seed: int = 0,
+        include_gripper_geometry: bool = False,
+        initial_surface_capacity: int | None = None,
+        include_scene: bool = False,
+        hold_labels_root: str | Path | None = None,
     ):
         root = Path(root)
         episode_dirs = sorted(path.parent for path in root.rglob(".prepared.json"))
@@ -147,6 +151,10 @@ class PreparedDeform360Dataset(Deform360Dataset):
                 select_motion_window=select_motion_window,
                 max_controller_object_distance_m=max_controller_object_distance_m,
                 include_dynamic_masks=include_dynamic_masks,
+                include_gripper_geometry=include_gripper_geometry,
+                initial_surface_capacity=initial_surface_capacity,
+                include_scene=include_scene,
+                hold_labels_root=hold_labels_root,
                 fixed_object_points=fixed_object_points,
                 fixed_controller_points=fixed_controller_points,
                 seed=seed,

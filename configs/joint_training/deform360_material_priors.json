@@ -1,0 +1,109 @@
+{
+  "_note": "Material guesses for checking the forward simulation only, never for training. Fixed before the run that uses them, but after a sweep of E at density 2000 on yellow-cloth, rope-silk, ice-pack-cloth and stripe-rope. Fabric values are converted from RGBench (arXiv 2511.06434): polyester 100 N/m, 0.21 mm, 109 g/m2; silk 30 N/m, 0.19 mm, 60 g/m2. The rest are engineering estimates without a measured source.",
+  "001-rope": {
+    "E_kpa": 300,
+    "density": 400,
+    "basis": "estimate: thick, loosely braided fabric"
+  },
+  "002-rope-silk": {
+    "E_kpa": 158,
+    "density": 316,
+    "basis": "RGBench silk"
+  },
+  "006-fur": {
+    "E_kpa": 30,
+    "density": 100,
+    "basis": "estimate: pile fabric, mostly air"
+  },
+  "009-yellow-cloth": {
+    "E_kpa": 476,
+    "density": 519,
+    "basis": "RGBench polyester"
+  },
+  "042-necktie-cloth": {
+    "E_kpa": 476,
+    "density": 519,
+    "basis": "RGBench polyester"
+  },
+  "071-climbing-rope": {
+    "E_kpa": 5000,
+    "density": 830,
+    "basis": "estimate: bending of a sheathed nylon rope, far below its axial stiffness"
+  },
+  "081-stripe-rope": {
+    "E_kpa": 2000,
+    "density": 600,
+    "basis": "estimate: braided synthetic cord"
+  },
+  "103-ice-pack-cloth": {
+    "E_kpa": 50,
+    "density": 1000,
+    "basis": "estimate: thawed gel in a fabric cover"
+  },
+  "163-bear": {
+    "E_kpa": 20,
+    "density": 60,
+    "basis": "estimate: fibre stuffing in a plush shell"
+  },
+  "_note_unseen": "The entries from 003-cable on were guessed from object names alone, before any of those clips was simulated.",
+  "003-cable": {
+    "E_kpa": 20000,
+    "density": 1400,
+    "basis": "estimate: bending of a plastic-jacketed cable"
+  },
+  "078-fishing-line": {
+    "E_kpa": 2000,
+    "density": 600,
+    "basis": "estimate: loose bundle, not the filament itself"
+  },
+  "068-nylon-rope": {
+    "E_kpa": 5000,
+    "density": 830,
+    "basis": "estimate: same as climbing rope"
+  },
+  "181-belt": {
+    "E_kpa": 20000,
+    "density": 900,
+    "basis": "estimate: leather or webbing"
+  },
+  "124-tulle-fabric-cloth": {
+    "E_kpa": 476,
+    "density": 519,
+    "basis": "RGBench polyester"
+  },
+  "166-glove-green-cloth": {
+    "E_kpa": 200,
+    "density": 300,
+    "basis": "estimate: knit fabric"
+  },
+  "140-rubber-glove-cloth": {
+    "E_kpa": 1000,
+    "density": 1000,
+    "basis": "estimate: soft rubber"
+  },
+  "041-wrap-paper-cloth": {
+    "E_kpa": 20000,
+    "density": 700,
+    "basis": "estimate: creased paper, far below flat paper"
+  },
+  "044-doll": {
+    "E_kpa": 20,
+    "density": 60,
+    "basis": "estimate: plush, same as bear"
+  },
+  "097-pillow": {
+    "E_kpa": 10,
+    "density": 40,
+    "basis": "estimate: soft fibre filling"
+  },
+  "170-spider": {
+    "E_kpa": 20,
+    "density": 60,
+    "basis": "estimate: plush, same as bear"
+  },
+  "096-octopus": {
+    "E_kpa": 20,
+    "density": 60,
+    "basis": "estimate: plush, same as bear"
+  }
+}

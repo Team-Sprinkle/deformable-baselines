@@ -74,16 +74,19 @@ python -m joint_training.main config_name=empm_deform360 backend=physgm mpm=empm
 python -m joint_training.main config_name=empm_deform360 backend=physgm mpm=empm_native
 ```
 
-`mpm=empm` is the default batched implementation. `mpm=empm_native` loads the
-upstream EMPM Warp solver and adjoint from the `empm` submodule. Both use the
-same data, contact rules, gravity, and losses. The upstream solver requires
-batch size 1 on `cuda:0`. With gradients enabled it keeps the upstream fitting
-samples. Under `torch.no_grad()` it emits end-of-frame samples, matching the
-upstream `advance_to` inference path. Native gripper centers advance with the
-upstream cuboid callback. The Gaussian rollout can render the upstream deformation.
-Its adjoint supplies material gradients from positions, with no gradient through
-initial positions or deformation tensors. Use `mpm=empm` to train geometry
-through the simulated motion.
+`mpm=empm` is the default. It simulates batches in metres and seconds and knows
+no dataset names: gravity, recorded frame intervals, the support plane and the
+contact surfaces arrive in `batch["scene"]`, which each dataset builds
+(`data/scene.py`, `data/deform360_scene.py`). `particle_fill.py` adds the
+material hidden by grippers, fills sparse sheets and closed shapes, and fills parts
+thinner than `thin_below_m` more closely with proportionally smaller particles. `scene_mpm.py` holds the
+solver and its gradients. `mpm.config.train_with_hold_labels=true` uses tactile
+grasp labels in training mode only; evaluation never reads them.
+
+`mpm=empm_native` keeps the released EMPM solver, its scaled coordinates and its
+contact boxes for comparison (`empm_native_simulator.py`). It requires batch
+size 1 on `cuda:0`. On a 12-frame check its gradient with respect to `E` was
+about 1e-10 of the finite difference, so do not use it to train materials.
 
 When comparing the native paths, use the same observed particles, controller
 tracks, material values, and frame window. The upstream CUDA kernels use

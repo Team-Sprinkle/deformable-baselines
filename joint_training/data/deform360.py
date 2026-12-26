@@ -21,6 +21,8 @@ from .common import (
     select_views,
     transform_camera_poses,
 )
+from .deform360_grippers import load_deform360_grippers
+from .deform360_scene import CLOSED_OPENING_M, FLOOR_Y_M, deform360_scene, lift_to_table
 from .schema import validate_unified_sample
 
 
@@ -48,6 +50,13 @@ class Deform360DatasetConfig:
     fixed_controller_points: int | None = None
     seed: int = 0
     image: ImageTransformConfig = field(default_factory=ImageTransformConfig)
+    include_gripper_geometry: bool = False
+    initial_surface_capacity: int | None = None
+    include_scene: bool = False
+    max_grippers: int = 2
+    floor_y_m: float = FLOOR_Y_M
+    closed_opening_m: float = CLOSED_OPENING_M
+    hold_labels_root: str | Path | None = None
 
 
 class Deform360Dataset(Dataset):
@@ -70,6 +79,10 @@ class Deform360Dataset(Dataset):
         self.config = config
         if config.num_dynamic_frames < 0 or config.dynamic_frame_stride <= 0:
             raise ValueError("Dynamic frame count must be non-negative and stride positive")
+        if config.initial_surface_capacity is not None and config.initial_surface_capacity < 1:
+            raise ValueError("Initial surface capacity must be positive")
+        if config.initial_surface_capacity is not None and config.fixed_object_points is not None:
+            raise ValueError("Full surface initialization and fixed point subsampling are mutually exclusive")
         self.episode_dirs = [Path(path).resolve() for path in config.episode_dirs]
         if not self.episode_dirs:
             raise ValueError("At least one Deform360 episode is required")
@@ -141,7 +154,50 @@ class Deform360Dataset(Dataset):
         )
 
         if has_trajectory:
+            if self.config.include_gripper_geometry:
+                total_frames = rollout["object_points_m"].shape[0]
+                frame_indices = self._dynamic_frame_indices(frame_index, total_frames)
+                controller_count = self.config.fixed_controller_points
+                gripper_count = None
+                if controller_count is not None:
+                    from deform360.processing.control_points_stage import TAXELS_PER_GRIPPER
+
+                    if controller_count % TAXELS_PER_GRIPPER:
+                        raise ValueError("Fixed controller count must contain complete grippers")
+                    gripper_count = controller_count // TAXELS_PER_GRIPPER
+                rollout["gripper"] = load_deform360_grippers(
+                    episode_dir, frame_indices, gripper_count=gripper_count, expected_num_frames=total_frames,
+                )
+            if self.config.include_scene:
+                rollout["object_points_m"] = lift_to_table(rollout["object_points_m"], self.config.floor_y_m)
+                total_frames = rollout["object_points_m"].shape[0]
+                labels = self.config.hold_labels_root
+                scene, times = deform360_scene(
+                    episode_dir, self._dynamic_frame_indices(frame_index, total_frames), total_frames,
+                    gripper_count=self.config.max_grippers, floor_y_m=self.config.floor_y_m,
+                    closed_opening_m=self.config.closed_opening_m,
+                    hold_labels=None if labels is None else Path(labels) / episode_dir.parent.name / f"{episode_dir.name}.npz",
+                )
             rollout = self._slice_rollout(rollout, frame_index)
+            if self.config.include_scene:
+                rollout["timestamps_s"] = times
+            capacity = self.config.initial_surface_capacity
+            if capacity is not None:
+                visible = rollout["point_visibility"][0].bool()
+                count = int(visible.sum())
+                if not 0 < count <= capacity:
+                    raise ValueError(f"{episode_dir}: initial surface has {count} points, capacity is {capacity}")
+                # Keep the point IDs shared by frame-zero geometry and the tracked trajectory.
+                for key in ("object_points_m", "object_colors", "point_visibility", "motion_valid"):
+                    values = rollout[key][:, visible]
+                    if key == "object_points_m":
+                        padded = values[:, :1].expand(-1, capacity, 3).clone()
+                    else:
+                        padded = values.new_zeros((values.shape[0], capacity, *values.shape[2:]))
+                    padded[:, :count] = values
+                    rollout[key] = padded
+                rollout["initial_surface_m"] = rollout["object_points_m"][0]
+                rollout["initial_surface_mask"] = torch.arange(capacity) < count
             rollout = self._fix_rollout_shapes(rollout)
         tactile = None
         if self.config.include_tactile:
@@ -179,6 +235,8 @@ class Deform360Dataset(Dataset):
             input_camera_idx=input_indices,
             test_camera_idx=target_indices,
         )
+        if has_trajectory and self.config.include_scene:
+            sample["scene"] = scene
         if self.config.num_dynamic_frames > 0:
             dynamic = self._load_dynamic_views(
                 episode_dir,

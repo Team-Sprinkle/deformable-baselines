@@ -77,6 +77,8 @@ class PhysGMDynamicRenderer(nn.Module):
             opacity = deformed["opacity"].float()
             if opacity.min() < 0.0 or opacity.max() > 1.0:
                 opacity = opacity.sigmoid()
+            if "valid_mask" in deformed:
+                opacity = opacity.masked_fill(~deformed["valid_mask"][..., None], 0.0)
             opacity = opacity[:, None].expand(-1, time_steps, -1, -1).reshape(-1)
             sh_degree = int(round(math.sqrt(feature.shape[-2]) - 1))
             c2ws = dynamic["c2ws"].float().clone()

@@ -8,6 +8,7 @@ import json
 import torch
 
 from joint_training import EMPMDifferentiableSimulator, EMPMSimulatorConfig
+from joint_training.data.scene import make_scene, sphere_surfaces
 
 
 def main() -> None:
@@ -50,6 +51,8 @@ def main() -> None:
     identity = torch.eye(4, device=device).unsqueeze(0)
     batch = {
         "metric": {"model_to_world": identity, "world_to_model": identity},
+        "scene": {key: value[None].to(device) for key, value in make_scene(
+            torch.full((2,), 0.01), (0.0, 0.0, -9.8), surfaces=sphere_surfaces(controller[0].cpu(), 0.01)).items()},
         "rollout": {
             "object_points_m": target,
             "controller_points_m": controller,
@@ -60,10 +63,8 @@ def main() -> None:
             particle_source="gaussians",
             max_frames=3,
             max_particles=8,
-            grid_size=16,
-            frame_dt=0.01,
-            sim_dt=0.005,
-            controller_points_per_gripper=4,
+            dx_m=0.02,
+            fill_spacing_m=None,
         )
     ).to(device)
     output = simulator(backend, batch)

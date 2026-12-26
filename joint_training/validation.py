@@ -142,6 +142,9 @@ class PipelineValidator:
             "E_pa": float(e_pa.detach().mean()),
             "nu": float(nu.detach().mean()),
         }
+        point_mask = output.get("object_point_mask")
+        if point_mask is not None:
+            metrics["mpm_particles"] = float(point_mask.sum(dim=-1).float().mean())
         for key in (
             "controller_particle_min_distance_m",
             "controller_initial_contact_count",
@@ -167,6 +170,8 @@ class PipelineValidator:
             displacement = torch.linalg.vector_norm(
                 points[:, 1:] - points[:, :1], dim=-1
             )
+            if point_mask is not None:
+                displacement = displacement.transpose(1, 2)[point_mask]
             metrics["trajectory_motion_mean_m"] = float(
                 displacement.detach().mean()
             )

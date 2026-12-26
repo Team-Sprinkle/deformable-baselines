@@ -1,6 +1,46 @@
-defaults:
-  - empm
-  - _self_
-
+# The released EMPM solver with its own coordinates, time step and contact boxes.
+_target_: joint_training.empm_simulator.DifferentiableMPM
 config:
-  implementation: native
+  _target_: joint_training.empm_native_simulator.NativeEMPMSimulatorConfig
+  native_source_root: ${repo_root}/empm
+  particle_source: gaussians
+  max_frames: ${rollout_frames}
+  max_particles: 256
+  grid_size: 100
+  grid_lim: 1.0
+  frame_dt: 0.01
+  sim_dt: 0.001
+  density: 2000.0
+  empm_coordinate_scale_m: 5.0
+  fixed_particle_volume: 0.00001
+  controller_velocity_mode: empm_displacement
+  empm_controller_velocity_scale: 100.0
+  material: jelly
+  gravity: [0.0, 0.0, -9.8]
+  rpic_damping: 0.0
+  grid_v_damping_scale: 0.98
+  plastic_viscosity: 0.0
+  softening: 0.1
+  friction_angle: 25.0
+  controller_points_per_gripper: 768
+  controller_padding_cells: 1.0
+  deform360_contact_distance_m: 0.003
+  deform360_support_y_m: -0.01
+  material_parameterization: empm_E_nu
+  E_mpa_bias: 0.008
+  E_mpa_min: 0.000001
+  E_mpa_max: 1.0
+  nu_bias: 0.3
+  nu_min: 0.01
+  nu_max: 0.45
+  material_hidden_dim: 32
+  align_gaussians_to_observation: true
+  gaussian_initialization: physgm
+  observed_depth_match_radius_px: 3.0
+  covariance_epsilon: 0.000001
+  alignment_quantile: 0.95
+  alignment_min_radius_m: 0.0001
+  alignment_scale_min: 0.01
+  alignment_scale_max: 100.0
+  opacity_selection: topk
+  cache_particle_selection: false

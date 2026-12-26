@@ -88,11 +88,6 @@ def main() -> None:
         particle_source="gaussians" if args.dynamic else "rollout",
         max_frames=2,
         max_particles=256,
-        grid_size=16,
-        frame_dt=1.0 / 30.0,
-        sim_dt=1.0 / (6000.0 if args.dynamic else 3000.0),
-        E_max_pa=1e7 if args.dynamic else 1e9,
-        smooth_E_bounds=args.dynamic,
     )
     simulator = (
         DualPathEMPMSimulator(simulator_config)

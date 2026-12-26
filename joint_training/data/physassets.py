@@ -18,6 +18,7 @@ from .common import (
     prepare_views,
     select_views,
 )
+from .scene import make_scene
 from .schema import validate_unified_sample
 
 
@@ -29,6 +30,12 @@ class PhysAssetsDatasetConfig:
     target_has_input: bool = True
     seed: int = 0
     image: ImageTransformConfig = field(default_factory=ImageTransformConfig)
+    # PhysAssets has no recorded motion. Its scene is the drop in PhysGM's released template
+    # (configs/physical/down_template.json): a unit-sized object 0.75 above a floor, in model units.
+    scene_frames: int = 50
+    scene_fps: float = 25.0
+    gravity: tuple[float, float, float] = (0.0, -0.98, 0.0)
+    floor_y: float = -0.75
 
 
 class PhysAssetsDataset(Dataset):
@@ -125,6 +132,10 @@ class PhysAssetsDataset(Dataset):
             camera_names=[str(i) for i in range(len(frames))],
             input_camera_idx=input_indices,
             test_camera_idx=target_indices,
+        )
+        sample["scene"] = make_scene(
+            torch.full((self.config.scene_frames - 1,), 1.0 / self.config.scene_fps), self.config.gravity,
+            plane=((0.0, self.config.floor_y, 0.0), (0.0, 1.0, 0.0)),
         )
         validate_unified_sample(sample)
         return sample

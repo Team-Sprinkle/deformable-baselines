@@ -75,6 +75,20 @@ def test_chamfer_component_supports_different_point_counts() -> None:
     assert loss.item() == pytest.approx(2.0 * math.sqrt(3.0))
 
 
+def test_chamfer_excludes_inactive_mpm_slots_in_both_directions() -> None:
+    batch = _trajectory_batch()
+    points = torch.ones(1, 2, 2, 3)
+    points[:, :, 1] = 0.0
+    points.requires_grad_()
+    output = {"object_points_m": points, "object_point_mask": torch.tensor([[True, False]])}
+
+    loss = ChamferTrajectoryLoss()(_backend(), output, batch)["chamfer_loss"]
+    assert loss.item() == pytest.approx(2.0 * math.sqrt(3.0))
+    loss.backward()
+    assert torch.count_nonzero(points.grad[:, :, 0]) > 0
+    assert torch.count_nonzero(points.grad[:, :, 1]) == 0
+
+
 def test_dynamic_rendering_component() -> None:
     batch = _trajectory_batch()
     target = torch.cat(
@@ -159,3 +173,24 @@ def test_unified_loss_only_composes_components_and_weights() -> None:
     )
     values = loss(_backend(), None, {})
     assert values["total_loss"].item() == pytest.approx(21.5)
+
+
+def test_chamfer_matches_the_dense_definition_and_its_gradient() -> None:
+    generator = torch.Generator().manual_seed(0)
+    predicted = torch.rand(2, 3, 40, 3, generator=generator).requires_grad_()
+    target = torch.rand(2, 3, 50, 3, generator=generator)
+    visible = torch.rand(2, 3, 50, generator=generator) > 0.3
+    active = torch.rand(2, 40, generator=generator) > 0.2
+    loss = ChamferTrajectoryLoss()({"gaussians": {"xyz": predicted}}, {
+        "object_points_m": predicted, "target_object_points_m": target, "target_visibility": visible,
+        "target_motion_valid": visible, "object_point_mask": active,
+    }, {
+        "supervision": {"has_trajectory": True}, "rollout": {"point_visibility": visible, "motion_valid": visible},
+    })["chamfer_loss"]
+    mask, seen = active[:, None].expand(-1, 3, -1).flatten(0, 1), visible.flatten(0, 1)
+    dense = torch.cdist(predicted.flatten(0, 1), target.flatten(0, 1), compute_mode="donot_use_mm_for_euclid_dist")
+    forward = (dense.masked_fill(~seen[:, None], torch.inf).amin(2) * mask).sum(1) / mask.sum(1)
+    back = dense.masked_fill(~mask[..., None], torch.inf).amin(1).masked_fill(~seen, 0).sum(1) / seen.sum(1)
+    expected = (forward + back).mean()
+    torch.testing.assert_close(loss, expected)
+    torch.testing.assert_close(*(torch.autograd.grad(value, predicted)[0] for value in (loss, expected)))

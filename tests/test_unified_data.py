@@ -186,6 +186,8 @@ def test_physassets_adapter_matches_physgm_contract(tmp_path: Path) -> None:
     }
     identity = sample["metric"]["model_to_world"] @ sample["metric"]["world_to_model"]
     torch.testing.assert_close(identity, torch.eye(4), atol=1e-5, rtol=1e-5)
+    assert sample["scene"]["center"].shape == (50, 0, 3)
+    assert sample["scene"]["plane_normal"].tolist() == [0.0, 1.0, 0.0]
     points = torch.tensor([[0.1, 0.2, 0.3]])
     model_points = transform_points(points, sample["metric"]["world_to_model"])
     restored = transform_points(model_points, sample["metric"]["model_to_world"])
@@ -215,6 +217,8 @@ def test_empm_adapter_adds_rgbd_and_rollout(tmp_path: Path) -> None:
     assert sample["aux"]["input_depth_m"].shape == (3, 1, 32, 32)
     assert sample["rollout"]["object_points_m"].shape == (4, 5, 3)
     assert sample["rollout"]["controller_points_m"].shape == (4, 2, 3)
+    assert sample["scene"]["center"].shape == (4, 2, 3)  # both tracked hand points touch the object
+    assert sample["scene"]["gravity"].tolist() == pytest.approx([0.0, 0.0, -9.8])
     assert sample["supervision"]["has_trajectory"] is True
     assert sample["supervision"]["has_physics_label"] is False
 
@@ -346,9 +350,12 @@ def test_deform360_selects_and_aligns_high_motion_window(tmp_path: Path) -> None
     episode.mkdir()
     controllers = np.zeros((4, 1, 3), dtype=np.float32)
     controllers[2:, 0, 0] = 1.0
+    objects = np.zeros((4, 2, 3), dtype=np.float32)
+    objects[:, :, 0] = np.arange(4)[:, None]
+    objects[:, 1, 1] = 0.01
     np.savez_compressed(
         episode / "rollout.npz",
-        object_points=np.zeros((4, 2, 3), dtype=np.float32),
+        object_points=objects,
         object_colors=np.zeros((4, 2, 3), dtype=np.float32),
         object_visibilities=np.ones((4, 2), dtype=bool),
         object_motions_valid=np.ones((4, 2), dtype=bool),
@@ -364,6 +371,7 @@ def test_deform360_selects_and_aligns_high_motion_window(tmp_path: Path) -> None
             num_dynamic_frames=2,
             select_motion_window=True,
             rollout_filename="rollout.npz",
+            initial_surface_capacity=3,
             image=IMAGE_CONFIG,
         ),
         episode_loader_factory=_FakeEpisode,
@@ -372,6 +380,49 @@ def test_deform360_selects_and_aligns_high_motion_window(tmp_path: Path) -> None
     assert sample["input_frame_idx"].tolist() == [1, 1]
     assert sample["rollout"]["controller_points_m"].shape[0] == 2
     assert sample["rollout"]["controller_points_m"][1, 0, 0].item() == 1.0
+    assert sample["rollout"]["object_points_m"].shape[1] == 3
+    assert not sample["rollout"]["point_visibility"][:, 2].any()
+    surface = sample["rollout"]["initial_surface_m"]
+    mask = sample["rollout"]["initial_surface_mask"]
+    assert mask.tolist() == [True, True, False]
+    torch.testing.assert_close(surface[mask], torch.from_numpy(objects[1]))
+
+
+def test_deform360_loads_pad_geometry_for_the_same_rollout_frames(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "Deform360"))
+    robot = pytest.importorskip("deform360.robot")
+    episode = tmp_path / "episode_0"
+    (episode / "robot").mkdir(parents=True)
+    poses = np.repeat(np.eye(4)[None], 3, axis=0)
+    poses[:, :3, 3] = [[0.0, 0.0, 0.0], [0.1, 0.0, 0.0], [0.2, 0.0, 0.0]]
+    poses[2, :3, :3] = [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]]
+    openings = np.array([0.05, 0.06, 0.09])
+    actions = np.zeros((3, 5, 3))
+    actions[:, 0] = poses[:, :3, 3]
+    actions[:, 1:4] = poses[:, :3, :3]
+    actions[:, 4, 0] = openings
+    robot.save_robot_state(episode / "robot" / "robot.npz", robot.RobotState(actions, poses, openings, False))
+    np.savez(
+        episode / "rollout.npz", object_points=np.zeros((3, 2, 3), dtype=np.float32),
+        object_colors=np.zeros((3, 2, 3), dtype=np.float32),
+        object_visibilities=np.ones((3, 2), dtype=bool), object_motions_valid=np.ones((3, 2), dtype=bool),
+        controller_points=np.zeros((3, 768, 3), dtype=np.float32),
+        surface_points=np.zeros((0, 3), dtype=np.float32), interior_points=np.zeros((0, 3), dtype=np.float32),
+    )
+    dataset = Deform360Dataset(Deform360DatasetConfig(
+        episode_dirs=[episode], rollout_filename="rollout.npz", frame_index=1, max_rollout_frames=2,
+        fixed_controller_points=1536, include_gripper_geometry=True, image=IMAGE_CONFIG,
+    ), episode_loader_factory=_FakeEpisode)
+    geometry = unified_collate([dataset[0], dataset[0]])["rollout"]["gripper"]
+    assert geometry["frame_indices"].tolist() == [[1, 2], [1, 2]]
+    assert geometry["valid_grippers"].tolist() == [[True, False], [True, False]]
+    torch.testing.assert_close(geometry["poses_world"][0, :, 0], torch.tensor(poses[1:], dtype=torch.float32))
+    torch.testing.assert_close(geometry["openings_m"][0, :, 0], torch.tensor([0.06, 0.09]))
+    corners = geometry["pad_corners_m"][0, :, 0]
+    width_vector = corners[:, 0, 1] - corners[:, 0, 0]
+    torch.testing.assert_close(width_vector, torch.tensor([[0.0, 0.064, 0.0], [-0.064, 0.0, 0.0]]))
+    gap = (corners[:, 1, 0] - corners[:, 0, 0]).norm(dim=-1)
+    assert gap[1] > gap[0]
 
 
 def test_prepared_deform360_filters_static_controllers(tmp_path: Path) -> None:
@@ -515,3 +566,14 @@ def test_dataloader_factory_uses_homogeneous_batches(tmp_path: Path) -> None:
         ["physassets"],
         ["empm"],
     ]
+
+
+def test_empm_hands_hold_where_their_points_touch() -> None:
+    from joint_training.data.empm import held_positions
+
+    points = torch.tensor([[0.0, -0.1, 0.0], [0.0, 0.1, 0.0]])
+    start = torch.tensor([[0.0, -0.11, 0.0], [0.0, -0.2, 0.0], [0.0, 0.15, 0.0], [0.0, 0.16, 0.0]])
+    move = torch.tensor([[0.0, 0.0, 0.01], [0.0, 0.0, 0.02], [0.03, 0.0, 0.0], [0.0, 0.0, 0.04]])
+    held = held_positions(points, torch.stack((start, start + move)), 2)
+    torch.testing.assert_close(held[0], points[[0, 1, 1]])  # the far point of the first hand does not hold
+    torch.testing.assert_close(held[1] - held[0], move[[0, 2, 3]])

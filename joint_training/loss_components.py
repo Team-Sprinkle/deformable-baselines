@@ -96,6 +96,17 @@ class TrackedTrajectoryLoss(nn.Module):
         return {"trajectory_loss": loss}
 
 
+def _nearest_distance(points, cloud, cloud_mask, chunk: int = 1024):
+    """Distance to the nearest valid cloud point, keeping only the chosen pairs for autograd."""
+    with torch.no_grad():
+        nearest = torch.cat([
+            torch.cdist(part.float(), cloud.float()).masked_fill(~cloud_mask[:, None], torch.inf).argmin(dim=2)
+            for part in points.split(chunk, dim=1)
+        ], dim=1)
+    chosen = cloud.gather(1, nearest[..., None].expand(-1, -1, 3))
+    return torch.linalg.vector_norm(points - chosen, dim=-1)
+
+
 @dataclass(frozen=True)
 class ChamferTrajectoryLossConfig:
     predicted_to_target_weight: float = 1.0
@@ -124,11 +135,17 @@ class ChamferTrajectoryLoss(nn.Module):
         first = predicted.reshape(batch_frames, predicted.shape[2], 3)
         second = target.reshape(batch_frames, target.shape[2], 3)
         target_mask = visibility.reshape(batch_frames, visibility.shape[2])
-        distances = torch.cdist(first, second)
-        predicted_to_target = distances.masked_fill(
-            ~target_mask[:, None, :], torch.inf
-        ).amin(dim=2).mean(dim=1)
-        target_to_predicted = distances.amin(dim=1)
+        point_mask = mpm_output.get("object_point_mask")
+        predicted_mask = (
+            torch.ones(first.shape[:2], dtype=torch.bool, device=first.device) if point_mask is None
+            else point_mask[:, None].expand(-1, predicted.shape[1], -1).flatten(0, 1).bool()
+        )
+        predicted_to_target = _nearest_distance(first, second, target_mask)
+        predicted_to_target = (
+            predicted_to_target.masked_fill(~predicted_mask, 0.0).sum(dim=1)
+            / predicted_mask.sum(dim=1).clamp_min(1)
+        )
+        target_to_predicted = _nearest_distance(second, first, predicted_mask)
         target_to_predicted = (
             (target_to_predicted * target_mask).sum(dim=1)
             / target_mask.sum(dim=1).clamp_min(1)
