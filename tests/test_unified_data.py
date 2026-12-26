@@ -579,13 +579,31 @@ def test_empm_hands_hold_where_their_points_touch() -> None:
     torch.testing.assert_close(held[1] - held[0], move[[0, 2, 3]])
 
 
-def test_a_contact_label_adds_a_place_that_moves_with_its_hand() -> None:
-    from joint_training.data.empm import labelled_positions
+def test_a_pinched_place_turns_with_its_hand_and_ignores_a_bad_track() -> None:
+    from joint_training.data.empm import pinched_path
 
-    points = torch.tensor([[0.0, 0.0, 0.0], [0.0, 0.3, 0.0]])
-    start = torch.tensor([[0.02 * i, y, 0.05] for y in (0.0, 0.3) for i in range(4)])
-    move = torch.zeros(8, 3)
-    move[4:, 2] = 0.1
-    held = labelled_positions(points, torch.stack((start, start + move)), 2, [[0.0, 0.01, 0.0], [0.0, 0.28, 0.0]])
-    torch.testing.assert_close(held[0], points)
-    torch.testing.assert_close(held[1], points + torch.tensor([[0.0, 0.0, 0.0], [0.0, 0.0, 0.1]]))
+    generator = torch.Generator().manual_seed(0)
+    hand = torch.rand(12, 3, generator=generator) * 0.05
+    place = torch.tensor([0.0, 0.06, 0.0])
+    angle = torch.tensor(0.6)
+    turn = torch.tensor([[angle.cos(), -angle.sin(), 0.0], [angle.sin(), angle.cos(), 0.0], [0.0, 0.0, 1.0]])
+    move = torch.tensor([0.1, 0.0, 0.2])
+    later = hand @ turn.T + move
+    later[3] += 0.05
+    path = pinched_path(torch.stack((hand, later)), place)
+    torch.testing.assert_close(path, torch.stack((place, turn @ place + move)), rtol=0, atol=2e-3)
+
+
+def test_pushed_clips_get_faces_towards_the_object_that_never_grasp() -> None:
+    from joint_training.data.empm import empm_scene
+    from joint_training.data.scene import FACE, UNUSED, validate_scene
+
+    points = torch.rand(50, 3) * torch.tensor([0.1, 0.1, 0.03])
+    hands = torch.tensor([[0.05, -0.05, 0.02], [0.05, 0.15, 0.02]]).repeat(3, 1, 1)
+    hands[2, 0, 1] += 0.02
+    rollout = {"object_points_m": points[None], "controller_points_m": hands, "timestamps_s": torch.arange(3) / 30}
+    scene = empm_scene(rollout, 2, labels={"push": [[[0.0, -0.02, 0.0], [0.1, -0.02, 0.0]], [[0.0, 0.12, 0.0], [0.1, 0.12, 0.0]]]})
+    validate_scene(scene, 3)
+    assert scene["kind"].tolist() == [FACE, UNUSED, FACE, UNUSED]
+    torch.testing.assert_close(scene["normal"][0, ::2, 1], torch.tensor([1.0, -1.0]))
+    torch.testing.assert_close(scene["center"][2, ::2, 1], torch.tensor([0.0, 0.12]), rtol=0, atol=1e-6)

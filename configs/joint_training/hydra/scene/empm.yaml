@@ -1,4 +1,4 @@
-# How the hands and the table of the EMPM recordings touch the objects, the same for every object.
+# How the hands and the table of the EMPM recordings touch the objects. All but contact_labels is the same for every clip.
 # joint_training/data/empm.py says where each value comes from.
 gravity: [0.0, 0.0, -9.8]
 table_z_m: 0.0
@@ -6,11 +6,17 @@ table_friction: 1.0
 resting_below_m: 0.05
 touch_reach_m: 0.02
 grip_radius_m: 0.0125
-# Where each hand holds the object in the first frame (metres, world), one place per hand.
-# Set by a person: the released EMPM's modify_handler (empm/phys_sim/engine/utils.py) in metres.
-# Training labels only, never an input of the model. Clips without one use distances alone.
+push_height_m: 0.05
+push_friction: 1.0
+# What a person saw in the first frame of each clip, in metres. Training labels only, never an input
+# of the model. joint_training/data/empm.py explains hold and push. A clip without an entry
+# uses the distance between hand and object points alone.
 contact_labels:
-  double_stretch_dough_test: [[0.45, -0.19, 0.15], [0.45, -0.35, 0.15]]
-  double_compress_playdoh_test: [[0.4, -0.195, 0.0], [0.45, -0.355, 0.0]]
-  double_lift_cloth_test: [[0.225, -0.09, 0.025], [0.225, -0.42, 0.025]]
-  double_hand_rope_test: [[0.3, 0.0, 0.2], [0.3, -0.55, 0.2]]
+  double_lift_cloth_test:  # two pinched corners
+    hold: [[0.2378, -0.3964, 0.0176], [0.2464, -0.0740, 0.0122]]
+  double_hand_rope_test:  # finger and thumb at each end
+    hold: [[0.2696, -0.5187, 0.1921], [0.2903, -0.4945, 0.1971], [0.2858, -0.0347, 0.2048], [0.3002, -0.0072, 0.2005]]
+  double_compress_playdoh_test:  # a rod under each hand, 1 to 2 cm away from the playdoh at first
+    push:
+      - [[0.362, -0.3676, 0.0], [0.500, -0.3624, 0.0]]
+      - [[0.363, -0.1824, 0.0], [0.501, -0.1876, 0.0]]

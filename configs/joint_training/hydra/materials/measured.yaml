@@ -13,7 +13,7 @@ empm:
     yield_stress_pa: 1000.0
     viscosity_pa_s: 100000.0
   double_compress_playdoh_test:
-    E_mpa: 0.3
+    E_mpa: 0.01
     nu: 0.3
     density_kg_m3: 2000.0
     yield_stress_pa: 1000.0

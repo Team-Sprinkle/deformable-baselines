@@ -20,7 +20,7 @@ from .common import (
     select_views,
     trusted_pickle_load,
 )
-from .scene import grip_surfaces, make_scene
+from .scene import grip_surfaces, make_scene, pushing_surfaces
 from .schema import validate_unified_sample
 
 
@@ -41,9 +41,14 @@ class EMPMSceneConfig:
     # Object this close to where a hand point touches it stays with the hand: about half the width of a
     # thumb. Chosen on the same recordings; 7.5 mm loses cloth, 15 mm holds dough that should stretch.
     grip_radius_m: float = 0.0125
-    # Clip name -> where each hand holds the object in the first frame, set by a person. A training
-    # label like touch in Deform360: it shapes the simulated scene and must never reach the model.
-    contact_labels: Mapping[str, Sequence[Sequence[float]]] = field(default_factory=dict)
+    # What a person saw in the first frame of a clip, by clip name. Training labels like touch in Deform360:
+    # they shape the simulated scene and must never reach the model.
+    #   hold  places on the object pinched by a hand, added to those found by distance
+    #   push  tools between hand and object that do not touch it yet: [start, end] of the lower edge
+    #         facing the object. They replace the places found by distance.
+    contact_labels: Mapping[str, Mapping[str, Sequence]] = field(default_factory=dict)
+    push_height_m: float = 0.05
+    push_friction: float = 1.0  # not measured
 
 
 @dataclass(frozen=True)
@@ -180,7 +185,7 @@ class EMPMDataset(Dataset):
         )
         if has_trajectory:
             sample["scene"] = empm_scene(rollout, hand_count=2 if sequence_dir.name.startswith("double") else 1, config=self.config.scene,
-                                         labels=self.config.scene.contact_labels.get(sequence_dir.name, ()))
+                                         labels=self.config.scene.contact_labels.get(sequence_dir.name))
         validate_unified_sample(sample)
         return sample
 
@@ -199,34 +204,70 @@ def held_positions(points: torch.Tensor, hands: torch.Tensor, count: int, reach_
     return points[nearest[touching]] + hands[:, touching] - hands[:1, touching]
 
 
-def labelled_positions(points: torch.Tensor, hands: torch.Tensor, count: int, labels: Sequence[Sequence[float]]) -> torch.Tensor:
-    """The object point nearest to each labelled place, (T, L, 3), moving with the 3 nearest points of that hand."""
+def _same_hand(hands: torch.Tensor, place: torch.Tensor, count: int) -> torch.Tensor:
     side = hands[0, :, 1]
     middle = (side.min() + side.max()) / 2
-    paths = []
-    for label in torch.tensor([[float(v) for v in label] for label in labels]):
-        start = points[(points - label).norm(dim=-1).argmin()]
-        distance = (hands[0] - start).norm(dim=-1)
-        if count == 2:
-            distance = distance.masked_fill((side < middle) != (start[1] < middle), torch.inf)
-        near = distance.topk(3, largest=False).indices
-        paths.append(start + (hands[:, near] - hands[:1, near]).mean(1))
-    return torch.stack(paths, 1)
+    return (side < middle) == (place[1] < middle) if count == 2 else torch.ones_like(side, dtype=torch.bool)
+
+
+def pinched_path(hands: torch.Tensor, place: torch.Tensor, reach_m: float = 0.05, tolerance_m: float = 0.005) -> torch.Tensor:
+    """Path (T, 3) of a place fixed to a hand (T, H, 3) that turns as well as moves.
+
+    One rigid motion per frame, fitted mostly to the hand points near the place; points that do not
+    move rigidly with the others, such as bad tracks, lose their say.
+    """
+    near = torch.exp(-((hands[0] - place).norm(dim=-1) / reach_m) ** 2) + 1e-4
+    weight = near
+    for _ in range(5):
+        share = (weight / weight.sum())[None, :, None]
+        first, now = (hands[:1] * share).sum(1, keepdim=True), (hands * share).sum(1, keepdim=True)
+        u, _, vt = torch.linalg.svd(((hands[:1] - first) * share).transpose(1, 2) @ (hands - now))
+        flip = torch.eye(3).repeat(len(hands), 1, 1)
+        flip[:, 2, 2] = torch.linalg.det(vt.transpose(1, 2) @ u.transpose(1, 2)).sign()
+        turn = vt.transpose(1, 2) @ flip @ u.transpose(1, 2)
+        error = ((hands[:1] - first) @ turn.transpose(1, 2) + now - hands).norm(dim=-1).mean(0)
+        weight = near / (1 + (error / tolerance_m) ** 2)
+    return ((place - first[0]) @ turn.transpose(1, 2) + now)[:, 0]
+
+
+def pushed_faces(points: torch.Tensor, hands: torch.Tensor, count: int, edges, height_m: float) -> dict[str, torch.Tensor]:
+    """Upright faces over labelled edges on the table, facing the object and moving with their hand."""
+    centers, half_u, half_v, normals = [], [], [], []
+    for start, end in torch.tensor([[[float(v) for v in place] for place in edge] for edge in edges]):
+        up = torch.tensor([0.0, 0.0, height_m / 2])
+        center = (start + end) / 2 + up
+        normal = torch.nn.functional.normalize(torch.linalg.cross((end - start) / 2, up, dim=-1), dim=-1)
+        normal = normal if (points.mean(0) - center) @ normal > 0 else -normal
+        hand = hands[:, _same_hand(hands, center, count)]
+        centers.append(center + (hand - hand[:1]).median(1).values)
+        for rows, value in ((half_u, (end - start) / 2), (half_v, up), (normals, normal)):
+            rows.append(value.expand(len(hands), 3))
+    return pushing_surfaces(*(torch.stack(rows, 1) for rows in (centers, half_u, half_v, normals)))
 
 
 def empm_scene(
-    rollout: dict[str, Any], hand_count: int, config: EMPMSceneConfig = EMPMSceneConfig(), labels: Sequence[Sequence[float]] = (),
+    rollout: dict[str, Any], hand_count: int, config: EMPMSceneConfig = EMPMSceneConfig(), labels: Mapping[str, Sequence] | None = None,
 ) -> dict[str, torch.Tensor]:
-    """Hands that hold the object throughout, as in the released solver, over a table."""
-    points = rollout["object_points_m"][0]
-    held = held_positions(points, rollout["controller_points_m"], hand_count, config.touch_reach_m)
-    if len(labels):
-        held = torch.cat((held, labelled_positions(points, rollout["controller_points_m"], hand_count, labels)), 1)
+    """Hands that touch the object throughout, as in the released solver, over a table."""
+    labels = labels or {}
+    if unknown := set(labels) - {"hold", "push"}:
+        raise ValueError(f"Unknown contact labels {sorted(unknown)}")
+    points, hands = rollout["object_points_m"][0], rollout["controller_points_m"]
+    if labels.get("push"):
+        if labels.get("hold"):
+            raise ValueError("A clip is either held or pushed")
+        surfaces = pushed_faces(points, hands, hand_count, labels["push"], config.push_height_m)
+    else:
+        held = [held_positions(points, hands, hand_count, config.touch_reach_m)]
+        for label in torch.tensor([[float(v) for v in place] for place in labels.get("hold", ())]):
+            place = points[(points - label).norm(dim=-1).argmin()]
+            held.append(pinched_path(hands[:, _same_hand(hands, place, hand_count)], place)[:, None])
+        surfaces = grip_surfaces(torch.cat(held, 1), config.grip_radius_m)
     return make_scene(
         rollout["timestamps_s"].diff(), config.gravity, plane=((0.0, 0.0, config.table_z_m), (0.0, 0.0, 1.0)),
-        surfaces=grip_surfaces(held, config.grip_radius_m),
+        surfaces=surfaces,
         underside_depth_m=1.0 if points[:, 2].quantile(0.02) < config.table_z_m + config.resting_below_m else 0.0,
-        plane_friction=config.table_friction,
+        friction=config.push_friction, plane_friction=config.table_friction,
     )
 
 

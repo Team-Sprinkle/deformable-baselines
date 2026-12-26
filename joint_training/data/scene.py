@@ -64,6 +64,17 @@ def face_surfaces(corners: torch.Tensor, valid: torch.Tensor, pair_thickness_m: 
     }
 
 
+def pushing_surfaces(center: torch.Tensor, half_u: torch.Tensor, half_v: torch.Tensor, normal: torch.Tensor, tolerance_m: float = 0.002):
+    """Single faces (T, K, 3) that push and rub but never grasp: each is paired with an unused one."""
+    twice = lambda value: value.repeat_interleave(2, dim=1)
+    count = center.shape[1]
+    return {
+        "center": twice(center), "half_u": twice(half_u), "half_v": twice(half_v), "normal": twice(normal),
+        "radius": torch.full((2 * count,), tolerance_m),
+        "kind": torch.tensor([FACE, UNUSED]).repeat(count), "pair_thickness_m": torch.zeros(count),
+    }
+
+
 def sphere_surfaces(points: torch.Tensor, radius_m: float):
     """Tracked points (T, S, 3) of a surface whose orientation was not recorded."""
     zeros = torch.zeros_like(points)
