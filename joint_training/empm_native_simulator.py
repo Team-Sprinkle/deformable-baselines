@@ -72,7 +72,9 @@ class NativeEMPMSimulator(EMPMDifferentiableSimulator):
         super().__init__(config or NativeEMPMSimulatorConfig())
         self._runtime = None
 
-    def _rollout(self, initial_metric, point_mask, e_pa, nu, frames, batch, *, needs_deformation):
+    def _rollout(self, initial_metric, point_mask, e_pa, nu, frames, batch, *, needs_deformation, yield_stress=None, viscosity=None, density=None):
+        if yield_stress is not None:
+            raise ValueError("The original solver does not take known_materials")
         import warp as wp
 
         from .empm_upstream import load_upstream_mpm

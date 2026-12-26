@@ -81,10 +81,10 @@ def densify(cloud, spacing: float, reach: float = 0.012, rounds: int = 3):
 
 def hidden_underside(cloud, scene: Mapping[str, torch.Tensor], spacing: float):
     """Columns from the lowest point of each spot down to the support, where the dataset asks for them."""
-    asked = scene.get("underside_hidden")
-    if asked is None or not asked.any():
+    asked = scene.get("underside_depth_m")
+    if asked is None or not (asked > 0).any():
         return cloud[:0]
-    cloud = cloud[asked.bool()[_scene_index(cloud)]]
+    cloud = cloud[asked[_scene_index(cloud)] > 0]
     owner = _scene_index(cloud)
     normal = scene["plane_normal"].float()
     other = torch.eye(3, device=cloud.device)[normal.abs().argmin(1)]
@@ -94,7 +94,7 @@ def hidden_underside(cloud, scene: Mapping[str, torch.Tensor], spacing: float):
     spots = torch.cat((owner[:, None], torch.floor(place[:, :2] / spacing).long()), 1)
     spots, inverse = torch.unique(spots, dim=0, return_inverse=True)
     lowest = torch.full((len(spots),), torch.inf, device=cloud.device).scatter_reduce(0, inverse, place[:, 2], "amin")
-    levels = (lowest / spacing).long().clamp_min(0)
+    levels = torch.where(lowest < asked[spots[:, 0]], lowest / spacing, 0.0).long().clamp_min(0)
     level = torch.arange(int(levels.max()), device=cloud.device)
     spot, height = (level[None] < levels[:, None]).nonzero(as_tuple=True)
     local = torch.stack((spots[spot, 1], spots[spot, 2], height), 1) * spacing + spacing / 2

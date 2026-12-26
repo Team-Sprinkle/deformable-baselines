@@ -62,6 +62,7 @@ class SceneMPMConfig:
     dx: float = 0.005
     density: float = 2000.0
     surface_friction: float = 1.0
+    grip_rate: float = 1.0e5  # per second, how fast a grip's centre takes material along; its edge lets it slip
     plane_friction: float = 0.3
     cfl: float = 0.3
     substeps_per_frame: int | None = None  # overrides the CFL choice
@@ -71,10 +72,13 @@ class SceneMPMConfig:
     start_in_equilibrium: bool = False  # the first frame already carries its weight
 
     def __post_init__(self):
-        if min(self.dx, self.density, self.cfl, self.margin_m) <= 0 or min(self.surface_friction, self.plane_friction) < 0:
+        if min(self.dx, self.density, self.cfl, self.margin_m) <= 0 or min(self.surface_friction, self.plane_friction, self.grip_rate) < 0:
             raise ValueError("MPM scales must be positive and friction non-negative")
         if self.segment_substeps < 1:
             raise ValueError("A segment needs at least one substep")
+
+
+ELASTIC = 1.0e20  # a yield stress no material reaches
 
 
 @wp.func
@@ -136,11 +140,31 @@ def bearable(stress: wp.mat33, mu: float):
     return stress * (limit / size)
 
 
+@wp.func
+def yielded(strained: wp.mat33, turn: wp.mat33, mu: float, yield_stress: float, viscosity: float, step: float):
+    """Von Mises plasticity: stress beyond the yield stress makes the material flow, at constant volume.
+
+    ``turn`` is the rotation of ``strained`` and ``yield_stress`` the stress at which a pulled bar starts to flow.
+    ``viscosity`` (shear, Pa s) resists the flow; without it all stress beyond the yield stress is gone at once.
+    """
+    stretch = wp.transpose(turn) * strained
+    mean = wp.trace(stretch) / 3.0
+    shape = stretch - wp.identity(n=3, dtype=float) * mean
+    size = wp.sqrt(wp.ddot(shape, shape))
+    limit = 0.8164966 * yield_stress / (2.0 * mu) * mean  # sqrt(2/3)
+    if size <= limit:
+        return strained
+    flow = (1.0 - limit / size) / (1.0 + viscosity / (mu * step))
+    kept = wp.identity(n=3, dtype=float) * mean + shape * (1.0 - flow)
+    ratio = wp.max(wp.determinant(stretch), 1.0e-6) / wp.max(wp.determinant(kept), 1.0e-6)
+    return (turn * kept) * wp.pow(ratio, 1.0 / 3.0)
+
+
 @wp.kernel
 def particles_to_grid(
     x: wp.array2d(dtype=wp.vec3), v: wp.array2d(dtype=wp.vec3), C: wp.array2d(dtype=wp.mat33), F: wp.array2d(dtype=wp.mat33),
     active: wp.array2d(dtype=int), volume: wp.array2d(dtype=float), initial: wp.array2d(dtype=wp.mat33), mu: wp.array(dtype=float), lam: wp.array(dtype=float),
-    step: wp.array(dtype=float), density: float, dx: float,
+    step: wp.array(dtype=float), density: wp.array(dtype=float), dx: float,
     momentum: wp.array4d(dtype=wp.vec3), mass: wp.array4d(dtype=float),
 ):
     b, p = wp.tid()
@@ -164,8 +188,8 @@ def particles_to_grid(
                 weight = share * w[i, 0] * w[j, 1] * w[k, 2]
                 slope = wp.vec3(dw[i, 0] * w[j, 1] * w[k, 2], w[i, 0] * dw[j, 1] * w[k, 2], w[i, 0] * w[j, 1] * dw[k, 2]) * inv_dx * share
                 wp.atomic_add(momentum, b, base[0] + i, base[1] + j, base[2] + k,
-                              weight * density * (v[b, p] + C[b, p] * offset) - step[b] * (tau * slope))
-                wp.atomic_add(mass, b, base[0] + i, base[1] + j, base[2] + k, weight * density)
+                              weight * density[b] * (v[b, p] + C[b, p] * offset) - step[b] * (tau * slope))
+                wp.atomic_add(mass, b, base[0] + i, base[1] + j, base[2] + k, weight * density[b])
 
 
 @wp.func
@@ -265,13 +289,17 @@ def pull_surface_contact(v: wp.vec3, s: Surfaces, b: int, q: int, node: wp.vec3,
 
 
 @wp.func
-def held_between(s: Surfaces, b: int, pair: int, node: wp.vec3, t: float):
-    """Velocity (xyz) and 1 when the node lies between two faces that hold the object, else zeros."""
+def held_between(s: Surfaces, b: int, pair: int, node: wp.vec3, t: float, dx: float):
+    """Velocity (xyz) and 1 when the node lies between two faces that hold the object, else zeros.
+
+    Faces closer than two cells hold a layer of two cells, the least the grid can carry.
+    """
     if s.grasped[b, pair] == 1:
         left = face_coordinates(s, b, 2 * pair, node, t)
         right = face_coordinates(s, b, 2 * pair + 1, node, t)
-        if left[0] >= 0.0 and right[0] >= 0.0 and left[0] < 1.0e8 and right[0] < 1.0e8:
-            blend = left[0] / wp.max(left[0] + right[0], 1.0e-9)
+        beyond = -wp.max(dx - 0.5 * (left[0] + right[0]), 0.0)
+        if left[0] >= beyond and right[0] >= beyond and left[0] < 1.0e8 and right[0] < 1.0e8:
+            blend = wp.clamp(left[0] / wp.max(left[0] + right[0], 1.0e-9), 0.0, 1.0)
             v = face_velocity(s, b, 2 * pair, left) * (1.0 - blend) + face_velocity(s, b, 2 * pair + 1, right) * blend
             return wp.vec4(v[0], v[1], v[2], 1.0)
     return wp.vec4(0.0, 0.0, 0.0, 0.0)
@@ -279,48 +307,52 @@ def held_between(s: Surfaces, b: int, pair: int, node: wp.vec3, t: float):
 
 @wp.func
 def carried_by_grips(s: Surfaces, b: int, node: wp.vec3, t: float):
-    """Mean velocity (xyz) of the grips around the node, closer ones weighing more, and 1; else zeros."""
+    """Mean velocity (xyz) of the grips around the node, closer ones weighing more, and how
+    deep the node is in the deepest one, 1 at its centre; else zeros."""
     total = wp.vec3(0.0)
     weight = float(0.0)
+    deepest = float(0.0)
     for q in range(s.count):
         if s.kind[b, q] == 2:
             depth = s.radius[b, q] - wp.length(node - s.center[b, q] - t * s.d_center[b, q])
             if depth > 0.0:
                 total = total + depth * s.d_center[b, q]
                 weight = weight + depth
+                deepest = wp.max(deepest, depth / s.radius[b, q])
     if weight > 0.0:
-        return wp.vec4(total[0] / weight, total[1] / weight, total[2] / weight, 1.0)
+        return wp.vec4(total[0] / weight, total[1] / weight, total[2] / weight, deepest)
     return wp.vec4(0.0, 0.0, 0.0, 0.0)
 
 
 @wp.func
-def apply_surfaces(v: wp.vec3, s: Surfaces, b: int, node: wp.vec3, t: float, dx: float, friction: float):
+def apply_surfaces(v: wp.vec3, s: Surfaces, b: int, node: wp.vec3, t: float, dx: float, friction: float, drag: float):
     out = v
     for q in range(s.count):
         out = surface_contact(out, s, b, q, node, t, dx, friction)
     for pair in range(s.count // 2):
         # Material held between two facing surfaces moves with both, so it cannot turn in the grip.
-        held = held_between(s, b, pair, node, t)
+        held = held_between(s, b, pair, node, t, dx)
         if held[3] > 0.0:
             out = wp.vec3(held[0], held[1], held[2])
     carried = carried_by_grips(s, b, node, t)
     if carried[3] > 0.0:
-        out = wp.vec3(carried[0], carried[1], carried[2])
+        free = wp.exp(-drag * carried[3])
+        out = out * free + wp.vec3(carried[0], carried[1], carried[2]) * (1.0 - free)
     return out
 
 
 @wp.func_grad(apply_surfaces)
-def adj_apply_surfaces(v: wp.vec3, s: Surfaces, b: int, node: wp.vec3, t: float, dx: float, friction: float, adj_ret: wp.vec3):
+def adj_apply_surfaces(v: wp.vec3, s: Surfaces, b: int, node: wp.vec3, t: float, dx: float, friction: float, drag: float, adj_ret: wp.vec3):
     # Warp does not restore values overwritten inside a run-time loop, so the chain
     # over surfaces is pulled back here, recomputing the velocity each one received.
     g = adj_ret
-    for pair in range(s.count // 2):
-        held = held_between(s, b, pair, node, t)
-        if held[3] > 0.0:
-            g = wp.vec3(0.0)
     carried = carried_by_grips(s, b, node, t)
     if carried[3] > 0.0:
-        g = wp.vec3(0.0)
+        g = g * wp.exp(-drag * carried[3])
+    for pair in range(s.count // 2):
+        held = held_between(s, b, pair, node, t, dx)
+        if held[3] > 0.0:
+            g = wp.vec3(0.0)
     for reverse in range(s.count):
         q = s.count - 1 - reverse
         before = v
@@ -334,17 +366,17 @@ def adj_apply_surfaces(v: wp.vec3, s: Surfaces, b: int, node: wp.vec3, t: float,
 def update_grid(
     momentum: wp.array4d(dtype=wp.vec3), mass: wp.array4d(dtype=float),
     gravity: wp.array(dtype=wp.vec3), plane_point: wp.array(dtype=wp.vec3), plane_normal: wp.array(dtype=wp.vec3),
-    s: Surfaces, step: wp.array(dtype=float), substep: int, dx: float, density: float,
-    surface_friction: float, plane_friction: float,
+    s: Surfaces, step: wp.array(dtype=float), substep: int, dx: float, density: wp.array(dtype=float),
+    surface_friction: float, plane_friction: float, grip_rate: float,
     velocity: wp.array4d(dtype=wp.vec3),
 ):
     b, i, j, k = wp.tid()
     m = mass[b, i, j, k]
-    if m <= 1.0e-12 * density:
+    if m <= 1.0e-12 * density[b]:
         return
     node = wp.vec3(float(i), float(j), float(k)) * dx
     free = momentum[b, i, j, k] / m + step[b] * gravity[b]
-    touched = apply_surfaces(free, s, b, node, float(substep) * step[b], dx, surface_friction)
+    touched = apply_surfaces(free, s, b, node, float(substep) * step[b], dx, surface_friction, step[b] * grip_rate)
     if wp.length_sq(plane_normal[b]) > 0.5 and wp.dot(node - plane_point[b], plane_normal[b]) <= 0.0:
         velocity[b, i, j, k] = contact_velocity(touched, wp.vec3(0.0), plane_normal[b], plane_friction)
     else:
@@ -354,7 +386,7 @@ def update_grid(
 @wp.kernel
 def grid_to_particles(
     x: wp.array2d(dtype=wp.vec3), F: wp.array2d(dtype=wp.mat33), active: wp.array2d(dtype=int),
-    velocity: wp.array4d(dtype=wp.vec3), step: wp.array(dtype=float), dx: float, upper: wp.vec3,
+    velocity: wp.array4d(dtype=wp.vec3), step: wp.array(dtype=float), mu: wp.array(dtype=float), yield_stress: wp.array(dtype=float), viscosity: wp.array(dtype=float), dx: float, upper: wp.vec3,
     x_out: wp.array2d(dtype=wp.vec3), v_out: wp.array2d(dtype=wp.vec3),
     C_out: wp.array2d(dtype=wp.mat33), F_out: wp.array2d(dtype=wp.mat33),
 ):
@@ -385,10 +417,14 @@ def grid_to_particles(
         wp.clamp(moved[0], 2.0 * dx, upper[0]), wp.clamp(moved[1], 2.0 * dx, upper[1]), wp.clamp(moved[2], 2.0 * dx, upper[2]))
     v_out[b, p] = new_v
     C_out[b, p] = new_C
-    F_out[b, p] = (wp.identity(n=3, dtype=float) + step[b] * grad_v) * F[b, p]
+    stretched = (wp.identity(n=3, dtype=float) + step[b] * grad_v) * F[b, p]
+    if yield_stress[b] < ELASTIC:
+        F_out[b, p] = yielded(stretched, closest_rotation(stretched), mu[b], yield_stress[b], viscosity[b], step[b])
+    else:
+        F_out[b, p] = stretched
 
 
-def wave_speed(mu: torch.Tensor, lam: torch.Tensor, density: float) -> torch.Tensor:
+def wave_speed(mu: torch.Tensor, lam: torch.Tensor, density: torch.Tensor) -> torch.Tensor:
     return ((lam + 2 * mu) / density).sqrt()
 
 
@@ -422,7 +458,7 @@ class _State:
 class _Rollout:
     """One batch of scenes prepared for stepping, with buffers reused between segments."""
 
-    def __init__(self, scene: Scene, x0: torch.Tensor, active: torch.Tensor, volume: torch.Tensor, config: SceneMPMConfig):
+    def __init__(self, scene: Scene, x0: torch.Tensor, active: torch.Tensor, volume: torch.Tensor, yield_stress: torch.Tensor, viscosity: torch.Tensor, density: torch.Tensor, config: SceneMPMConfig):
         wp.init()
         self.config, self.scene = config, scene
         self.device = str(x0.device)
@@ -450,6 +486,9 @@ class _Rollout:
         self.volume = wp.from_torch(volume.float().contiguous(), dtype=wp.float32)
         self.initial = wp.zeros((self.batch, self.count), dtype=wp.mat33, device=self.device)
         self.gravity = vec(scene.gravity)
+        self.yield_stress = wp.from_torch(yield_stress.float().clamp(max=ELASTIC).contiguous(), dtype=wp.float32)
+        self.viscosity = wp.from_torch(viscosity.float().contiguous(), dtype=wp.float32)
+        self.density_values, self.density = density, wp.from_torch(density.float().contiguous(), dtype=wp.float32)
         self.plane_point, self.plane_normal = vec(scene.plane_point - self.origin), vec(scene.plane_normal)
         self.scratch = None
         self.taped = None
@@ -521,19 +560,23 @@ class _Rollout:
             normal = scene.plane_normal[b]
             if normal.norm() > 0.5:
                 supported[b] = ((world - scene.plane_point[b]) * normal).sum(-1) <= 0
+            for grip in (scene.kind[b] == GRIP).nonzero()[:, 0].tolist():
+                fixed[b] |= (world - scene.center[b, 0, grip]).norm(dim=-1) < scene.radius[b, grip]
             for pair in (~thickness[b].isnan()).nonzero()[:, 0].tolist():
                 between = torch.ones(self.shape, dtype=torch.bool, device=x.device)
-                for face in (2 * pair, 2 * pair + 1):
+                heights = [((world - scene.center[b, 0, face]) * scene.normal[b, 0, face]).sum(-1) for face in (2 * pair, 2 * pair + 1)]
+                beyond = -(dx - 0.5 * (heights[0] + heights[1])).clamp_min(0)  # as in held_between
+                for face, height in zip((2 * pair, 2 * pair + 1), heights):
                     d = world - scene.center[b, 0, face]
-                    between &= (d * scene.normal[b, 0, face]).sum(-1) >= 0
+                    between &= height >= beyond
                     for edge in (scene.half_u[b, 0, face], scene.half_v[b, 0, face]):
                         length = edge.norm()
                         between &= ((d * edge).sum(-1) / length).abs() <= length + scene.radius[b, face]
                 fixed[b] |= between
         stress, self.balance_report = balancing_stress(
-            x, self.active_mask, volume, scene.gravity, self.config.density, dx, self.shape,
+            x, self.active_mask, volume, scene.gravity, 1.0, dx, self.shape,
             fixed=fixed, supported=supported, normal=scene.plane_normal)
-        self.initial = wp.from_torch(stress.contiguous(), dtype=wp.mat33)
+        self.initial = wp.from_torch((stress * self.density_values[:, None, None, None]).contiguous(), dtype=wp.mat33)
 
     def _grids(self, grad):
         make = lambda dtype: wp.zeros((self.batch, *self.shape), dtype=dtype, device=self.device, requires_grad=grad)
@@ -542,12 +585,12 @@ class _Rollout:
     def step(self, before, after, grids, material, step, surfaces, substep):
         c, momentum, mass, velocity = self.config, *grids
         wp.launch(particles_to_grid, dim=(self.batch, self.count), device=self.device, inputs=[
-            before.x, before.v, before.C, before.F, self.active, self.volume, self.initial, *material, step, c.density, c.dx], outputs=[momentum, mass])
+            before.x, before.v, before.C, before.F, self.active, self.volume, self.initial, *material, step, self.density, c.dx], outputs=[momentum, mass])
         wp.launch(update_grid, dim=(self.batch, *self.shape), device=self.device, inputs=[
-            momentum, mass, self.gravity, self.plane_point, self.plane_normal, surfaces, step, substep, c.dx, c.density,
-            c.surface_friction, c.plane_friction], outputs=[velocity])
+            momentum, mass, self.gravity, self.plane_point, self.plane_normal, surfaces, step, substep, c.dx, self.density,
+            c.surface_friction, c.plane_friction, c.grip_rate], outputs=[velocity])
         wp.launch(grid_to_particles, dim=(self.batch, self.count), device=self.device, inputs=[
-            before.x, before.F, self.active, velocity, step, c.dx, self.upper], outputs=[after.x, after.v, after.C, after.F])
+            before.x, before.F, self.active, velocity, step, material[0], self.yield_stress, self.viscosity, c.dx, self.upper], outputs=[after.x, after.v, after.C, after.F])
 
     def advance(self, values, material, step, surfaces, start, stop, keep_every=None):
         """Forward only. Returns the final state, or the states before every ``keep_every`` substeps."""
@@ -595,13 +638,13 @@ class _Rollout:
 
 class _SceneRollout(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x0, mu, lam, active, volume, scene, config):
-        run = _Rollout(scene, x0, active, volume, config)
+    def forward(ctx, x0, mu, lam, active, volume, yield_stress, viscosity, density, scene, config):
+        run = _Rollout(scene, x0, active, volume, yield_stress, viscosity, density, config)
         batch, count = x0.shape[:2]
         identity = torch.eye(3, device=x0.device).expand(batch, count, 3, 3)
         state = ((x0 - run.origin[:, None]).contiguous(), torch.zeros_like(x0), torch.zeros_like(identity).contiguous(), identity.contiguous())
         material = tuple(wp.from_torch(v.contiguous(), dtype=wp.float32) for v in (mu, lam))
-        limit = config.cfl * config.dx / float(wave_speed(mu, lam, config.density).max())
+        limit = config.cfl * config.dx / float(wave_speed(mu, lam, density).max())
         thickness = torch.full((batch, scene.kind.shape[1] // 2), torch.nan, device=x0.device)
         if config.start_in_equilibrium:
             run.balance(state[0], volume, run.update_grasps(0, x0, thickness))
@@ -651,15 +694,19 @@ class _SceneRollout(torch.autograd.Function):
         ctx.states = None
         if not all(torch.isfinite(v).all() for v in (grad_mu, grad_lam, adjoint[0])):
             raise FloatingPointError("Simulator gradient is not finite")
-        return adjoint[0], grad_mu, grad_lam, None, None, None, None
+        return adjoint[0], grad_mu, grad_lam, None, None, None, None, None, None, None
 
 
-def simulate(x0, E_pa, nu, scene: Scene, config: SceneMPMConfig = SceneMPMConfig(), active=None, volume=None):
+def simulate(x0, E_pa, nu, scene: Scene, config: SceneMPMConfig = SceneMPMConfig(), active=None, volume=None, yield_stress_pa=None, viscosity_pa_s=None, density=None):
     """Roll B scenes of N particles forward.
 
     Returns positions (B, T, N, 3) and deformation gradients (B, T, N, 3, 3), both
     differentiable in ``x0``, ``E_pa`` and ``nu``, plus the grasp state per frame.
     ``volume`` (B, N) is the relative volume of each particle, equal by default.
+    ``yield_stress_pa`` (B,) is where the material stops springing back, as in dough; infinite, the default, is elastic.
+    ``viscosity_pa_s`` (B,) resists the flow beyond it, 0 by default.
+    ``density`` (B,) in kg/m3 is ``config.density`` by default.
+    The returned deformation is the elastic part only.
     """
     if x0.ndim != 3 or E_pa.shape != (len(x0),) or nu.shape != (len(x0),):
         raise ValueError("Expected x0 (B, N, 3) with one E and nu per scene")
@@ -669,8 +716,17 @@ def simulate(x0, E_pa, nu, scene: Scene, config: SceneMPMConfig = SceneMPMConfig
     volume = torch.ones(x0.shape[:2], device=x0.device) if volume is None else volume.detach()
     if volume.shape != x0.shape[:2] or not (volume > 0).all():
         raise ValueError("Expected one positive relative volume per particle")
+    yield_stress = torch.full_like(E_pa, torch.inf) if yield_stress_pa is None else yield_stress_pa.detach()
+    if yield_stress.shape != E_pa.shape or not (yield_stress >= 0).all():
+        raise ValueError("Expected one non-negative yield stress per scene")
+    viscosity = torch.zeros_like(E_pa) if viscosity_pa_s is None else viscosity_pa_s.detach()
+    if viscosity.shape != E_pa.shape or not (viscosity >= 0).all():
+        raise ValueError("Expected one non-negative viscosity per scene")
     E_pa, nu = E_pa.float(), nu.float()
     mu = E_pa / (2 * (1 + nu))
     lam = E_pa * nu / ((1 + nu) * (1 - 2 * nu))
-    positions, deformation, grasps, substeps = _SceneRollout.apply(x0.float(), mu, lam, active, volume, scene, config)
+    density = torch.full_like(E_pa, config.density) if density is None else density.detach().float()
+    if density.shape != E_pa.shape or not (density > 0).all():
+        raise ValueError("Expected one positive density per scene")
+    positions, deformation, grasps, substeps = _SceneRollout.apply(x0.float(), mu, lam, active, volume, yield_stress, viscosity, density, scene, config)
     return {"positions": positions, "deformation": deformation, "grasped": grasps, "substeps": substeps}

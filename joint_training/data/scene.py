@@ -15,17 +15,18 @@ import torch
 FACE, SPHERE, GRIP, UNUSED = 0, 1, 2, -1
 SCENE_KEYS = (
     "intervals_s", "gravity", "plane_point", "plane_normal",
-    "center", "half_u", "half_v", "normal", "radius", "kind", "pair_thickness_m", "underside_hidden",
+    "center", "half_u", "half_v", "normal", "radius", "kind", "pair_thickness_m", "underside_depth_m",
 )
 
 
 def make_scene(
     intervals_s: torch.Tensor, gravity, *, plane: tuple | None = None, surfaces: Mapping[str, torch.Tensor] | None = None,
-    underside_hidden: bool = False,
+    underside_depth_m: float = 0.0,
 ) -> dict[str, torch.Tensor]:
     """``plane`` is (point, unit normal) of a fixed support, or None without one.
 
-    ``underside_hidden`` says the object rests on it but was only seen from above.
+    Cameras rarely see the underside. Where the lowest point is less than ``underside_depth_m``
+    above the support, the object is taken to rest on it there.
     """
     intervals_s = torch.as_tensor(intervals_s, dtype=torch.float32)
     point, normal = plane if plane is not None else ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
@@ -39,7 +40,7 @@ def make_scene(
         "gravity": torch.tensor(gravity, dtype=torch.float32),
         "plane_point": torch.tensor(point, dtype=torch.float32),
         "plane_normal": torch.tensor(normal, dtype=torch.float32),
-        "underside_hidden": torch.tensor(bool(underside_hidden)),
+        "underside_depth_m": torch.tensor(float(underside_depth_m)),
         **surfaces,
     }
 
@@ -82,7 +83,7 @@ def validate_scene(scene: Mapping[str, Any], frames: int | None = None) -> None:
         raise ValueError(f"scene has {count} frames, the trajectory has {frames}")
     shapes = {
         "intervals_s": (count - 1,), "gravity": (3,), "plane_point": (3,), "plane_normal": (3,), "radius": (surfaces,),
-        "kind": (surfaces,), "pair_thickness_m": (surfaces // 2,), "underside_hidden": (),
+        "kind": (surfaces,), "pair_thickness_m": (surfaces // 2,), "underside_depth_m": (),
         **{key: (count, surfaces, 3) for key in ("center", "half_u", "half_v", "normal")},
     }
     if "held" in scene:

@@ -246,7 +246,11 @@ def test_a_scene_without_recorded_motion_falls_freely() -> None:
         "rollout": empty_rollout(), "scene": {key: value[None].cuda() for key, value in scene.items()},
         "metric": {"model_to_world": identity, "world_to_model": identity},
     }
-    output = DifferentiableMPM(EMPMSimulatorConfig(max_frames=5, max_particles=count)).cuda()(backend, batch)
+    batch["scene"]["underside_depth_m"] += 0.01  # training runs the whole model in mixed precision
+    batch["scene"]["plane_point"][:, 1] = -1.0
+    batch["scene"]["plane_normal"][:, 1] = 1.0
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        output = DifferentiableMPM(EMPMSimulatorConfig(max_frames=5, max_particles=count)).cuda()(backend, batch)
     fallen = (output["object_points_m"][0, -1] - output["object_points_m"][0, 0]).mean(0)
     assert fallen[1].item() == pytest.approx(-0.5 * 9.8 * 0.08**2, rel=0.05)
     assert "target_object_points_m" not in output

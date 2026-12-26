@@ -1,0 +1,69 @@
+# Material of each object, by dataset and sequence. It replaces the prediction of E, so that
+# an experiment tests the simulator alone. Every object names every value.
+#   E_mpa            Young's modulus. Fitted to the recorded motion of the same clip, not measured.
+#   nu               Poisson's ratio. Not fitted yet: 0.3 for all.
+#   density_kg_m3    Density. Not fitted yet: 2000 for all. E was fitted at this density; change both together.
+#   yield_stress_pa  Stress beyond which it no longer springs back; null when it always does.
+#   viscosity_pa_s   Resistance to that flow; null without a yield stress.
+empm:
+  double_stretch_dough_test:
+    E_mpa: 0.3
+    nu: 0.3
+    density_kg_m3: 2000.0
+    yield_stress_pa: 1000.0
+    viscosity_pa_s: 100000.0
+  double_compress_playdoh_test:
+    E_mpa: 0.3
+    nu: 0.3
+    density_kg_m3: 2000.0
+    yield_stress_pa: 1000.0
+    viscosity_pa_s: 30000.0
+  double_hand_rope_test:
+    E_mpa: 0.3
+    nu: 0.3
+    density_kg_m3: 2000.0
+    yield_stress_pa: null
+    viscosity_pa_s: null
+  double_lift_sloth_test:
+    E_mpa: 0.1
+    nu: 0.3
+    density_kg_m3: 2000.0
+    yield_stress_pa: null
+    viscosity_pa_s: null
+  double_lift_cloth_test:
+    E_mpa: 0.3
+    nu: 0.3
+    density_kg_m3: 2000.0
+    yield_stress_pa: null
+    viscosity_pa_s: null
+deform360:
+  001-rope/episode_4:
+    E_mpa: 2.0
+    nu: 0.3
+    density_kg_m3: 2000.0
+    yield_stress_pa: null
+    viscosity_pa_s: null
+  006-fur/episode_3:
+    E_mpa: 2.0
+    nu: 0.3
+    density_kg_m3: 2000.0
+    yield_stress_pa: null
+    viscosity_pa_s: null
+  042-necktie-cloth/episode_4:
+    E_mpa: 0.2
+    nu: 0.3
+    density_kg_m3: 2000.0
+    yield_stress_pa: null
+    viscosity_pa_s: null
+  103-ice-pack-cloth/episode_9:
+    E_mpa: 0.2
+    nu: 0.3
+    density_kg_m3: 2000.0
+    yield_stress_pa: null
+    viscosity_pa_s: null
+  163-bear/episode_5:
+    E_mpa: 0.2
+    nu: 0.3
+    density_kg_m3: 2000.0
+    yield_stress_pa: null
+    viscosity_pa_s: null

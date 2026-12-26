@@ -92,7 +92,7 @@ def test_a_resting_object_seen_from_above_reaches_its_support() -> None:
     top = torch.cartesian_prod(torch.arange(16) * 0.0025, torch.arange(16) * 0.0025, torch.tensor([0.02]))
     active = torch.ones(2, len(top), dtype=torch.bool)
     scenes = _batch(*(make_scene(torch.ones(1), (0.0, 0.0, -9.8), plane=((0.0, 0.0, 0.0), (0.0, 0.0, 1.0)),
-                                 underside_hidden=hidden) for hidden in (True, False)))
+                                 underside_depth_m=depth) for depth in (0.03, 0.01)))
     extra, mask = fill_particles(torch.stack((top, top)), active, scenes)
     below = extra[0][mask[0]]
     assert below[:, 2].min() == pytest.approx(0.00125, abs=1e-5) and below[:, 2].max() < 0.021

@@ -35,7 +35,7 @@ def test_default_hydra_graph_composes() -> None:
     )
     assert cfg.mpm.config.material_parameterization == "empm_E_nu"
     assert cfg.mpm.config.nu_max == pytest.approx(0.45)
-    assert cfg.mpm.config.dx_m == pytest.approx(0.005)
+    assert cfg.mpm.config.dx_m == pytest.approx(0.01)
     assert cfg.mpm.config.train_with_hold_labels is False
     # Whatever a dataset recorded must reach the simulator through batch["scene"].
     assert not any(word in key for key in cfg.mpm.config for word in ("deform360", "gravity", "frame_dt", "controller"))
@@ -208,3 +208,26 @@ def test_pretraining_ablation_configs_are_distinct() -> None:
     assert full.backend.checkpoint_scope == "full"
     assert backbone.backend.checkpoint_scope == "backbone_pretrained"
     assert full.mpm == backbone.mpm
+
+
+def test_known_materials_reach_the_simulator_by_sequence() -> None:
+    import torch
+    from joint_training.empm_simulator import EMPMSimulatorConfig, KnownEMPMMaterial
+
+    cfg = compose_cfg(config_name="overfit5_known_materials", overrides=["device=cpu"])
+    table = OmegaConf.to_container(cfg.mpm.known_materials, resolve=True)
+    head = KnownEMPMMaterial(EMPMSimulatorConfig(), table)
+    batch = {"dataset_name": ["empm", "deform360"], "sequence_id": ["double_stretch_dough_test", "001-rope/episode_4"],
+             "scene": {"intervals_s": torch.ones(2, 1)}}
+    out = head(batch)
+    torch.testing.assert_close(out["empm_E_mpa"], torch.tensor([0.3, 2.0]))
+    torch.testing.assert_close(out["empm_yield_stress_pa"], torch.tensor([1000.0, torch.inf]))
+    torch.testing.assert_close(out["empm_viscosity_pa_s"], torch.tensor([1e5, 0.0]))
+    torch.testing.assert_close(out["empm_density"], torch.tensor([2000.0, 2000.0]))
+    torch.testing.assert_close(out["empm_nu"], torch.tensor([0.3, 0.3]))
+    del table["empm"]["double_stretch_dough_test"]["nu"]
+    with pytest.raises(ValueError, match="needs exactly"):
+        KnownEMPMMaterial(EMPMSimulatorConfig(), table)
+    batch["sequence_id"][0] = "unknown"
+    with pytest.raises(KeyError, match="No known material"):
+        head(batch)

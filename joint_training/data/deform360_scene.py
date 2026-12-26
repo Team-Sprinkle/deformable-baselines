@@ -13,8 +13,11 @@ from .deform360_grippers import load_deform360_grippers
 from .scene import face_surfaces, make_scene
 
 GRAVITY = (0.0, -9.8, 0.0)
-# Lowest object points sit between -10 and -13 mm in nearly every prepared clip.
-FLOOR_Y_M = -0.012
+# Not recorded, so estimated from thin things lying flat (cords, wristbands, ropes, pipe cleaners):
+# their lowest 1% of points sit between -7 and -10 mm. The cameras, and so the table, never move.
+FLOOR_Y_M = -0.009
+# Cameras miss the underside, so points this close above the table are taken to rest on it.
+UNDERSIDE_DEPTH_M = 0.015
 # Recorded marker distance with nothing between the pads: the median over about 20
 # paper, thread, film and thin-cloth objects among all released episodes.
 CLOSED_OPENING_M = 0.0365
@@ -81,7 +84,7 @@ def deform360_scene(
     thickness = torch.where(grippers["valid_grippers"], gap.amin(0), 0.0)
     scene = make_scene(
         times.diff(), GRAVITY, plane=((0.0, floor_y_m, 0.0), (0.0, 1.0, 0.0)),
-        surfaces=face_surfaces(corners[index], valid, thickness, pad_reach_m),
+        surfaces=face_surfaces(corners[index], valid, thickness, pad_reach_m), underside_depth_m=UNDERSIDE_DEPTH_M,
     )
     if hold_labels is not None:
         with np.load(hold_labels, allow_pickle=False) as data:

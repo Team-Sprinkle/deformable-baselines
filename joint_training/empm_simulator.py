@@ -47,19 +47,20 @@ class EMPMSimulatorConfig:
     particle_source: str = "rollout"
     max_frames: int = 5
     max_particles: int = 4096
-    dx_m: float = 0.005
+    dx_m: float = 0.01
     density: float = 2000.0
     surface_friction: float = 1.0
+    grip_rate: float = 1.0e5
     plane_friction: float = 1.0
     cfl: float = 0.3
     domain_margin_m: float = 0.08
     segment_substeps: int = 32
     fill_spacing_m: float | None = 0.0025
-    thin_fill_spacing_m: float | None = 0.00125
+    thin_fill_spacing_m: float | None = None
     thin_below_m: float = 0.025
     # Let the first frame carry its own weight (equilibrium.py). Off: it helped the spider and
     # cable clips slightly, hurt the rope, and gave no gain over 12 clips at the shared material.
-    start_in_equilibrium: bool = False
+    start_in_equilibrium: bool = True
     # Tactile grasp labels may replace the geometric grasp test, in training mode only.
     train_with_hold_labels: bool = False
     material_parameterization: str = "empm_E_nu"
@@ -86,7 +87,7 @@ class EMPMSimulatorConfig:
 
     def scene_mpm(self) -> SceneMPMConfig:
         return SceneMPMConfig(
-            dx=self.dx_m, density=self.density, surface_friction=self.surface_friction, plane_friction=self.plane_friction,
+            dx=self.dx_m, density=self.density, surface_friction=self.surface_friction, plane_friction=self.plane_friction, grip_rate=self.grip_rate,
             cfl=self.cfl, margin_m=self.domain_margin_m, segment_substeps=self.segment_substeps,
             start_in_equilibrium=self.start_in_equilibrium,
         )
@@ -240,6 +241,44 @@ class SequenceEMPMMaterial(nn.Module):
         }
 
 
+class KnownEMPMMaterial(nn.Module):
+    """Given material of every sequence, to test the simulator apart from the prediction of E.
+
+    ``materials[dataset][sequence]`` names every value in ``VALUES``, so none is assumed silently.
+    A null yield stress means that the material always springs back.
+    """
+
+    VALUES = ("E_mpa", "nu", "density_kg_m3", "yield_stress_pa", "viscosity_pa_s")
+
+    def __init__(self, config: EMPMSimulatorConfig, materials: Mapping[str, Mapping[str, Mapping[str, float | None]]]):
+        super().__init__()
+        self.materials = {(source, name): dict(value) for source, entries in materials.items() for name, value in entries.items()}
+        for key, value in self.materials.items():
+            if set(value) != set(self.VALUES):
+                raise ValueError(f"{key} needs exactly {self.VALUES}, got {tuple(value)}")
+            if value["yield_stress_pa"] is None:
+                if value["viscosity_pa_s"]:
+                    raise ValueError(f"The viscosity of {key} needs a yield stress, which may be 0")
+                value["yield_stress_pa"], value["viscosity_pa_s"] = math.inf, 0.0
+            if not config.E_mpa_min <= value["E_mpa"] <= config.E_mpa_max or not config.nu_min <= value["nu"] <= config.nu_max:
+                raise ValueError(f"E or nu of {key} is outside the material bounds")
+            if value["density_kg_m3"] <= 0 or min(value["yield_stress_pa"], value["viscosity_pa_s"]) < 0:
+                raise ValueError(f"Density of {key} must be positive, yield stress and viscosity not negative")
+
+    def forward(self, batch: Mapping[str, Any]) -> dict[str, torch.Tensor]:
+        keys = list(zip(batch["dataset_name"], batch["sequence_id"], strict=True))
+        if missing := [key for key in keys if key not in self.materials]:
+            raise KeyError(f"No known material for {missing}")
+        device = batch["scene"]["intervals_s"].device
+        e, nu, density, yield_stress, viscosity = torch.tensor(
+            [[self.materials[key][name] for name in self.VALUES] for key in keys], device=device, dtype=torch.float32).unbind(1)
+        return {
+            "empm_E_mpa": e, "empm_nu": nu, "empm_density": density,
+            "empm_yield_stress_pa": yield_stress, "empm_viscosity_pa_s": viscosity,
+            "E_base_mpa": e, "nu_base": nu, "E_delta_mpa": torch.zeros_like(e), "nu_delta": torch.zeros_like(nu),
+        }
+
+
 class EMPMDifferentiableSimulator(nn.Module):
     """Batched EMPM rollouts with gradients to E, nu and the initial particles.
 
@@ -370,6 +409,8 @@ class EMPMDifferentiableSimulator(nn.Module):
         e_pa, nu, bulk_pa, shear_pa = self._decode_material(backend_output, device)
         simulated_metric, deformation, diagnostics = self._rollout(
             initial_metric, point_mask, e_pa, nu, frames, batch, needs_deformation=gaussian_indices is not None,
+            yield_stress=backend_output.get("empm_yield_stress_pa"), viscosity=backend_output.get("empm_viscosity_pa_s"),
+            density=backend_output.get("empm_density"),
         )
         output = {
             "object_points_m": simulated_metric,
@@ -411,7 +452,7 @@ class EMPMDifferentiableSimulator(nn.Module):
                 output["deformed_gaussians"]["valid_mask"] = point_mask
         return output
 
-    def _rollout(self, initial, point_mask, e_pa, nu, frames, batch, *, needs_deformation):
+    def _rollout(self, initial, point_mask, e_pa, nu, frames, batch, *, needs_deformation, yield_stress=None, viscosity=None, density=None):
         """Return positions (B, T, N, 3), deformation (B, T, N, 3, 3) and diagnostics."""
         if batch.get("scene") is None:
             raise KeyError("The simulator needs batch['scene']. Enable include_scene on the dataset.")
@@ -425,14 +466,14 @@ class EMPMDifferentiableSimulator(nn.Module):
         count = initial.shape[1]
         active = torch.ones(initial.shape[:2], dtype=torch.bool, device=initial.device) if point_mask is None else point_mask.bool()
         particles, moving, volume = initial.float(), active, None
-        if self.config.fill_spacing_m is not None:
-            extra, extra_active = fill_particles(
-                particles.detach(), active, values, self.config.fill_spacing_m,
-                self.config.thin_fill_spacing_m, self.config.thin_below_m, self.config.dx_m)
-            particles, moving = torch.cat((particles, extra), 1), torch.cat((active, extra_active), 1)
-            volume = relative_volume(particles.detach(), moving, self.config.fill_spacing_m)
         with torch.autocast(device_type=initial.device.type, enabled=False):
-            result = simulate(particles, e_pa, nu, scene, self.config.scene_mpm(), moving, volume)
+            if self.config.fill_spacing_m is not None:
+                extra, extra_active = fill_particles(
+                    particles.detach(), active, values, self.config.fill_spacing_m,
+                    self.config.thin_fill_spacing_m, self.config.thin_below_m, self.config.dx_m)
+                particles, moving = torch.cat((particles, extra), 1), torch.cat((active, extra_active), 1)
+                volume = relative_volume(particles.detach(), moving, self.config.fill_spacing_m)
+            result = simulate(particles, e_pa, nu, scene, self.config.scene_mpm(), moving, volume, yield_stress, viscosity, density)
         return result["positions"][:, :, :count], result["deformation"][:, :, :count], {
             "substeps_per_frame": result["substeps"].float().mean().to(initial.device),
             "simulated_particles": moving.sum(1).float().mean(),
@@ -508,12 +549,14 @@ class DifferentiableMPM(nn.Module):
         *,
         fixed_nu: float | None = None,
         material_sequences: Sequence[Sequence[str]] | None = None,
+        known_materials: Mapping[str, Mapping[str, Mapping[str, float]]] | None = None,
         gaussian_rollout: bool = True,
     ):
         super().__init__()
         base = config or EMPMSimulatorConfig()
         self.fit_material_directly = material_sequences is not None
-        self.material_head = (
+        self.material_from_batch = self.fit_material_directly or known_materials is not None
+        self.material_head = KnownEMPMMaterial(base, known_materials) if known_materials is not None else (
             SequenceEMPMMaterial(base, material_sequences, fixed_nu)
             if material_sequences is not None else EMPMMaterialHead(base, fixed_nu=fixed_nu)
         )
@@ -526,7 +569,7 @@ class DifferentiableMPM(nn.Module):
     def forward(
         self, backend_output: Mapping[str, Any], batch: Mapping[str, Any]
     ) -> dict[str, torch.Tensor]:
-        material = self.material_head(batch if self.fit_material_directly else backend_output)
+        material = self.material_head(batch if self.material_from_batch else backend_output)
         material_backend = dict(backend_output)
         material_backend.update(material)
         recorded = batch["rollout"]["object_points_m"] is not None

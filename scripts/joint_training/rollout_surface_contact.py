@@ -18,7 +18,7 @@ from joint_training.surface_contact import CUBE, SPHERE, SurfacePatches, pad_pat
 BOX_HALF_WIDTH_M = 0.075
 # The capture box floor. The lowest object points sit between -10 and -13 mm in
 # nearly every prepared clip, whatever the object.
-DEFORM360_FLOOR_Y_M = -0.012
+DEFORM360_FLOOR_Y_M = -0.009
 
 
 def as_points(tracks, radius, shape, bonded, body=None):

@@ -261,3 +261,52 @@ def test_the_grid_reaches_as_far_as_a_scene_can_fall() -> None:
     time = s.intervals_s.sum().item()
     torch.testing.assert_close(fallen[:, 1].mean().item(), -0.5 * 9.8 * time**2, rtol=0.05, atol=0)
     assert fallen[:, 1].std() < 1e-4
+
+
+def test_a_grip_thinner_than_a_cell_carries_a_sheet() -> None:
+    s = gripped(8)
+    s.center[:, :, 0, 2], s.center[:, :, 1, 2] = 0.0113, 0.0133  # no grid node lies between the faces
+    x = block(size=(0.03, 0.02, 0.0025), spacing=0.00125, low=(0.0, 0.0, 0.0111))
+    volume = torch.full((1, len(x)), 0.00125**3, device=CUDA)
+    moved = simulate(x[None], values(1e6), values(0.3), s, CONFIG, volume=volume)["positions"][0, -1] - x
+    held = (x[:, 0] > 0.002) & (x[:, 0] < 0.008)
+    torch.testing.assert_close(moved[held, 1].mean().item(), 0.004, rtol=0.05, atol=0)
+
+
+def test_stress_stops_at_the_yield_stress_and_the_gradient_stays_right() -> None:
+    x = block()
+    s = gripped(8, lift=0.01)
+    s.gravity[:] = 0
+
+    def end(E, limit):
+        return simulate(x[None], E, values(0.3), s, FIXED, yield_stress_pa=values(limit))
+
+    def stress(out):
+        """Von Mises stress of every particle."""
+        f = out["deformation"][0, -1].double()
+        u, sigma, _ = torch.linalg.svd(f)
+        tau = 2 * 5e4 / 2.6 * (sigma**2 - sigma)
+        return ((tau - tau.mean(-1, keepdim=True)).norm(dim=-1) * 1.5**0.5)
+
+    elastic, plastic = stress(end(values(5e4), torch.inf)), stress(end(values(5e4), 100.0))
+    assert elastic.quantile(0.9) > 200.0
+    assert plastic.max() < 110.0
+    torch.testing.assert_close(end(values(5e4), 1e9)["positions"], end(values(5e4), torch.inf)["positions"], rtol=0, atol=1e-6)
+    E = values(5e4).requires_grad_()
+    loss = lambda e: ((end(e, 100.0)["positions"][0, -1] - x)[:, 1] * x[:, 0]).double().mean() * 1e6
+    loss(E).backward()
+    with torch.no_grad():
+        numeric = [float((loss(values(5e4 + h)) - loss(values(5e4 - h))) / (2 * h)) for h in (250.0, 1000.0)]
+    torch.testing.assert_close(E.grad[0].item(), numeric[1], rtol=0.1, atol=0)
+
+
+def test_each_scene_has_its_own_density() -> None:
+    x = block()[None].expand(2, -1, -1)
+    out = simulate(x, values(5e4, 1e5), values(0.3, 0.3), scene_pair(), FIXED, density=values(1000.0, 2000.0))["positions"]
+    torch.testing.assert_close(out[0], out[1], rtol=0, atol=2e-5)  # only E / density matters to an elastic object
+    other = simulate(x, values(5e4, 5e4), values(0.3, 0.3), scene_pair(), FIXED, density=values(1000.0, 2000.0))["positions"]
+    assert (other[0] - other[1]).norm(dim=-1).max() > 1e-4
+
+
+def scene_pair():
+    return gripped(8, batch=2)

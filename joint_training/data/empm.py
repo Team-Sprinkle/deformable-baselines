@@ -190,7 +190,7 @@ def empm_scene(rollout: dict[str, Any], hand_count: int) -> dict[str, torch.Tens
     return make_scene(
         rollout["timestamps_s"].diff(), (0.0, 0.0, -9.8), plane=((0.0, 0.0, 0.0), (0.0, 0.0, 1.0)),
         surfaces=grip_surfaces(held, GRIP_RADIUS_M),
-        underside_hidden=bool(points[:, 2].quantile(0.02) < RESTING_BELOW_M),
+        underside_depth_m=1.0 if points[:, 2].quantile(0.02) < RESTING_BELOW_M else 0.0,
     )
 
 

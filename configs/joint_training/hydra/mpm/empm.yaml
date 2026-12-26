@@ -7,18 +7,21 @@ config:
   # One physical setting for every dataset (metres, seconds, pascals). What a
   # dataset recorded, such as gravity, time, table and contact surfaces, comes
   # with each sample as batch["scene"].
-  dx_m: 0.005
+  # 5 mm tears stretched dough, 15 mm loses thin cloth from the hands.
+  dx_m: 0.01
   density: 2000.0
   surface_friction: 1.0
+  # Hands known only as points (EMPM). Below 70000 cloth slips out; above, dough follows the hand too closely.
+  grip_rate: 100000.0
   plane_friction: 1.0
   cfl: 0.3
   domain_margin_m: 0.08
   segment_substeps: 32
   fill_spacing_m: 0.0025
   # Parts thinner than thin_below_m get closer particles. Their volume shrinks to match.
-  thin_fill_spacing_m: 0.00125
+  thin_fill_spacing_m: null
   thin_below_m: 0.025
-  start_in_equilibrium: false
+  start_in_equilibrium: true
   train_with_hold_labels: false
   material_parameterization: empm_E_nu
   E_mpa_bias: 0.2
