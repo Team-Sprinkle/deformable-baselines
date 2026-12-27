@@ -82,8 +82,7 @@ class EMPMSimulatorConfig:
 
     def scene_mpm(self) -> SceneMPMConfig:
         return SceneMPMConfig(
-            dx=self.dx_m, density=self.density, particle_volume_m3=(self.fill_spacing_m or 0.0025) ** 3,
-            cfl=self.cfl, margin_m=self.domain_margin_m, segment_substeps=self.segment_substeps,
+            dx=self.dx_m, density=self.density, cfl=self.cfl, margin_m=self.domain_margin_m, segment_substeps=self.segment_substeps,
             start_in_equilibrium=self.start_in_equilibrium,
         )
 
@@ -460,7 +459,7 @@ class EMPMDifferentiableSimulator(nn.Module):
         """
         if batch.get("scene") is None:
             raise KeyError("The simulator needs batch['scene']. Enable include_scene on the dataset.")
-        values = {key: value[:, :frames] if key in {"body_rotation", "body_position", "force_n"}
+        values = {key: value[:, :frames] if key in {"body_rotation", "body_position"}
                   else value[:, :frames - 1] if key == "intervals_s" else value
                   for key, value in batch["scene"].items()}
         if table_friction is not None:

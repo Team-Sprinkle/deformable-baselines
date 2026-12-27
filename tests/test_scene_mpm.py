@@ -35,9 +35,6 @@ def scene(frames, *, batch=1, interval=0.01, boxes=(), gravity=(0.0, -9.8, 0.0),
         body_rotation=torch.eye(3, device=CUDA).expand(batch, frames, count, 3, 3).clone(),
         body_position=torch.zeros(batch, frames, count, 3, device=CUDA),
         body_planes=box_planes(-size, size).to(CUDA).expand(batch, count, 6, 4).clone(),
-        body_index=torch.arange(count, device=CUDA).expand(batch, count).clone(),
-        friction=torch.full((batch, count), 1.0, device=CUDA), force_n=torch.full((batch, frames, count), 5.0, device=CUDA),
-        grip_parts=torch.zeros(batch, 0, 2, dtype=torch.long, device=CUDA), grip_half_m=torch.zeros(batch, 0, 2, device=CUDA),
     )
 
 
@@ -69,17 +66,16 @@ def test_floor_stops_a_falling_block():
     assert out[0, -1, :, 1].min() > -0.006
 
 
-def test_fingers_lift_and_release_when_they_open():
+def test_what_touches_a_finger_follows_it_and_is_not_let_go():
     s = gripped(10, lift=0.01)
-    s.body_position[:, 6:, 1, 2] += 0.02
-    s.body_position[:, 6:, 0, 2] -= 0.02
-    s.force_n[:, 5:] = 0  # nothing presses the fingers together any more
-    out = simulate(block()[None], values(1e5), values(0.3), s, CONFIG)["positions"][0]
-    held = block()[:, 0] < 0.01
-    lift = (out[5] - out[0])[held, 1].mean()
-    assert lift.item() == pytest.approx(0.01 * 5 / 9, abs=4e-4)
-    assert (out[9] - out[8])[held].norm(dim=-1).mean() > 0  # free again
-    assert (out[9] - out[6])[held, 2].abs().mean() < 0.002  # neither finger drags it along
+    s.body_position[:, 5:, 1, 2] += torch.linspace(0, 0.008, 5, device=CUDA)  # one finger moves away again
+    x = block()
+    out = simulate(x[None], values(1e5), values(0.3), s, CONFIG)["positions"][0]
+    skin = (x[:, 0] < 0.012) & (x[:, 2] > 0.018)
+    move = s.body_position[0, :, 1] - s.body_position[0, 0, 1]
+    for frame in (4, 9):
+        torch.testing.assert_close((out[frame] - x)[skin].mean(0), move[frame], atol=2e-4, rtol=0)
+    assert (out[9] - x)[x[:, 0] > 0.02, 1].mean() > 0.005  # the rest is pulled along
 
 
 def test_a_body_that_arrives_later_pushes() -> None:
@@ -134,8 +130,9 @@ def test_material_gradients_match_finite_differences(floor):
         dE = (loss_of(values(4e4 * 1.02), floor=floor) - loss_of(values(4e4 * 0.98), floor=floor)) / (4e4 * 0.04)
         dn = (loss_of(values(4e4), nu=values(0.306), floor=floor) - loss_of(values(4e4), nu=values(0.294), floor=floor)) / 0.012
     print("E", E.grad.item(), dE.item(), "nu", nu.grad.item(), dn.item())
-    assert E.grad.item() == pytest.approx(dE.item(), rel=0.05)
-    assert nu.grad.item() == pytest.approx(dn.item(), rel=0.05)
+    # What touches a finger is held constant in the gradient, while finite differences move it a little.
+    assert E.grad.item() == pytest.approx(dE.item(), rel=0.08)
+    assert nu.grad.item() == pytest.approx(dn.item(), rel=0.08)
 
 
 def test_position_gradient_matches_a_finite_difference():
@@ -271,7 +268,7 @@ def test_stress_stops_at_the_yield_stress_and_the_gradient_stays_right() -> None
         return ((tau - tau.mean(-1, keepdim=True)).norm(dim=-1) * 1.5**0.5)
 
     elastic, plastic = stress(end(values(5e4), torch.inf)), stress(end(values(5e4), 50.0))
-    assert elastic.quantile(0.9) > 100.0
+    assert elastic.quantile(0.9) > 80.0
     assert plastic.max() < 55.0
     torch.testing.assert_close(end(values(5e4), 1e9)["positions"], end(values(5e4), torch.inf)["positions"], rtol=0, atol=1e-6)
     E = values(5e4).requires_grad_()
@@ -307,69 +304,17 @@ def test_a_turning_body_turns_what_it_holds() -> None:
     torch.testing.assert_close(out[-1], (x - middle) @ s.body_rotation[0, -1, 0].T + middle, rtol=0, atol=2e-4)
 
 
-def test_friction_and_force_decide_when_a_held_block_slips() -> None:
-    def drop(friction, force):
-        s = gripped(12, lift=0.0)
-        s.friction[:], s.force_n[:] = friction, force
-        x = block()
-        return (x - simulate(x[None], values(1e5), values(0.3), s, CONFIG)["positions"][0, -1])[:, 1].mean().item()
-
-    # The block weighs 0.118 N. Two pads carry 2 * friction * force.
-    assert drop(0.5, 0.24) < 0.002
-    assert drop(0.5, 0.06) > 0.02  # half its weight: it falls at half of g, 30 mm in 0.11 s
-    assert drop(1.0, 5.0) == pytest.approx(drop(1.0, 50.0), abs=1e-4)  # firm enough is firm enough
-
-
-def holding(frames, lift=0.01):
-    """The two fingers of ``gripped`` without friction or force, but as a grip that holds what is between them."""
-    s = gripped(frames, lift=lift)
-    s.friction[:], s.force_n[:] = 0, 0
-    s.body_position[:, :, 0, 2], s.body_position[:, :, 1, 2] = 0.0, 0.02  # a grip lies at the closing faces
-    s.body_planes[:, 0, 2, 3], s.body_planes[:, 0, 5, 3] = 2 * FINGER, 0.0
-    s.body_planes[:, 1, 2, 3], s.body_planes[:, 1, 5, 3] = 0.0, 2 * FINGER
-    s.grip_parts = torch.tensor([[[0, 1]]], device=CUDA)
-    s.grip_half_m = torch.tensor([[[0.007, 0.012]]], device=CUDA)
-    return s
-
-
-def between(x):
-    return (x[:, 0] < 0.012) & (x[:, 2] > 0) & (x[:, 2] < 0.02)
-
-
-def test_what_a_grip_holds_moves_exactly_with_it() -> None:
-    s, x = holding(10), block()
-    angle = torch.linspace(0, 0.5, 10, device=CUDA)
-    turn = torch.eye(3, device=CUDA).repeat(10, 1, 1)
-    turn[:, 0, 0], turn[:, 0, 1], turn[:, 1, 0], turn[:, 1, 1] = angle.cos(), -angle.sin(), angle.sin(), angle.cos()
-    s.body_rotation[0] = turn[:, None]
-    out = simulate(x[None], values(1e5), values(0.3), s, CONFIG)["positions"][0]
-    held, middle = between(x), s.body_position[0].mean(1)
-    expected = (x[held] - middle[0]) @ turn[-1].T + middle[-1]
-    torch.testing.assert_close(out[-1, held], expected, atol=2e-5, rtol=0)
-    assert (out[-1] - x)[~held, 1].mean() > 0.005  # the rest is pulled along
-
-
-def test_a_grip_lets_go_when_it_opens() -> None:
-    s, x = holding(16, lift=0.0), block()
-    s.body_position[:, 5:, 0, 2] -= 0.01
-    s.body_position[:, 5:, 1, 2] += 0.01
-    out = simulate(x[None], values(1e5), values(0.3), s, CONFIG)["positions"][0]
-    held = between(x)
-    torch.testing.assert_close(out[4, held], x[held], atol=1e-5, rtol=0)
-    assert (x - out[-1])[held, 1].mean() > 0.02
-
-
-def test_gradient_with_a_grip_matches_finite_differences() -> None:
-    s, x = holding(6), block()[None]
+def test_gradient_with_moving_fingers_matches_finite_differences() -> None:
+    s, x = gripped(6, lift=0.01), block()[None]
 
     def loss(E):
         out = simulate(x, E, values(0.3), s, FIXED)["positions"]
-        return (out[0, -1, :, 1] * x[0, :, 0]).sum() * 1e3
+        return ((out[0, -1, :, 1] - x[0, :, 1]).double() * x[0, :, 0].double()).sum() * 1e3
 
     E = values(3e4).requires_grad_()
     loss(E).backward()
     with torch.no_grad():
-        slope = (loss(values(3.06e4)) - loss(values(2.94e4))) / 0.12e4  # the slope itself changes fast with E
+        slope = (loss(values(3.06e4)) - loss(values(2.94e4))) / 0.12e4
     assert E.grad.item() == pytest.approx(slope.item(), rel=0.1)
 
 

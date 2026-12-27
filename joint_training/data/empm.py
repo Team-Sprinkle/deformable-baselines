@@ -31,10 +31,7 @@ class EMPMSceneConfig:
     """How the recording touches the objects. Nothing here may depend on the clip or the object."""
 
     gravity: tuple[float, float, float] = (0.0, 0.0, -9.8)
-    # Friction with the object. Neither was measured.
-    table_friction: float = 1.0
-    hand_friction: float = 1.0
-    hand_force_n: float = 10.0  # not recorded
+    table_friction: float = 1.0  # with the object, not measured
     # A hand is made of pieces this wide, since a whole hand is not convex, and this thick behind the skin
     # that the cameras see: about a finger.
     hand_piece_m: float = 0.03
@@ -269,11 +266,11 @@ def empm_scene(
     hands = separate_hands(seen)
     owner = torch.stack([torch.cdist(tracks[0], hand).amin(1) for hand in hands]).argmin(0)
     directions = outward_directions()
-    rotations, positions, planes, index = [], [], [], []
+    rotations, positions, planes = [], [], []
     for piece in hand_pieces(seen, views, config, hidden):
         middle = piece.mean(0, keepdim=True)
-        index.append(torch.stack([torch.cdist(middle, hand).min() for hand in hands]).argmin())
-        own = owner == index[-1]
+        hand = torch.stack([torch.cdist(middle, hand).min() for hand in hands]).argmin()
+        own = owner == hand
         near = torch.exp(-(torch.cdist(middle, tracks[0, own])[0] / 0.05) ** 2) + 1e-4  # fingers move by themselves
         turn, position, origin = rigid_motion(tracks[:, own], near)
         rotations.append(turn)
@@ -281,8 +278,7 @@ def empm_scene(
         planes.append(torch.cat((directions, ((piece - origin) @ directions.T).quantile(0.98, 0)[:, None]), 1))
     return make_scene(
         rollout["timestamps_s"].diff(), config.gravity, plane=((0.0, 0.0, table), (0.0, 0.0, 1.0)),
-        bodies=make_bodies(torch.stack(rotations, 1), torch.stack(positions, 1), torch.stack(planes), config.hand_friction, config.hand_force_n,
-                           index=torch.stack(index)),
+        bodies=make_bodies(torch.stack(rotations, 1), torch.stack(positions, 1), torch.stack(planes)),
         underside_hidden=True, plane_friction=config.table_friction,
     )
 

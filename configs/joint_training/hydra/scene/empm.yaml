@@ -2,8 +2,6 @@
 # joint_training/data/empm.py says where each value comes from.
 gravity: [0.0, 0.0, -9.8]
 table_friction: 1.0
-hand_friction: 1.0
-hand_force_n: 10.0
 hand_piece_m: 0.03
 hand_thickness_m: 0.018
 # Finger ends and palms that no camera sees in the first frame, in metres, marked by a person.

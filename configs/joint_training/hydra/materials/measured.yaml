@@ -13,6 +13,8 @@
 # kept bend out of 0, 0.5, 1, chosen by the tracking error over the first half of each clip alone. 9 of 21 ended
 # at the lowest or highest E, for 16 the kept bend changes that error by at most 1 mm, and cloth is still filled
 # too thick, which a lower E makes up for: the values reproduce the motion and are not material constants.
+# They were chosen while grippers held only what lay between their pads, before everything that touches a
+# gripper or hand moved with it, and have not been chosen again since.
 empm:
   double_stretch_dough_test: {E_mpa: 0.05, nu: 0.3, density_kg_m3: 1100.0, yield_stress_pa: 165.0, viscosity_pa_s: 16500.0, table_friction: 1.0, kept_bend: 1.0}
   double_compress_playdoh_test: {E_mpa: 0.02, nu: 0.3, density_kg_m3: 1300.0, yield_stress_pa: 2000.0, viscosity_pa_s: 60000.0, table_friction: 1.0, kept_bend: 1.0}

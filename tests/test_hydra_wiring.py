@@ -244,4 +244,4 @@ def test_each_dataset_brings_its_own_contact_values() -> None:
     for name, config in (("deform360", Deform360SceneConfig), ("empm", EMPMSceneConfig)):
         assert set(cfg.datasets[name].scene) == {field.name for field in fields(config)}
     assert Deform360SceneConfig(**cfg.datasets.deform360.scene).table_friction == 0.4
-    assert EMPMSceneConfig(**cfg.datasets.empm.scene).hand_force_n == EMPMSceneConfig().hand_force_n
+    assert EMPMSceneConfig(**cfg.datasets.empm.scene).hand_piece_m == EMPMSceneConfig().hand_piece_m

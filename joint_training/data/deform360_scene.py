@@ -34,10 +34,7 @@ class Deform360SceneConfig:
     depth_noise_m: float = 0.003
     # Everyday objects lying on a table before they are moved: ropes in curves, cloths in wrinkles.
     starts_bent: bool = True
-    # Friction with the object. Neither was measured. That of the gripper matters only where it pushes: what
-    # it holds moves with it.
-    table_friction: float = 1.0
-    gripper_friction: float = 1.0
+    table_friction: float = 1.0  # with the object, not measured
 
 
 def recorded_times_s(episode: Path, frames: int) -> torch.Tensor:
@@ -132,12 +129,9 @@ def deform360_scene(
     planes = finger_planes(half_u[0].norm(dim=-1), half_v[0].norm(dim=-1), facing)
     planes[~valid.repeat_interleave(2)] = torch.tensor(UNUSED_PLANE)
     rotation[:, ~valid.repeat_interleave(2)] = torch.eye(3)
-    pairs = torch.arange(face.shape[1]).view(-1, 2).masked_fill(~valid[:, None], -1)
-    half_size = torch.stack((half_u[0, ::2].norm(dim=-1), half_v[0, ::2].norm(dim=-1)), -1)
     scene = make_scene(
         times.diff(), config.gravity, plane=((0.0, config.floor_y_m, 0.0), (0.0, 1.0, 0.0)),
-        bodies=make_bodies(
-            rotation, face, planes, config.gripper_friction, 0.0, grips=(pairs, half_size)),
+        bodies=make_bodies(rotation, face, planes),
         underside_hidden=True, plane_friction=config.table_friction,
         starts_bent=config.starts_bent,
     )

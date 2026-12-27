@@ -6,4 +6,3 @@ closed_opening_m: 0.0365
 depth_noise_m: 0.003
 starts_bent: true
 table_friction: 1.0
-gripper_friction: 1.0

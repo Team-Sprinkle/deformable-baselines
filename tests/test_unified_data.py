@@ -612,7 +612,7 @@ def test_hidden_places_become_parts_of_the_nearest_hand() -> None:
     assert scene["plane_point"][2] == pytest.approx(0.01, abs=5e-4)  # as the cameras saw it
     rise = scene["body_position"][2, :, 2] - scene["body_position"][0, :, 2]
     assert rise[-1] == pytest.approx(0.1, abs=1e-3)
-    assert len(rise) == 1 + len(empm_scene(rollout, seen, view, table)["friction"])
+    assert len(rise) == 1 + len(empm_scene(rollout, seen, view, table)["body_planes"])
     assert set((rise * 10).round().tolist()) == {0.0, 1.0}
 
 
