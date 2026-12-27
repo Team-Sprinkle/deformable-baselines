@@ -86,6 +86,8 @@ proportionally smaller particles in parts thinner than `thin_below_m`, and
 straight or flat shape. Camera noise is removed by the dataset itself. `scene_mpm.py` holds the
 solver and its gradients.
 
+[CHANGES_FROM_EMPM.md](CHANGES_FROM_EMPM.md) lists what differs from EMPM, why, and what is still open.
+
 `mpm=empm_native` keeps the released EMPM solver, its scaled coordinates and its
 contact boxes for comparison (`empm_native_simulator.py`). It requires batch
 size 1 on `cuda:0`. On a 12-frame check its gradient with respect to `E` was

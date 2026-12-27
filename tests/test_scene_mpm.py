@@ -1,3 +1,4 @@
+from dataclasses import replace
 import pytest
 import torch
 
@@ -352,3 +353,14 @@ def test_a_body_pulls_no_harder_than_the_material_bears() -> None:
     expected = 0.5 * 0.57735 * 200.0 / (1000.0 * 0.02) * 0.08**2  # 18 mm
     assert 0.6 * expected < moved(200.0) < 1.7 * expected  # a cell is a quarter of the height
     assert moved(50.0) < 0.5 * moved(200.0)
+
+
+def test_captured_substeps_give_the_same_motion(monkeypatch) -> None:
+    import joint_training.scene_mpm as module
+
+    x, s = block((0.04, 0.02, 0.02)), gripped(8)
+    config = replace(FIXED, substeps_per_frame=41)  # captured ones and a rest
+    run = lambda: simulate(x[None], values(1e5), values(0.3), s, config)["positions"]
+    captured = run()
+    monkeypatch.setattr(module, "GRAPH_SUBSTEPS", 10**6)
+    torch.testing.assert_close(captured, run(), atol=2e-5, rtol=0)

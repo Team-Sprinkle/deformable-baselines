@@ -1,0 +1,65 @@
+# What our simulator changes from EMPM
+
+Compared with the released code (`empm/`) and the paper ([arXiv 2601.17251](https://arxiv.org/abs/2601.17251)).
+Every change is one rule for all datasets and objects, except what the last section lists. "In the paper: no" means that the paper does not mention it.
+
+| # | Change | Where | In the paper | In the released code | Novelty |
+|---|---|---|---|---|---|
+| [1](#1-a-hand-pulls-no-harder-than-the-material-bears) | A hand pulls no harder than the material bears | `scene_mpm.py`: `pulled`, `mark_touched` | no | no, nodes take the hand's velocity | candidate |
+| [2](#2-a-solid-resists-more-the-more-it-is-crushed) | A solid resists more the more it is crushed | tried, **not in the code** | no | no, `lam * J * (J - 1)` | none, textbook idea |
+| [3](#3-material-hidden-by-a-hand-or-gripper) | Material hidden by a hand or gripper is restored | `particle_fill.py`: `restore_hidden_volume` | no | not checked | candidate |
+| [4](#4-natural-shape-of-ropes-and-cloths) | Ropes and cloths first seen bent get their natural shape | `rest_shape.py` | no, starts from the first frame | not checked | candidate |
+| [5](#5-underside-and-inside) | Underside and inside are filled | `particle_fill.py`: `hidden_underside`, `_Voxels` | only "densification" | not checked | unlikely |
+| [6](#6-engineering) | Batches, real units, gradients in segments, recorded GPU commands | `scene_mpm.py` | no | no | none, engineering |
+
+**Candidate** means only that EMPM does not have it. Related work beyond EMPM has not been searched, so none of
+these may be called new yet.
+
+## 1. A hand pulls no harder than the material bears
+
+What touches a body moves with it. The pull is limited by the yield stress and the viscous resistance of the
+material, in the share of the grid node that touches the body. Cloth and rope never yield and follow entirely;
+dough shears next to the skin and stretches between the hands. No case distinguishes them.
+
+Second-half error on the EMPM dough: 57.0 mm, torn, to 34.2 mm, whole. Elastic objects unchanged.
+
+## 2. A solid resists more the more it is crushed
+
+Fixed-corotated elasticity resists less and less below half the volume, so a particle can be crushed to nothing.
+The trial added `(J - 1)^3 / J` to the pressure for J < 1. That leaves stretch and small strains the same. Laws that
+resist collapse without bound, such as neo-Hookean ones, are standard; this is for stability only.
+
+**Not in the code: it failed.** Tried with the floor of J in the denominator at 0.05 and at 0.2:
+
+- **The EMPM pita blows up in both cases: 14.1 to 331.6 and 330.4 mm.** The cause is not known.
+- The climbing rope still blows up with twice the time step or with 5 mm particle spacing.
+- With 0.05, the 21 Deform360 clips and the other five EMPM clips change by at most 0.1 mm. Not run with 0.2.
+
+## 3. Material hidden by a hand or gripper
+
+What a hand or gripper holds is hidden from the cameras, so the object was thin and tore where it is pulled.
+Within 1 cm of a body the material is raised to the object's typical amount.
+
+Silk rope 29.7 to 24.6 mm; mean over 21 Deform360 clips 19.52 to 19.26 mm. Three clips get 0.3 to 0.6 mm worse.
+
+## 4. Natural shape of ropes and cloths
+
+A rope that lies in a curve is a straight rope held by friction. Thin parts are taken as bent from straight or
+flat, by the shape around each point only. `kept_bend` is the share of the first bend that is permanent.
+
+## 5. Underside and inside
+
+Cameras above the table miss the underside. It is mirrored about the height of the outline and never reaches
+below the table. Enclosed space is filled.
+
+## 6. Engineering
+
+Batches in metres and seconds, gradients by replaying segments, and substeps recorded once and sent to the GPU
+together. The last one and a faster natural-shape search take the doll from 53 to 15 s with the same result.
+EMPM clips did not get faster.
+
+## Does not generalize yet
+
+- Fingers that no camera sees are **marked by hand** in five of the six EMPM clips (`hidden_hand` in
+  `configs/joint_training/hydra/scene/empm.yaml`). A new recording would need new marks.
+- E, friction and `kept_bend` are chosen per clip (`materials/measured.yaml`). Only E is to be predicted by PhysGM.

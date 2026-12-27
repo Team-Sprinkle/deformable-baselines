@@ -77,6 +77,7 @@ class SceneMPMConfig:
             raise ValueError("A segment needs at least one substep")
 
 
+GRAPH_SUBSTEPS = 16  # substeps sent to the GPU at once; even, so that they end in the state they started from
 TOUCH_M = 0.0005  # what lies this near to the surface of a body, or inside it, touches it
 SHEAR = 0.57735  # shear stress at which a material flows, over its yield stress when pulled
 ELASTIC = 1.0e20  # a yield stress no material reaches
@@ -244,8 +245,13 @@ def body_velocity(s: Bodies, b: int, q: int, at: wp.vec3, t: float):
 
 
 @wp.kernel
+def tick(clock: wp.array(dtype=int), substeps: int):
+    clock[0] = clock[0] + substeps
+
+
+@wp.kernel
 def mark_touched(
-    x: wp.array2d(dtype=wp.vec3), active: wp.array2d(dtype=int), s: Bodies, step: wp.array(dtype=float), substep: int, dx: float,
+    x: wp.array2d(dtype=wp.vec3), active: wp.array2d(dtype=int), s: Bodies, step: wp.array(dtype=float), substep: int, clock: wp.array(dtype=int), dx: float,
     volume: wp.array2d(dtype=float), density: wp.array(dtype=float),
     touched: wp.array4d(dtype=float),
 ):
@@ -254,7 +260,7 @@ def mark_touched(
     if active[b, p] == 0:
         return
     for q in range(s.count):
-        if distance_to(s, b, q, x[b, p], float(substep) * step[b]) < TOUCH_M:
+        if distance_to(s, b, q, x[b, p], float(clock[0] + substep) * step[b]) < TOUCH_M:
             base = base_node(x[b, p], 1.0 / dx)
             w = spline(x[b, p] / dx - wp.vec3(float(base[0]), float(base[1]), float(base[2])))
             for i in range(3):
@@ -319,7 +325,7 @@ def pulled(free: wp.vec3, body: wp.vec3, n: wp.vec3, mass: float, share: float, 
 def update_grid(
     momentum: wp.array4d(dtype=wp.vec3), mass: wp.array4d(dtype=float),
     gravity: wp.array(dtype=wp.vec3), plane_point: wp.array(dtype=wp.vec3), plane_normal: wp.array(dtype=wp.vec3),
-    s: Bodies, step: wp.array(dtype=float), substep: int, dx: float, density: wp.array(dtype=float),
+    s: Bodies, step: wp.array(dtype=float), substep: int, clock: wp.array(dtype=int), dx: float, density: wp.array(dtype=float),
     plane_friction: wp.array(dtype=float), touched: wp.array4d(dtype=float),
     yield_stress: wp.array(dtype=float), viscosity: wp.array(dtype=float), particle_volume: float,
     velocity: wp.array4d(dtype=wp.vec3),
@@ -331,7 +337,7 @@ def update_grid(
     node = wp.vec3(float(i), float(j), float(k)) * dx
     free = momentum[b, i, j, k] / m + step[b] * gravity[b]
     if touched[b, i, j, k] > 0.0:
-        now = float(substep) * step[b]
+        now = float(clock[0] + substep) * step[b]
         q = nearest_part(s, b, node, now)
         velocity[b, i, j, k] = pulled(
             free, body_velocity(s, b, q, node, now), normal_of(s, b, q, node, now), m * particle_volume, touched[b, i, j, k] / m,
@@ -456,6 +462,8 @@ class _Rollout:
         self.plane_point, self.plane_normal = vec(scene.plane_point - self.origin), vec(scene.plane_normal)
         self.scratch = None
         self.taped = None
+        self.clock = wp.zeros(1, dtype=wp.int32, device=self.device)  # substeps of this frame that captured graphs have done
+        self.graphs = {}
 
     def _fall(self, x0: torch.Tensor, active: torch.Tensor) -> torch.Tensor:
         """How far each scene (B, 3) can fall: to its plane, or freely for the whole clip."""
@@ -519,14 +527,43 @@ class _Rollout:
         c, momentum, mass, velocity, touched = self.config, *grids
         if bodies.count:
             wp.launch(mark_touched, dim=(self.batch, self.count), device=self.device, record_tape=False,
-                      inputs=[before.x, self.active, bodies, step, substep, c.dx, self.volume, self.density], outputs=[touched])
+                      inputs=[before.x, self.active, bodies, step, substep, self.clock, c.dx, self.volume, self.density], outputs=[touched])
         wp.launch(particles_to_grid, dim=(self.batch, self.count), device=self.device, inputs=[
             before.x, before.v, before.C, before.F, self.active, self.volume, self.initial, *material, step, self.density, c.dx], outputs=[momentum, mass])
         wp.launch(update_grid, dim=(self.batch, *self.shape), device=self.device, inputs=[
-            momentum, mass, self.gravity, self.plane_point, self.plane_normal, bodies, step, substep, c.dx, self.density,
+            momentum, mass, self.gravity, self.plane_point, self.plane_normal, bodies, step, substep, self.clock, c.dx, self.density,
             self.plane_friction, touched, self.yield_stress, self.viscosity, c.particle_volume_m3], outputs=[velocity])
         wp.launch(grid_to_particles, dim=(self.batch, self.count), device=self.device, inputs=[
             before.x, before.F, self.active, velocity, step, material[0], self.yield_stress, self.viscosity, c.dx, self.upper], outputs=[after.x, after.v, after.C, after.F])
+
+    def _captured(self, material, step, bodies):
+        """The commands of ``GRAPH_SUBSTEPS`` substeps, recorded once for each number of bodies.
+
+        A recording keeps its scalars and its arrays. What changes between frames is therefore copied into the
+        arrays that it was made with, and the time within the frame is counted on the GPU.
+        """
+        names = ("position", "rotation", "linear", "angular", "planes")
+        if bodies.count not in self.graphs:
+            own, own_step = Bodies(), wp.clone(step)
+            own.count = bodies.count
+            for name in names:
+                setattr(own, name, wp.clone(getattr(bodies, name)))
+            wp.load_module(__name__, device=self.device)
+            now, following, grids = self.scratch
+            with wp.ScopedCapture(device=self.device, force_module_load=False) as capture:
+                for index in range(GRAPH_SUBSTEPS):
+                    for grid in grids:
+                        grid.zero_()
+                    self.step(now, following, grids, material, own_step, own, index)
+                    now, following = following, now
+                wp.launch(tick, dim=1, inputs=[self.clock, GRAPH_SUBSTEPS], device=self.device, record_tape=False)
+            self.graphs[bodies.count] = capture.graph, own, own_step, material
+        graph, own, own_step, _ = self.graphs[bodies.count]
+        wp.copy(own_step, step)
+        if bodies.count:
+            for name in names:
+                wp.copy(getattr(own, name), getattr(bodies, name))
+        return graph
 
     def advance(self, values, material, step, bodies, start, stop, keep_every=None):
         """Forward only. Returns the final state, or the states before every ``keep_every`` substeps."""
@@ -535,6 +572,13 @@ class _Rollout:
         now, following, grids = self.scratch
         now.load(values)
         kept = []
+        if not keep_every and start == 0 and stop >= GRAPH_SUBSTEPS and wp.get_device(self.device).is_cuda:
+            graph = self._captured(material, step, bodies)
+            self.clock.zero_()
+            for _ in range(stop // GRAPH_SUBSTEPS):
+                wp.capture_launch(graph)
+            self.clock.zero_()
+            start = stop - stop % GRAPH_SUBSTEPS
         for substep in range(start, stop):
             if keep_every and (substep - start) % keep_every == 0:
                 kept.append((substep, now.read()))
@@ -592,7 +636,7 @@ class _SceneRollout(torch.autograd.Function):
             state = run.advance(state, material, step, run.bodies(frame, state[0]), 0, steps)
             states.append(state)
             substeps.append(steps)
-        run.scratch = None
+        run.scratch, run.graphs = None, {}
         ctx.run, ctx.states, ctx.substeps = run, states, substeps
         ctx.save_for_backward(mu, lam)
         ctx.set_materialize_grads(False)

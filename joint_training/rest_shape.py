@@ -17,10 +17,17 @@ NARROW = 0.25  # spread over reach up to which a cord counts as narrow: 30 mm ac
 LIMIT = 0.4  # a bend stretches or squeezes no point more than this
 
 
+def _groups(cloud, size: int = 512):
+    """Indices of points that lie together, so that few others are near any point of a group."""
+    _, place = torch.unique(torch.floor(cloud / REACH_M).long(), dim=0, return_inverse=True)
+    return place.argsort(stable=True).split(size)
+
+
 def _neighbours(part, around):
-    near = torch.cdist(part, around, compute_mode="donot_use_mm_for_euclid_dist") < REACH_M
+    close = ((around >= part.amin(0) - REACH_M) & (around <= part.amax(0) + REACH_M)).all(1).nonzero()[:, 0]
+    near = torch.cdist(part, around[close], compute_mode="donot_use_mm_for_euclid_dist") < REACH_M
     kept = near.any(0)
-    return near[:, kept].float(), kept
+    return near[:, kept].float(), close[kept]
 
 
 def _axes(near, other):
@@ -78,8 +85,9 @@ def bent_from_rest(points, active):
     around = torch.zeros(int(cell.max()) + 1, 4, device=cloud.device).index_add_(0, cell, cloud)
     around = around / torch.bincount(cell)[:, None]  # one point for each filled cell: equal weight for equal volume
 
-    middle = []
-    for part in around.split(512):
+    middle = torch.empty_like(around)
+    for group in _groups(around):
+        part = around[group]
         near, kept = _neighbours(part, around)
         spread, axes = _axes(near, around[kept, :3])
         cord, sheet = _kinds(spread, near.sum(1))
@@ -87,13 +95,17 @@ def bent_from_rest(points, active):
         zero = torch.zeros_like(part[:, :1])
         shift = torch.cat((_line(near, local)[:, 0], zero), 1) * cord[:, None]
         shift = shift + torch.cat((_surface(near, local)[:, :1], zero, zero), 1) * sheet[:, None]
-        middle.append(torch.cat((part[:, :3] + REACH_M * torch.einsum("pij,pj->pi", axes, shift), part[:, 3:]), 1))
-    middle = torch.cat(middle)
+        middle[group] = torch.cat((part[:, :3] + REACH_M * torch.einsum("pij,pj->pi", axes, shift), part[:, 3:]), 1)
 
-    result = []
-    for part in cloud.split(512):
+    result = eye.expand(len(cloud), 3, 3).clone()
+    for group in _groups(cloud):
+        part = cloud[group]
         near, kept = _neighbours(part, around)
         cord, sheet = _kinds(_axes(near, around[kept, :3])[0], near.sum(1))
+        thin = cord | sheet
+        if not thin.any():
+            continue
+        group, part, near, cord, sheet = group[thin], part[thin], near[thin], cord[thin], sheet[thin]
         _, axes = _axes(near, middle[kept, :3])
         local = torch.einsum("pni,pij->pnj", middle[kept, :3][None] - part[:, None, :3], axes) / REACH_M
 
@@ -112,6 +124,6 @@ def bent_from_rest(points, active):
         of_sheet[:, 1:, 1:] = turn @ torch.diag_embed(value.clamp(-LIMIT, LIMIT)) @ turn.mT
 
         change = of_cord * cord[:, None, None] + of_sheet * sheet[:, None, None]
-        result.append(eye + axes @ change @ axes.mT)
-    out[active] = torch.cat(result).to(out.dtype)
+        result[group] = eye + axes @ change @ axes.mT
+    out[active] = result.to(out.dtype)
     return out
