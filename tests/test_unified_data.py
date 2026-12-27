@@ -616,6 +616,15 @@ def test_hidden_places_become_parts_of_the_nearest_hand() -> None:
     assert set((rise * 10).round().tolist()) == {0.0, 1.0}
 
 
+def test_a_hand_is_as_far_from_the_object_as_the_cameras_saw() -> None:
+    from joint_training.data.empm import outside_the_object
+
+    planes = torch.cat((torch.cat((torch.eye(3), -torch.eye(3))), torch.full((6, 1), 0.01)), 1)  # a cube of 2 cm
+    points = torch.tensor([[0.004, 0.0, 0.0], [0.0, 0.03, 0.0]])
+    moved = outside_the_object(planes, torch.zeros(3), points, 0.003)
+    torch.testing.assert_close(moved[:, 3], torch.tensor([0.001, 0.01, 0.01, 0.01, 0.01, 0.01]))
+
+
 def test_a_deform360_finger_is_the_wedge_of_the_gripper_design() -> None:
     from joint_training.data.deform360_scene import finger_planes
 

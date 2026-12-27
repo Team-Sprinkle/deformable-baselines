@@ -76,6 +76,7 @@ class SceneMPMConfig:
             raise ValueError("A segment needs at least one substep")
 
 
+TOUCH_M = 0.0005  # what lies this near to the surface of a body, or inside it, touches it
 ELASTIC = 1.0e20  # a yield stress no material reaches
 
 
@@ -245,12 +246,12 @@ def mark_touched(
     x: wp.array2d(dtype=wp.vec3), active: wp.array2d(dtype=int), s: Bodies, step: wp.array(dtype=float), substep: int, dx: float,
     touched: wp.array4d(dtype=int),
 ):
-    """Mark every node that moves a particle on the surface of a body, which the grid resolves to half a cell."""
+    """Mark every node that moves a particle that touches a body."""
     b, p = wp.tid()
     if active[b, p] == 0:
         return
     for q in range(s.count):
-        if distance_to(s, b, q, x[b, p], float(substep) * step[b]) < 0.5 * dx:
+        if distance_to(s, b, q, x[b, p], float(substep) * step[b]) < TOUCH_M:
             base = base_node(x[b, p], 1.0 / dx)
             for i in range(3):
                 for j in range(3):
@@ -462,7 +463,7 @@ class _Rollout:
             for body in range(scene.body_position.shape[2]):
                 local = (world - scene.body_position[b, 0, body]) @ scene.body_rotation[b, 0, body]
                 planes = scene.body_planes[b, body]
-                fixed[b] |= (local @ planes[:, :3].T - planes[:, 3]).amax(-1) < 0.5 * dx  # as in mark_touched
+                fixed[b] |= (local @ planes[:, :3].T - planes[:, 3]).amax(-1) < 0.5 * dx  # the grid resolves a surface to half a cell
         stress, self.balance_report = balancing_stress(
             x, self.active_mask, volume, scene.gravity, 1.0, dx, self.shape,
             fixed=fixed, supported=supported, normal=scene.plane_normal)

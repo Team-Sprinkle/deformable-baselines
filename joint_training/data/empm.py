@@ -256,6 +256,19 @@ def hand_pieces(seen: torch.Tensor, views: torch.Tensor, config: EMPMSceneConfig
     return pieces + [torch.tensor([float(v) for v in place]) + ball for place in hidden]
 
 
+def outside_the_object(planes: torch.Tensor, origin: torch.Tensor, points: torch.Tensor, gap_m: float) -> torch.Tensor:
+    """Planes (K, 4) of a piece of a hand, moved in until no object point (N, 3) is nearer than ``gap_m``.
+
+    A piece spans what lies between and behind the skin that was seen. Next to the object that is too much:
+    a hand and an object are never in the same place, and the cameras measured how far apart they are.
+    """
+    beyond = (points - origin) @ planes[:, :3].T
+    distance, limiting = (beyond - planes[:, 3]).max(1)
+    near = distance < gap_m
+    allowed = torch.full_like(planes[:, 3], torch.inf).scatter_reduce(0, limiting[near], beyond[near].gather(1, limiting[near][:, None])[:, 0] - gap_m, "amin")
+    return torch.cat((planes[:, :3], planes[:, 3].minimum(allowed)[:, None]), 1)
+
+
 def empm_scene(
     rollout: dict[str, Any], seen: torch.Tensor, views: torch.Tensor, rest: torch.Tensor, config: EMPMSceneConfig = EMPMSceneConfig(),
     hidden: Sequence[Sequence[float]] = (),
@@ -267,7 +280,8 @@ def empm_scene(
     owner = torch.stack([torch.cdist(tracks[0], hand).amin(1) for hand in hands]).argmin(0)
     directions = outward_directions()
     rotations, positions, planes = [], [], []
-    for piece in hand_pieces(seen, views, config, hidden):
+    pieces = hand_pieces(seen, views, config, hidden)
+    for number, piece in enumerate(pieces):
         middle = piece.mean(0, keepdim=True)
         hand = torch.stack([torch.cdist(middle, hand).min() for hand in hands]).argmin()
         own = owner == hand
@@ -275,7 +289,10 @@ def empm_scene(
         turn, position, origin = rigid_motion(tracks[:, own], near)
         rotations.append(turn)
         positions.append(position)
-        planes.append(torch.cat((directions, ((piece - origin) @ directions.T).quantile(0.98, 0)[:, None]), 1))
+        hull = torch.cat((directions, ((piece - origin) @ directions.T).quantile(0.98, 0)[:, None]), 1)
+        skin = piece[:len(piece) // 2]  # the seen half; a finger marked by a person touches the object
+        gap = torch.cdist(skin, points).min().item() if number < len(pieces) - len(hidden) else 0.0
+        planes.append(outside_the_object(hull, origin, points, gap))
     return make_scene(
         rollout["timestamps_s"].diff(), config.gravity, plane=((0.0, 0.0, table), (0.0, 0.0, 1.0)),
         bodies=make_bodies(torch.stack(rotations, 1), torch.stack(positions, 1), torch.stack(planes)),

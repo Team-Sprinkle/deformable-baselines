@@ -39,7 +39,9 @@ def scene(frames, *, batch=1, interval=0.01, boxes=(), gravity=(0.0, -9.8, 0.0),
 
 
 def gripped(frames, lift=0.004, faces=(0.0, 0.02), **kwargs):
-    """Two fingers hold the left end of a block along z and move up. ``faces`` is where their pads are."""
+    """Two fingers hold the left end of a block along z and move up. ``faces`` is where their pads are, 1.25 mm
+    in front of the outermost particles, which the pads press in to touch."""
+    faces = (faces[0] + 0.00125, faces[1] - 0.00125)
     s = scene(frames, boxes=[(0.007, 0.012, FINGER)] * 2, **kwargs)
     for index, (z, n) in enumerate(zip(faces, (1.0, -1.0))):
         s.body_position[:, :, index] = torch.tensor([0.005, 0.01, z - n * FINGER], device=CUDA)
@@ -93,7 +95,7 @@ def test_a_body_that_arrives_later_pushes() -> None:
 def test_a_grip_narrower_than_a_grid_cell_holds_wherever_the_grid_lies(offset):
     x = block(size=(0.06, 0.02, 0.005), spacing=0.0025)
     s = gripped(16, lift=0.03)
-    closing = torch.linspace(0, 1, 16, device=CUDA).mul(4).clamp(max=1) * 0.002  # 5 mm down to 1 mm
+    closing = 0.00125 + torch.linspace(0, 1, 16, device=CUDA).mul(4).clamp(max=1) * 0.00075  # touching from the start, 2.5 mm down to 1 mm
     s.body_position[:, :, 0, 2] = closing - FINGER
     s.body_position[:, :, 1, 2] = 0.005 - closing + FINGER
     s.body_position[..., 2] += offset
