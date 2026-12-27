@@ -198,6 +198,42 @@ def relative_volume(points, active, cell: float):
 
 
 @torch.no_grad()
+def restore_hidden_volume(points, active, volume, scene: Mapping[str, torch.Tensor], reach: float, samples: int = 2048):
+    """Volumes (B, N) with as much material next to a body as elsewhere in the object.
+
+    A hand or gripper hides what it holds from the cameras, so fewer points are seen there and the object would
+    be thin, and tear, exactly where it is pulled. Within ``reach`` of a body, the material within ``reach`` of a
+    particle is raised to the median over the rest of the object. It is never lowered.
+    """
+    planes = scene["body_planes"]
+    if not planes.shape[1]:
+        return volume
+    local = torch.einsum("bgji,bngj->bngi", scene["body_rotation"][:, 0], points[:, :, None] - scene["body_position"][:, 0, None])
+    distance = (torch.einsum("bngi,bgki->bngk", local, planes[..., :3]) - planes[:, None, ..., 3]).amax(-1)
+    used = planes[:, None, :, 0, 3] > -1
+    near = active & (distance.masked_fill(~used, torch.inf).amin(-1) < reach)
+    rest = active & ~near
+    stride = (rest.sum(1, keepdim=True) / samples).ceil().long().clamp_min(1)
+    rest &= (rest.cumsum(1) - 1) % stride == 0  # evenly spread, the same on every run
+    weight = (volume * active)[..., None]
+
+    def around(chosen):
+        """Material around the chosen particles (B, M), NaN for padding, and which particles they are."""
+        real, index = chosen.int().topk(int(chosen.sum(1).max()), 1)
+        centres = points.gather(1, index[..., None].expand(-1, -1, 3))
+        amount = [(torch.cdist(part, points) < reach).to(weight) @ weight for part in centres.split(512, 1)]
+        amount = torch.cat(amount, 1)[..., 0] if amount else centres[..., 0]
+        return amount.masked_fill(real == 0, torch.nan), index
+
+    if not near.any() or not rest.any():
+        return volume
+    typical = around(rest)[0].nanmedian(1, keepdim=True).values
+    amount, index = around(near)
+    factor = (typical / amount).nan_to_num(nan=1.0).clamp_min(1.0)
+    return volume * torch.ones_like(volume).scatter_reduce(1, index, factor, "amax")
+
+
+@torch.no_grad()
 def fill_particles(points, active, scene: Mapping[str, torch.Tensor], spacing: float = 0.0025,
                    thin_spacing: float | None = None, thin_below: float = 0.025, cell: float = 0.005):
     """Extra particles (B, M, 3) and their mask for observed points (B, N, 3).

@@ -12,7 +12,7 @@ from dataclasses import dataclass
 
 import torch
 
-from .particle_fill import fill_particles, relative_volume
+from .particle_fill import fill_particles, relative_volume, restore_hidden_volume
 from .rest_shape import bent_from_rest
 
 
@@ -43,6 +43,7 @@ class Postprocess:
                 points.detach(), active, scene, self.spacing_m, self.thin_spacing_m, self.thin_below_m, self.cell_m)
             points, active = torch.cat((points, inside), 1), torch.cat((active, inside_active), 1)
             volume = relative_volume(points.detach(), active, self.spacing_m)
+            volume = restore_hidden_volume(points.detach(), active, volume, scene, self.cell_m)
         if scene["starts_bent"].any():
             bend = bent_from_rest(points.detach(), active & scene["starts_bent"].bool()[:, None])
             if kept_bend is not None:

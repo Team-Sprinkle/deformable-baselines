@@ -1,9 +1,9 @@
 import pytest
 import torch
 
-from joint_training.data.scene import make_scene
+from joint_training.data.scene import make_bodies, make_scene
 from joint_training.data.depth_noise import without_depth_noise
-from joint_training.particle_fill import _Voxels, fill_particles, relative_volume
+from joint_training.particle_fill import _Voxels, fill_particles, relative_volume, restore_hidden_volume
 
 
 def _scene():
@@ -112,3 +112,22 @@ def test_depth_noise_is_removed_from_sheets_and_round_shapes_stay() -> None:
     assert without_depth_noise(bar, 0.003)[:, :2].norm(dim=1).mean().item() == pytest.approx(0.012, abs=2e-4)
     cord = torch.stack((0.003 * (2 * angle).cos(), 0.003 * (2 * angle).sin(), torch.rand(4000) * 0.2), 1)
     torch.testing.assert_close(without_depth_noise(cord, 0.003), cord)
+
+
+def test_what_a_gripper_hides_gets_the_material_of_the_rest() -> None:
+    # A strip along x that was seen at a fifth of its width under the gripper around x = 0.
+    strip = torch.cartesian_prod(torch.arange(-40, 41) * 0.0025, torch.tensor([0.0]), torch.arange(-4, 5) * 0.0025)
+    seen = (strip[:, 0].abs() > 0.008) | (strip[:, 2].abs() < 0.001)
+    box = torch.tensor([[1.0, 0, 0, 0.005], [-1, 0, 0, 0.005], [0, 1, 0, 0.005], [0, -1, 0, 0.005], [0, 0, 1, 0.02], [0, 0, -1, 0.02]])
+    bodies = lambda y: make_bodies(torch.eye(3).expand(2, 1, 3, 3), torch.tensor([[[0.0, y, 0.0]]]).expand(2, 1, 3), box[None])
+    held, away = (make_scene(torch.ones(1), (0.0, -9.8, 0.0), bodies=bodies(y)) for y in (0.006, 0.5))
+    points, active = strip[None].expand(2, -1, 3), seen[None].expand(2, -1)
+    before = relative_volume(points, active, 0.0025)
+    after = restore_hidden_volume(points, active, before, _batch(held, away), 0.01)
+    under = seen & (strip[:, 0].abs() < 0.006)
+    assert (after[0, under] > 1.5 * before[0, under]).all()
+    far = seen & (strip[:, 0].abs() > 0.03)
+    torch.testing.assert_close(after[0, far], before[0, far])
+    torch.testing.assert_close(after[1], before[1])  # nothing near it: unchanged
+    alone = restore_hidden_volume(points[:1], active[:1], before[:1], _batch(held), 0.01)
+    torch.testing.assert_close(alone[0], after[0])
