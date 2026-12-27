@@ -26,8 +26,8 @@ class Scene:
     """What acts on the object: B scenes, T frames, G convex parts of rigid bodies.
 
     A part is the places x with ``normal . x <= offset`` for all K of its planes in its own frame. What touches
-    a part moves with it from then on, whether it is pushed, pinched or carried: nothing is let go. The support
-    stops what falls on it and holds it back by Coulomb friction.
+    a part moves with it, whether it is pushed, pinched or carried, as far as the material bears the pull.
+    The support stops what falls on it and holds it back by Coulomb friction.
     """
 
     intervals_s: torch.Tensor  # (B, T-1)
@@ -65,6 +65,7 @@ class SceneMPMConfig:
     cfl: float = 0.3
     substeps_per_frame: int | None = None  # overrides the CFL choice
     margin_m: float = 0.08
+    particle_volume_m3: float = 0.0025**3  # of a particle whose relative volume is 1; turns stress into motion
     segment_substeps: int = 32
     max_grid_nodes: int = 20_000_000
     start_in_equilibrium: bool = False  # the first frame already carries its weight
@@ -77,6 +78,7 @@ class SceneMPMConfig:
 
 
 TOUCH_M = 0.0005  # what lies this near to the surface of a body, or inside it, touches it
+SHEAR = 0.57735  # shear stress at which a material flows, over its yield stress when pulled
 ELASTIC = 1.0e20  # a yield stress no material reaches
 
 
@@ -244,25 +246,28 @@ def body_velocity(s: Bodies, b: int, q: int, at: wp.vec3, t: float):
 @wp.kernel
 def mark_touched(
     x: wp.array2d(dtype=wp.vec3), active: wp.array2d(dtype=int), s: Bodies, step: wp.array(dtype=float), substep: int, dx: float,
-    touched: wp.array4d(dtype=int),
+    volume: wp.array2d(dtype=float), density: wp.array(dtype=float),
+    touched: wp.array4d(dtype=float),
 ):
-    """Mark every node that moves a particle that touches a body."""
+    """Mass that touches a body, on every node that moves it."""
     b, p = wp.tid()
     if active[b, p] == 0:
         return
     for q in range(s.count):
         if distance_to(s, b, q, x[b, p], float(substep) * step[b]) < TOUCH_M:
             base = base_node(x[b, p], 1.0 / dx)
+            w = spline(x[b, p] / dx - wp.vec3(float(base[0]), float(base[1]), float(base[2])))
             for i in range(3):
                 for j in range(3):
                     for k in range(3):
-                        touched[b, base[0] + i, base[1] + j, base[2] + k] = 1
+                        wp.atomic_add(touched, b, base[0] + i, base[1] + j, base[2] + k,
+                                      volume[b, p] * density[b] * w[i, 0] * w[j, 1] * w[k, 2])
             return
 
 
 @wp.func
-def carried(s: Bodies, b: int, at: wp.vec3, t: float):
-    """Velocity at ``at`` of the part whose surface is nearest, or that it lies deepest in."""
+def nearest_part(s: Bodies, b: int, at: wp.vec3, t: float):
+    """The part whose surface is nearest to ``at``, or that it lies deepest in."""
     found = int(0)
     nearest = float(1.0e9)
     for q in range(s.count):
@@ -270,12 +275,44 @@ def carried(s: Bodies, b: int, at: wp.vec3, t: float):
         if distance < nearest:
             nearest = distance
             found = q
-    return body_velocity(s, b, found, at, t)
+    return found
 
 
-@wp.func_grad(carried)
-def adj_carried(s: Bodies, b: int, at: wp.vec3, t: float, adj_ret: wp.vec3):
+@wp.func
+def normal_of(s: Bodies, b: int, q: int, at: wp.vec3, t: float):
+    """Outward normal of part q at its face nearest to ``at``."""
+    local = wp.transpose(s.rotation[b, q]) * turned(-t * s.angular[b, q], at - s.position[b, q] - t * s.linear[b, q])
+    normal = wp.vec3(0.0)
+    distance = float(-1.0e9)
+    for k in range(s.planes.shape[2]):
+        plane = s.planes[b, q, k]
+        n = wp.vec3(plane[0], plane[1], plane[2])
+        beyond = wp.dot(n, local) - plane[3]
+        if beyond > distance:
+            distance = beyond
+            normal = n
+    return turned(t * s.angular[b, q], s.rotation[b, q] * normal)
+
+
+@wp.func_grad(normal_of)
+def adj_normal_of(s: Bodies, b: int, q: int, at: wp.vec3, t: float, adj_ret: wp.vec3):
     pass  # the motion of the bodies is given
+
+
+@wp.func
+def pulled(free: wp.vec3, body: wp.vec3, n: wp.vec3, mass: float, share: float, yield_stress: float, viscosity: float, dx: float, step: float):
+    """Velocity of a node next to a body that moves with ``body`` there.
+
+    The body stops what comes towards it. It pulls the rest along with no more than the material bears: its
+    yield stress and its viscous resistance to flow, over a cell face, in the ``share`` of the node's mass that
+    touches the body. What never yields follows entirely. What flows shears next to the skin instead.
+    """
+    slip = free - body
+    slip = slip - wp.min(wp.dot(slip, n), 0.0) * n
+    speed = wp.sqrt(wp.dot(slip, slip) + 1.0e-16)
+    area = dx * dx * share
+    left = wp.max(mass * speed - step * area * SHEAR * yield_stress, 0.0) / (mass + step * area * viscosity / dx)
+    return body + slip * (left / speed)
 
 
 @wp.kernel
@@ -283,7 +320,8 @@ def update_grid(
     momentum: wp.array4d(dtype=wp.vec3), mass: wp.array4d(dtype=float),
     gravity: wp.array(dtype=wp.vec3), plane_point: wp.array(dtype=wp.vec3), plane_normal: wp.array(dtype=wp.vec3),
     s: Bodies, step: wp.array(dtype=float), substep: int, dx: float, density: wp.array(dtype=float),
-    plane_friction: wp.array(dtype=float), touched: wp.array4d(dtype=int),
+    plane_friction: wp.array(dtype=float), touched: wp.array4d(dtype=float),
+    yield_stress: wp.array(dtype=float), viscosity: wp.array(dtype=float), particle_volume: float,
     velocity: wp.array4d(dtype=wp.vec3),
 ):
     b, i, j, k = wp.tid()
@@ -291,10 +329,14 @@ def update_grid(
     if m <= 1.0e-12 * density[b]:
         return
     node = wp.vec3(float(i), float(j), float(k)) * dx
-    if touched[b, i, j, k] > 0:
-        velocity[b, i, j, k] = carried(s, b, node, float(substep) * step[b])
-        return
     free = momentum[b, i, j, k] / m + step[b] * gravity[b]
+    if touched[b, i, j, k] > 0.0:
+        now = float(substep) * step[b]
+        q = nearest_part(s, b, node, now)
+        velocity[b, i, j, k] = pulled(
+            free, body_velocity(s, b, q, node, now), normal_of(s, b, q, node, now), m * particle_volume, touched[b, i, j, k] / m,
+            yield_stress[b], viscosity[b], dx, step[b])
+        return
     if wp.length_sq(plane_normal[b]) > 0.5 and wp.dot(node - plane_point[b], plane_normal[b]) <= 0.0:
         velocity[b, i, j, k] = contact_velocity(free, plane_normal[b], plane_friction[b])
     else:
@@ -471,18 +513,18 @@ class _Rollout:
 
     def _grids(self, grad):
         make = lambda dtype: wp.zeros((self.batch, *self.shape), dtype=dtype, device=self.device, requires_grad=grad)
-        return make(wp.vec3), make(wp.float32), make(wp.vec3), wp.zeros((self.batch, *self.shape), dtype=wp.int32, device=self.device)
+        return make(wp.vec3), make(wp.float32), make(wp.vec3), wp.zeros((self.batch, *self.shape), dtype=wp.float32, device=self.device)
 
     def step(self, before, after, grids, material, step, bodies, substep):
         c, momentum, mass, velocity, touched = self.config, *grids
         if bodies.count:
             wp.launch(mark_touched, dim=(self.batch, self.count), device=self.device, record_tape=False,
-                      inputs=[before.x, self.active, bodies, step, substep, c.dx], outputs=[touched])
+                      inputs=[before.x, self.active, bodies, step, substep, c.dx, self.volume, self.density], outputs=[touched])
         wp.launch(particles_to_grid, dim=(self.batch, self.count), device=self.device, inputs=[
             before.x, before.v, before.C, before.F, self.active, self.volume, self.initial, *material, step, self.density, c.dx], outputs=[momentum, mass])
         wp.launch(update_grid, dim=(self.batch, *self.shape), device=self.device, inputs=[
             momentum, mass, self.gravity, self.plane_point, self.plane_normal, bodies, step, substep, c.dx, self.density,
-            self.plane_friction, touched], outputs=[velocity])
+            self.plane_friction, touched, self.yield_stress, self.viscosity, c.particle_volume_m3], outputs=[velocity])
         wp.launch(grid_to_particles, dim=(self.batch, self.count), device=self.device, inputs=[
             before.x, before.F, self.active, velocity, step, material[0], self.yield_stress, self.viscosity, c.dx, self.upper], outputs=[after.x, after.v, after.C, after.F])
 

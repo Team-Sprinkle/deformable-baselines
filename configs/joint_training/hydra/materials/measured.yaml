@@ -15,8 +15,10 @@
 # too thick, which a lower E makes up for: the values reproduce the motion and are not material constants.
 # They were chosen while grippers held only what lay between their pads, before everything that touches a
 # gripper or hand moved with it, and have not been chosen again since.
+# EMPM dough: chosen by the first half of its clip out of E 50, 60 kPa, yield stress 150 to 2000 Pa and
+# viscosity 3000 to 30000 Pa s.
 empm:
-  double_stretch_dough_test: {E_mpa: 0.05, nu: 0.3, density_kg_m3: 1100.0, yield_stress_pa: 165.0, viscosity_pa_s: 16500.0, table_friction: 1.0, kept_bend: 1.0}
+  double_stretch_dough_test: {E_mpa: 0.06, nu: 0.3, density_kg_m3: 1100.0, yield_stress_pa: 150.0, viscosity_pa_s: 3000.0, table_friction: 1.0, kept_bend: 1.0}
   double_compress_playdoh_test: {E_mpa: 0.02, nu: 0.3, density_kg_m3: 1300.0, yield_stress_pa: 2000.0, viscosity_pa_s: 60000.0, table_friction: 1.0, kept_bend: 1.0}
   double_hand_rope_test: {E_mpa: 0.12, nu: 0.3, density_kg_m3: 800.0, yield_stress_pa: null, viscosity_pa_s: null, table_friction: 1.0, kept_bend: 1.0}
   double_lift_sloth_test: {E_mpa: 0.015, nu: 0.3, density_kg_m3: 100.0, yield_stress_pa: null, viscosity_pa_s: null, table_friction: 1.0, kept_bend: 1.0}

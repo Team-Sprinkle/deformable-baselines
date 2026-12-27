@@ -219,10 +219,10 @@ def test_known_materials_reach_the_simulator_by_sequence() -> None:
     batch = {"dataset_name": ["empm", "deform360"], "sequence_id": ["double_stretch_dough_test", "001-rope/episode_4"],
              "scene": {"intervals_s": torch.ones(2, 1)}}
     out = head(batch)
-    torch.testing.assert_close(out["empm_E_mpa"], torch.tensor([0.05, 0.07]))
+    torch.testing.assert_close(out["empm_E_mpa"], torch.tensor([0.06, 0.07]))
     torch.testing.assert_close(out["empm_table_friction"], torch.tensor([1.0, 0.3]))
-    torch.testing.assert_close(out["empm_yield_stress_pa"], torch.tensor([165.0, torch.inf]))
-    torch.testing.assert_close(out["empm_viscosity_pa_s"], torch.tensor([16500.0, 0.0]))
+    torch.testing.assert_close(out["empm_yield_stress_pa"], torch.tensor([150.0, torch.inf]))
+    torch.testing.assert_close(out["empm_viscosity_pa_s"], torch.tensor([3000.0, 0.0]))
     torch.testing.assert_close(out["empm_density"], torch.tensor([1100.0, 700.0]))
     torch.testing.assert_close(out["empm_nu"], torch.tensor([0.3, 0.3]))
     assert ((out["empm_kept_bend"] >= 0) & (out["empm_kept_bend"] <= 1)).all()

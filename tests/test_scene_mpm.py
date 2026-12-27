@@ -274,7 +274,9 @@ def test_stress_stops_at_the_yield_stress_and_the_gradient_stays_right() -> None
     assert plastic.max() < 55.0
     torch.testing.assert_close(end(values(5e4), 1e9)["positions"], end(values(5e4), torch.inf)["positions"], rtol=0, atol=1e-6)
     E = values(5e4).requires_grad_()
-    loss = lambda e: ((end(e, 50.0)["positions"][0, -1] - x)[:, 1] * x[:, 0]).double().mean() * 1e6
+    # With viscosity: without it a material this weak tears off the fingers, and finite differences scatter.
+    flowing = lambda e: simulate(x[None], e, values(0.3), s, FIXED, yield_stress_pa=values(50.0), viscosity_pa_s=values(500.0))
+    loss = lambda e: ((flowing(e)["positions"][0, -1] - x)[:, 1] * x[:, 0]).double().mean() * 1e6
     loss(E).backward()
     with torch.no_grad():
         numeric = [float((loss(values(5e4 + h)) - loss(values(5e4 - h))) / (2 * h)) for h in (250.0, 1000.0)]
@@ -334,3 +336,19 @@ def test_a_bent_cord_straightens_by_itself() -> None:
     out = simulate(x[None], values(1e5), values(0.3), s, CONFIG, bent=bent)
     assert rise(out["positions"][0]).min().item() < 0.35 * start.item()
     torch.testing.assert_close(out["deformation"][0, 0], torch.eye(3, device=CUDA).expand(len(x), 3, 3), atol=1e-5, rtol=0)
+
+
+def test_a_body_pulls_no_harder_than_the_material_bears() -> None:
+    # A plate slides under a block in free space. Friction of strength k accelerates it by k * area / mass.
+    x = block((0.04, 0.02, 0.02))
+    s = scene(9, boxes=[(0.2, 0.02, 0.2)], gravity=(0.0, 0.0, 0.0))
+    s.body_position[..., 1] = -0.02 + 0.00125  # touches the lowest layer
+    s.body_position[:, :, 0, 0] = torch.linspace(0, 0.16, 9, device=CUDA)  # 2 m/s
+
+    def moved(limit):
+        return (simulate(x[None], values(1e5), values(0.3), s, CONFIG, yield_stress_pa=values(limit))["positions"][0, -1] - x)[:, 0].mean().item()
+
+    assert moved(torch.inf) > 0.12
+    expected = 0.5 * 0.57735 * 200.0 / (1000.0 * 0.02) * 0.08**2  # 18 mm
+    assert 0.6 * expected < moved(200.0) < 1.7 * expected  # a cell is a quarter of the height
+    assert moved(50.0) < 0.5 * moved(200.0)

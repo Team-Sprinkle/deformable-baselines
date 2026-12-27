@@ -78,8 +78,8 @@ python -m joint_training.main config_name=empm_deform360 backend=physgm mpm=empm
 no dataset names: gravity, recorded frame intervals, the support plane and the
 moving bodies (fingers, hands) arrive in `batch["scene"]`, which each dataset builds
 (`data/scene.py`, `data/deform360_scene.py`, `data/empm.py`). What touches a
-body moves with it and is not let go, as in the released EMPM, whose box around each hand
-drives all it contains. The support stops the object and holds it by Coulomb friction. `postprocess.py` completes the object the same way for every
+body moves with it as far as the material bears the pull: all of it when it never
+yields, while dough shears next to the skin. The support stops the object and holds it by Coulomb friction. `postprocess.py` completes the object the same way for every
 dataset: `particle_fill.py` adds the material that no camera saw, with closer and
 proportionally smaller particles in parts thinner than `thin_below_m`, and
 `rest_shape.py` finds how ropes and cloths that are first seen bent differ from their
