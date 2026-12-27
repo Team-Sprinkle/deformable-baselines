@@ -8,6 +8,8 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 import numpy as np
+from PIL import Image
+from scipy.sparse.csgraph import connected_components
 import torch
 from torch.utils.data import Dataset
 
@@ -20,35 +22,27 @@ from .common import (
     select_views,
     trusted_pickle_load,
 )
-from .scene import grip_surfaces, make_scene, pushing_surfaces
+from .scene import make_bodies, make_scene
 from .schema import validate_unified_sample
 
 
 @dataclass(frozen=True)
 class EMPMSceneConfig:
-    """How the hands and the table touch the objects. Nothing here may depend on the object.
-
-    ``touch_reach_m`` was chosen on the five released recordings.
-    """
+    """How the recording touches the objects. Nothing here may depend on the clip or the object."""
 
     gravity: tuple[float, float, float] = (0.0, 0.0, -9.8)
-    table_z_m: float = 0.0
-    table_friction: float = 1.0  # not measured
-    # Clips either start on the table, with visible points up to about 3 cm above it, or held well above it.
-    resting_below_m: float = 0.05
-    # Tracked hand points this much farther from the object than the hand's closest one also hold it.
-    touch_reach_m: float = 0.02
-    # Object this close to where a hand point touches it stays with the hand: about half the width of a
-    # thumb. Chosen on the same recordings; 7.5 mm loses cloth, 15 mm holds dough that should stretch.
-    grip_radius_m: float = 0.0125
-    # What a person saw in the first frame of a clip, by clip name. Training labels like touch in Deform360:
-    # they shape the simulated scene and must never reach the model.
-    #   hold  places on the object pinched by a hand, added to those found by distance
-    #   push  tools between hand and object that do not touch it yet: [start, end] of the lower edge
-    #         facing the object. They replace the places found by distance.
-    contact_labels: Mapping[str, Mapping[str, Sequence]] = field(default_factory=dict)
-    push_height_m: float = 0.05
-    push_friction: float = 1.0  # not measured
+    # Friction with the object. Neither was measured.
+    table_friction: float = 1.0
+    hand_friction: float = 1.0
+    hand_force_n: float = 10.0  # not recorded
+    # A hand is made of pieces this wide, since a whole hand is not convex, and this thick behind the skin
+    # that the cameras see: about a finger.
+    hand_piece_m: float = 0.03
+    hand_thickness_m: float = 0.018
+    # Clip name -> places of finger ends and palms that the object hides from every camera in the first
+    # frame, marked by a person. They say where the hand is, not how contact works. A training label:
+    # it must never reach the model.
+    hidden_hand: Mapping[str, Sequence[Sequence[float]]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -184,90 +178,112 @@ class EMPMDataset(Dataset):
             test_camera_idx=target_indices,
         )
         if has_trajectory:
-            sample["scene"] = empm_scene(rollout, hand_count=2 if sequence_dir.name.startswith("double") else 1, config=self.config.scene,
-                                         labels=self.config.scene.contact_labels.get(sequence_dir.name))
+            sample["scene"] = empm_scene(rollout, *seen_around(sequence_dir, frame_index, c2ws), self.config.scene,
+                                         self.config.scene.hidden_hand.get(sequence_dir.name, ()))
         validate_unified_sample(sample)
         return sample
 
 
-def held_positions(points: torch.Tensor, hands: torch.Tensor, count: int, reach_m: float) -> torch.Tensor:
-    """Where the hands hold the object, (T, S, 3): the object point nearest to each touching hand point.
+def seen_around(sequence_dir: Path, frame_index: int, c2ws: np.ndarray) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """What the depth cameras of one frame saw besides the object: points (P, 3) on the hands with
+    their unit view directions, and points (Q, 3) on everything else."""
+    points, views, rest = [], [], []
+    with np.load(sequence_dir / "pcd" / f"{frame_index}.npz") as cloud:
+        for camera, (places, measured) in enumerate(zip(cloud["points"], cloud["masks"])):
+            names = json.loads((sequence_dir / "mask" / f"mask_info_{camera}.json").read_text(encoding="utf-8"))
+            read = lambda index: np.asarray(Image.open(sequence_dir / "mask" / str(camera) / index / f"{frame_index}.png").convert("L")) > 0
+            hand, other = np.zeros(measured.shape, bool), np.zeros(measured.shape, bool)
+            for index, name in names.items():
+                target = hand if name == "hand" else other
+                target |= read(index)
+            points.append(places[hand & ~other & measured.astype(bool)])
+            views.append(points[-1] - np.asarray(c2ws[camera])[:3, 3])
+            rest.append(places[~hand & ~other & measured.astype(bool)])
+    points, views, rest = (torch.from_numpy(np.concatenate(part)).float() for part in (points, views, rest))
+    return points, torch.nn.functional.normalize(views, dim=-1), rest
 
-    Two hands are told apart by y, as in the released EMPM trainer. Each place moves with its hand point.
+
+def table_height(rest: torch.Tensor, points: torch.Tensor, margin_m: float = 0.1) -> float:
+    """Height of the table around the object, whose world axes put it near 0: the median of what was seen there."""
+    low, high = points[:, :2].amin(0) - margin_m, points[:, :2].amax(0) + margin_m
+    near = ((rest[:, :2] > low) & (rest[:, :2] < high)).all(-1) & (rest[:, 2].abs() < 0.06)
+    if near.sum() < 100:
+        raise ValueError("No table was seen around the object")
+    return rest[near, 2].median().item()
+
+
+def separate_hands(seen: torch.Tensor, cell_m: float = 0.01) -> list[torch.Tensor]:
+    """The hands in a cloud of points: pieces with a gap of more than a cell between them, without stray readings."""
+    cells, counts = torch.unique((seen / cell_m).round().long(), dim=0, return_counts=True)
+    cells = cells[counts >= 10]
+    near = torch.cdist(cells.float(), cells.float(), p=torch.inf) <= 1.5
+    piece = torch.from_numpy(connected_components(near.numpy(), directed=False)[1])
+    hands = [cells[piece == index].float() * cell_m for index in piece.unique() if (piece == index).sum() >= 20]
+    if not hands:
+        raise ValueError("No hand was seen")
+    return hands
+
+
+def rigid_motion(tracks: torch.Tensor, weight: torch.Tensor, tolerance_m: float = 0.005) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Rotation (T, 3, 3) and position (T, 3) of the point that starts at the returned origin, from tracks (T, H, 3).
+
+    Tracks that do not move rigidly with the others lose their say.
     """
-    side = hands[0, :, 1]
-    low = side < (side.min() + side.max()) / 2
-    gap, nearest = torch.cdist(hands[0], points).min(1)
-    touching = torch.zeros_like(low)
-    for part in ((~low, low) if count == 2 else (torch.ones_like(low),)):
-        touching |= part & (gap <= gap[part].min() + reach_m)
-    return points[nearest[touching]] + hands[:, touching] - hands[:1, touching]
+    share = weight / weight.sum()
+    for _ in range(10):
+        origin, now = share @ tracks[0], torch.einsum("h,thc->tc", share, tracks)
+        u, _, vt = torch.linalg.svd(torch.einsum("h,hi,thj->tij", share, tracks[0] - origin, tracks - now[:, None]))
+        flip = torch.eye(3).repeat(len(tracks), 1, 1)
+        flip[:, 2, 2] = torch.linalg.det(vt.mT @ u.mT).sign()
+        turn = vt.mT @ flip @ u.mT
+        error = (torch.einsum("tij,hj->thi", turn, tracks[0] - origin) + now[:, None] - tracks).norm(dim=-1).mean(0)
+        share = weight / (1 + (error / tolerance_m) ** 2)
+        share = share / share.sum()
+    return turn, now, origin
 
 
-def _same_hand(hands: torch.Tensor, place: torch.Tensor, count: int) -> torch.Tensor:
-    side = hands[0, :, 1]
-    middle = (side.min() + side.max()) / 2
-    return (side < middle) == (place[1] < middle) if count == 2 else torch.ones_like(side, dtype=torch.bool)
+def outward_directions(count: int = 64) -> torch.Tensor:
+    """Unit vectors spread evenly over the sphere."""
+    index = torch.arange(count) + 0.5
+    height, angle = 1 - 2 * index / count, index * torch.pi * (1 + 5**0.5)
+    ring = (1 - height**2).sqrt()
+    return torch.stack((ring * angle.cos(), ring * angle.sin(), height), 1)
 
 
-def pinched_path(hands: torch.Tensor, place: torch.Tensor, reach_m: float = 0.05, tolerance_m: float = 0.005) -> torch.Tensor:
-    """Path (T, 3) of a place fixed to a hand (T, H, 3) that turns as well as moves.
-
-    One rigid motion per frame, fitted mostly to the hand points near the place; points that do not
-    move rigidly with the others, such as bad tracks, lose their say.
-    """
-    near = torch.exp(-((hands[0] - place).norm(dim=-1) / reach_m) ** 2) + 1e-4
-    weight = near
-    for _ in range(5):
-        share = (weight / weight.sum())[None, :, None]
-        first, now = (hands[:1] * share).sum(1, keepdim=True), (hands * share).sum(1, keepdim=True)
-        u, _, vt = torch.linalg.svd(((hands[:1] - first) * share).transpose(1, 2) @ (hands - now))
-        flip = torch.eye(3).repeat(len(hands), 1, 1)
-        flip[:, 2, 2] = torch.linalg.det(vt.transpose(1, 2) @ u.transpose(1, 2)).sign()
-        turn = vt.transpose(1, 2) @ flip @ u.transpose(1, 2)
-        error = ((hands[:1] - first) @ turn.transpose(1, 2) + now - hands).norm(dim=-1).mean(0)
-        weight = near / (1 + (error / tolerance_m) ** 2)
-    return ((place - first[0]) @ turn.transpose(1, 2) + now)[:, 0]
-
-
-def pushed_faces(points: torch.Tensor, hands: torch.Tensor, count: int, edges, height_m: float) -> dict[str, torch.Tensor]:
-    """Upright faces over labelled edges on the table, facing the object and moving with their hand."""
-    centers, half_u, half_v, normals = [], [], [], []
-    for start, end in torch.tensor([[[float(v) for v in place] for place in edge] for edge in edges]):
-        up = torch.tensor([0.0, 0.0, height_m / 2])
-        center = (start + end) / 2 + up
-        normal = torch.nn.functional.normalize(torch.linalg.cross((end - start) / 2, up, dim=-1), dim=-1)
-        normal = normal if (points.mean(0) - center) @ normal > 0 else -normal
-        hand = hands[:, _same_hand(hands, center, count)]
-        centers.append(center + (hand - hand[:1]).median(1).values)
-        for rows, value in ((half_u, (end - start) / 2), (half_v, up), (normals, normal)):
-            rows.append(value.expand(len(hands), 3))
-    return pushing_surfaces(*(torch.stack(rows, 1) for rows in (centers, half_u, half_v, normals)))
+def hand_pieces(seen: torch.Tensor, views: torch.Tensor, config: EMPMSceneConfig, hidden: Sequence[Sequence[float]]) -> list[torch.Tensor]:
+    """Points that span each piece of the hands: the skin of one cell and what lies a finger behind it."""
+    _, inverse, counts = torch.unique((seen / config.hand_piece_m).floor().long(), dim=0, return_inverse=True, return_counts=True)
+    behind = seen + config.hand_thickness_m * views
+    pieces = [torch.cat((seen[inverse == index], behind[inverse == index])) for index in (counts >= 60).nonzero()[:, 0]]  # not stray readings
+    ball = outward_directions() * config.hand_thickness_m / 2
+    return pieces + [torch.tensor([float(v) for v in place]) + ball for place in hidden]
 
 
 def empm_scene(
-    rollout: dict[str, Any], hand_count: int, config: EMPMSceneConfig = EMPMSceneConfig(), labels: Mapping[str, Sequence] | None = None,
+    rollout: dict[str, Any], seen: torch.Tensor, views: torch.Tensor, rest: torch.Tensor, config: EMPMSceneConfig = EMPMSceneConfig(),
+    hidden: Sequence[Sequence[float]] = (),
 ) -> dict[str, torch.Tensor]:
-    """Hands that touch the object throughout, as in the released solver, over a table."""
-    labels = labels or {}
-    if unknown := set(labels) - {"hold", "push"}:
-        raise ValueError(f"Unknown contact labels {sorted(unknown)}")
-    points, hands = rollout["object_points_m"][0], rollout["controller_points_m"]
-    if labels.get("push"):
-        if labels.get("hold"):
-            raise ValueError("A clip is either held or pushed")
-        surfaces = pushed_faces(points, hands, hand_count, labels["push"], config.push_height_m)
-    else:
-        held = [held_positions(points, hands, hand_count, config.touch_reach_m)]
-        for label in torch.tensor([[float(v) for v in place] for place in labels.get("hold", ())]):
-            place = points[(points - label).norm(dim=-1).argmin()]
-            held.append(pinched_path(hands[:, _same_hand(hands, place, hand_count)], place)[:, None])
-        surfaces = grip_surfaces(torch.cat(held, 1), config.grip_radius_m)
+    """The hands as rigid pieces over a table. ``seen``, ``views`` and ``rest`` come from ``seen_around``."""
+    points, tracks = rollout["object_points_m"][0], rollout["controller_points_m"]
+    table = table_height(rest, points)
+    hands = separate_hands(seen)
+    owner = torch.stack([torch.cdist(tracks[0], hand).amin(1) for hand in hands]).argmin(0)
+    directions = outward_directions()
+    rotations, positions, planes, index = [], [], [], []
+    for piece in hand_pieces(seen, views, config, hidden):
+        middle = piece.mean(0, keepdim=True)
+        index.append(torch.stack([torch.cdist(middle, hand).min() for hand in hands]).argmin())
+        own = owner == index[-1]
+        near = torch.exp(-(torch.cdist(middle, tracks[0, own])[0] / 0.05) ** 2) + 1e-4  # fingers move by themselves
+        turn, position, origin = rigid_motion(tracks[:, own], near)
+        rotations.append(turn)
+        positions.append(position)
+        planes.append(torch.cat((directions, ((piece - origin) @ directions.T).quantile(0.98, 0)[:, None]), 1))
     return make_scene(
-        rollout["timestamps_s"].diff(), config.gravity, plane=((0.0, 0.0, config.table_z_m), (0.0, 0.0, 1.0)),
-        surfaces=surfaces,
-        underside_depth_m=1.0 if points[:, 2].quantile(0.02) < config.table_z_m + config.resting_below_m else 0.0,
-        friction=config.push_friction, plane_friction=config.table_friction,
+        rollout["timestamps_s"].diff(), config.gravity, plane=((0.0, 0.0, table), (0.0, 0.0, 1.0)),
+        bodies=make_bodies(torch.stack(rotations, 1), torch.stack(positions, 1), torch.stack(planes), config.hand_friction, config.hand_force_n,
+                           index=torch.stack(index)),
+        underside_hidden=True, plane_friction=config.table_friction,
     )
 
 

@@ -11,7 +11,12 @@ import numpy as np
 import torch
 
 from .deform360_grippers import load_deform360_grippers
-from .scene import face_surfaces, make_scene
+from .depth_noise import without_depth_noise
+from .scene import UNUSED_PLANE, make_bodies, make_scene
+
+# Side outline of a finger from the released gripper design (umi_tactile.urdf, finger.stl): distance from the
+# tip and depth behind the pad face, in metres. The pad ends at the tip and stands 2.1 mm off the finger.
+FINGER_OUTLINE_M = ((0.0, 0.0036), (0.010, 0.0096), (0.030, 0.0198), (0.060, 0.0312), (0.1234, 0.0421))
 
 
 @dataclass(frozen=True)
@@ -22,17 +27,17 @@ class Deform360SceneConfig:
     # Not recorded, so estimated from thin things lying flat (cords, wristbands, ropes, pipe cleaners):
     # their lowest 1% of points sit between -7 and -10 mm. The cameras, and so the table, never move.
     floor_y_m: float = -0.009
-    # Cameras miss the underside, so points this close above the table are taken to rest on it.
-    underside_depth_m: float = 0.015
     # Recorded marker distance with nothing between the pads: the median over about 20
     # paper, thread, film and thin-cloth objects among all released episodes.
     closed_opening_m: float = 0.0365
-    # In the recordings, material up to about 8 mm past the sensor edge still travels with
-    # the pad and then stops abruptly. It covers fingertip pinches and gripper pose error.
-    pad_reach_m: float = 0.008
-    # Neither friction was measured.
+    # Scatter of the reconstructed points about the bare table.
+    depth_noise_m: float = 0.003
+    # Everyday objects lying on a table before they are moved: ropes in curves, cloths in wrinkles.
+    starts_bent: bool = True
+    # Friction with the object. Neither was measured. That of the gripper matters only where it pushes: what
+    # it holds moves with it.
     table_friction: float = 1.0
-    pad_friction: float = 1.0
+    gripper_friction: float = 1.0
 
 
 def recorded_times_s(episode: Path, frames: int) -> torch.Tensor:
@@ -61,6 +66,14 @@ def lift_to_table(points: torch.Tensor, floor_y_m: float = Deform360SceneConfig.
     return points
 
 
+def smooth_first_frame(points: torch.Tensor, visible: torch.Tensor, noise_m: float = Deform360SceneConfig.depth_noise_m) -> torch.Tensor:
+    """Take the depth error of the first frame off the points (T, N, 3), which keep their recorded motion."""
+    first, seen = points[0], visible[0].bool()
+    clean = first.clone()
+    clean[seen] = without_depth_noise(first[seen], noise_m)
+    return points + (clean - first)
+
+
 def pads_from_grippers(grippers: dict[str, torch.Tensor], closed_opening_m: float) -> tuple[torch.Tensor, torch.Tensor]:
     """Pad corners (T, 2G, 3, 3) and gaps (T, G).
 
@@ -78,27 +91,54 @@ def pads_from_grippers(grippers: dict[str, torch.Tensor], closed_opening_m: floa
     return corners.flatten(1, 2), gap
 
 
+def finger_planes(half_length: torch.Tensor, half_width: torch.Tensor, facing: torch.Tensor) -> torch.Tensor:
+    """Planes (G, K, 4) of the fingers behind their pads, in frames centred on the pad face.
+
+    x runs to the tip and y across the pad. ``facing`` (G,) is +1 where z points out of the pad, else -1.
+    """
+    zero, one = torch.zeros_like(facing), torch.ones_like(facing)
+    planes = [
+        (one, zero, zero, half_length), (zero, one, zero, half_width), (zero, -one, zero, half_width),
+        (-one, zero, zero, FINGER_OUTLINE_M[-1][0] - half_length), (zero, zero, facing, zero),
+    ]
+    for (start, depth), (end, deeper) in zip(FINGER_OUTLINE_M, FINGER_OUTLINE_M[1:]):
+        slope = (deeper - depth) / (end - start)
+        size = (1 + slope**2) ** 0.5
+        planes.append((slope / size * one, zero, -facing / size, (depth + slope * (half_length - start)) / size))
+    return torch.stack([torch.stack(plane, -1) for plane in planes], 1)
+
+
 def deform360_scene(
     episode: str | Path, frame_indices: Sequence[int], total_frames: int, *, gripper_count: int = 2,
-    config: Deform360SceneConfig = Deform360SceneConfig(), hold_labels: str | Path | None = None,
+    config: Deform360SceneConfig = Deform360SceneConfig(),
 ) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
     """Return the scene and the recorded time of each requested frame."""
     episode, index = Path(episode), torch.as_tensor(list(frame_indices), dtype=torch.long)
     times = recorded_times_s(episode, total_frames)[index]
     grippers = load_deform360_grippers(episode, range(total_frames), gripper_count=gripper_count, expected_num_frames=total_frames)
     corners, gap = pads_from_grippers(grippers, config.closed_opening_m)
-    valid = grippers["valid_grippers"].repeat_interleave(2)
-    # The object still fills the tightest gap of the recording, so that is its thickness in the grip.
-    thickness = torch.where(grippers["valid_grippers"], gap.amin(0), 0.0)
+    valid = grippers["valid_grippers"]
+    first, half_u, half_v = corners[index, :, 0], *(0.5 * (corners[index, :, k] - corners[index, :, 0]) for k in (1, 2))
+    face = first + half_u + half_v
+    # The finger lies behind the face of its pad, away from the opposite one.
+    normal = torch.nn.functional.normalize(torch.linalg.cross(half_u, half_v, dim=-1), dim=-1)
+    opposite = face[:, torch.arange(face.shape[1]) ^ 1]
+    normal = torch.where(((opposite - face) * normal).sum(-1, keepdim=True) >= 0, normal, -normal)
+    long, wide = (torch.nn.functional.normalize(half, dim=-1) for half in (half_u, half_v))
+    wide = torch.linalg.cross(normal, long, dim=-1) * (torch.linalg.cross(normal, long, dim=-1) * wide).sum(-1, keepdim=True).sign()
+    third = torch.linalg.cross(long, wide, dim=-1)
+    rotation = torch.stack((long, wide, third), -1)
+    facing = (third * normal).sum(-1)[0].sign()
+    planes = finger_planes(half_u[0].norm(dim=-1), half_v[0].norm(dim=-1), facing)
+    planes[~valid.repeat_interleave(2)] = torch.tensor(UNUSED_PLANE)
+    rotation[:, ~valid.repeat_interleave(2)] = torch.eye(3)
+    pairs = torch.arange(face.shape[1]).view(-1, 2).masked_fill(~valid[:, None], -1)
+    half_size = torch.stack((half_u[0, ::2].norm(dim=-1), half_v[0, ::2].norm(dim=-1)), -1)
     scene = make_scene(
         times.diff(), config.gravity, plane=((0.0, config.floor_y_m, 0.0), (0.0, 1.0, 0.0)),
-        surfaces=face_surfaces(corners[index], valid, thickness, config.pad_reach_m), underside_depth_m=config.underside_depth_m,
-        friction=config.pad_friction, plane_friction=config.table_friction,
+        bodies=make_bodies(
+            rotation, face, planes, config.gripper_friction, 0.0, grips=(pairs, half_size)),
+        underside_hidden=True, plane_friction=config.table_friction,
+        starts_bent=config.starts_bent,
     )
-    if hold_labels is not None:
-        with np.load(hold_labels, allow_pickle=False) as data:
-            held = torch.from_numpy(data["held"])
-        if len(held) != total_frames:
-            raise ValueError(f"{hold_labels} has {len(held)} frames, the episode has {total_frames}")
-        scene["held"] = torch.nn.functional.pad(held[index], (0, gripper_count - held.shape[1]))
     return scene, times - times[0]

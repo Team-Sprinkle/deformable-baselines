@@ -36,7 +36,6 @@ def test_default_hydra_graph_composes() -> None:
     assert cfg.mpm.config.material_parameterization == "empm_E_nu"
     assert cfg.mpm.config.nu_max == pytest.approx(0.45)
     assert cfg.mpm.config.dx_m == pytest.approx(0.01)
-    assert cfg.mpm.config.train_with_hold_labels is False
     # Whatever a dataset recorded must reach the simulator through batch["scene"].
     assert not any(word in key for key in cfg.mpm.config for word in ("deform360", "gravity", "frame_dt", "controller"))
     assert cfg.datasets.deform360.include_scene is True
@@ -220,11 +219,13 @@ def test_known_materials_reach_the_simulator_by_sequence() -> None:
     batch = {"dataset_name": ["empm", "deform360"], "sequence_id": ["double_stretch_dough_test", "001-rope/episode_4"],
              "scene": {"intervals_s": torch.ones(2, 1)}}
     out = head(batch)
-    torch.testing.assert_close(out["empm_E_mpa"], torch.tensor([0.3, 2.0]))
-    torch.testing.assert_close(out["empm_yield_stress_pa"], torch.tensor([1000.0, torch.inf]))
-    torch.testing.assert_close(out["empm_viscosity_pa_s"], torch.tensor([1e5, 0.0]))
-    torch.testing.assert_close(out["empm_density"], torch.tensor([2000.0, 2000.0]))
+    torch.testing.assert_close(out["empm_E_mpa"], torch.tensor([0.05, 0.07]))
+    torch.testing.assert_close(out["empm_table_friction"], torch.tensor([1.0, 0.3]))
+    torch.testing.assert_close(out["empm_yield_stress_pa"], torch.tensor([165.0, torch.inf]))
+    torch.testing.assert_close(out["empm_viscosity_pa_s"], torch.tensor([16500.0, 0.0]))
+    torch.testing.assert_close(out["empm_density"], torch.tensor([1100.0, 700.0]))
     torch.testing.assert_close(out["empm_nu"], torch.tensor([0.3, 0.3]))
+    assert ((out["empm_kept_bend"] >= 0) & (out["empm_kept_bend"] <= 1)).all()
     del table["empm"]["double_stretch_dough_test"]["nu"]
     with pytest.raises(ValueError, match="needs exactly"):
         KnownEMPMMaterial(EMPMSimulatorConfig(), table)
@@ -243,4 +244,4 @@ def test_each_dataset_brings_its_own_contact_values() -> None:
     for name, config in (("deform360", Deform360SceneConfig), ("empm", EMPMSceneConfig)):
         assert set(cfg.datasets[name].scene) == {field.name for field in fields(config)}
     assert Deform360SceneConfig(**cfg.datasets.deform360.scene).table_friction == 0.4
-    assert EMPMSceneConfig(**cfg.datasets.empm.scene).grip_radius_m == EMPMSceneConfig().grip_radius_m
+    assert EMPMSceneConfig(**cfg.datasets.empm.scene).hand_force_n == EMPMSceneConfig().hand_force_n

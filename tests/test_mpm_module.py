@@ -246,7 +246,7 @@ def test_a_scene_without_recorded_motion_falls_freely() -> None:
         "rollout": empty_rollout(), "scene": {key: value[None].cuda() for key, value in scene.items()},
         "metric": {"model_to_world": identity, "world_to_model": identity},
     }
-    batch["scene"]["underside_depth_m"] += 0.01  # training runs the whole model in mixed precision
+    batch["scene"]["underside_hidden"][:] = True  # training runs the whole model in mixed precision
     batch["scene"]["plane_point"][:, 1] = -1.0
     batch["scene"]["plane_normal"][:, 1] = 1.0
     with torch.autocast("cuda", dtype=torch.bfloat16):

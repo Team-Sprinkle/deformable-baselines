@@ -2,8 +2,8 @@
 # joint_training/data/deform360_scene.py says where each value comes from.
 gravity: [0.0, -9.8, 0.0]
 floor_y_m: -0.009
-underside_depth_m: 0.015
 closed_opening_m: 0.0365
-pad_reach_m: 0.008
+depth_noise_m: 0.003
+starts_bent: true
 table_friction: 1.0
-pad_friction: 1.0
+gripper_friction: 1.0

@@ -1,6 +1,6 @@
 """Complete an observed surface before it enters the simulator, for any object.
 
-Two gaps in the observation matter to MPM. Fingers hide the material they hold,
+Two gaps in the observation matter to MPM. Cameras above an object miss its underside,
 and sheets are observed so sparsely that they tear. Scenes of a batch are handled
 together: the scene index is a fourth coordinate, so neighbours never mix.
 """
@@ -11,8 +11,6 @@ import itertools
 from typing import Mapping
 
 import torch
-
-from .data.scene import FACE
 
 SCENE_GAP_M = 1e3
 
@@ -29,32 +27,6 @@ def _one_per_cell(points, size):
     order = torch.arange(len(points), device=points.device)
     first = torch.full((int(inverse.max()) + 1,), len(points), device=points.device)
     return points[first.scatter_reduce(0, inverse, order, "amin")]
-
-
-def held_material(cloud, scene: Mapping[str, torch.Tensor], spacing: float, near_m: float = 0.01):
-    """Particles between facing surfaces that start next to the object."""
-    pairs = scene["kind"].shape[1] // 2
-    if not pairs:
-        return cloud[:0]
-    pick = lambda key: scene[key][:, 0, :2 * pairs].unflatten(1, (pairs, 2))
-    center, u, v, normal = (pick(key) for key in ("center", "half_u", "half_v", "normal"))
-    faces = (scene["kind"][:, :2 * pairs].unflatten(1, (pairs, 2)) == FACE).all(-1)
-    if not faces.any():
-        return cloud[:0]
-    batch, pair = faces.nonzero(as_tuple=True)
-    middle, u, v, normal = center[batch, pair].mean(1), u[batch, pair, 0], v[batch, pair, 0], normal[batch, pair, 0]
-    thickness = scene["pair_thickness_m"][batch, pair].clamp_min(2 * spacing)
-    counts = torch.stack([(2 * u.norm(dim=-1) / spacing).round(), (2 * v.norm(dim=-1) / spacing).round(),
-                          (thickness / spacing).round()], -1).clamp_min(1)
-    lattice = torch.cartesian_prod(*(torch.arange(int(n), device=cloud.device) for n in counts.amax(0)))
-    keep = (lattice[None] < counts[:, None]).all(-1)
-    local = (lattice[None] + 0.5 - counts[:, None] / 2) * spacing
-    axes = torch.stack((torch.nn.functional.normalize(u, dim=-1), torch.nn.functional.normalize(v, dim=-1), normal), 1)
-    slab = middle[:, None] + local @ axes
-    slab = torch.cat((slab, (batch * SCENE_GAP_M)[:, None, None].expand(*slab.shape[:2], 1)), -1)
-    distance = _nearest(slab.flatten(0, 1), cloud).view(slab.shape[:2])
-    touching = distance.masked_fill(~keep, torch.inf).amin(1) <= near_m
-    return slab[keep & touching[:, None] & (distance > spacing)]
 
 
 def densify(cloud, spacing: float, reach: float = 0.012, rounds: int = 3):
@@ -79,28 +51,69 @@ def densify(cloud, spacing: float, reach: float = 0.012, rounds: int = 3):
     return cloud[start:]
 
 
-def hidden_underside(cloud, scene: Mapping[str, torch.Tensor], spacing: float):
-    """Columns from the lowest point of each spot down to the support, where the dataset asks for them."""
-    asked = scene.get("underside_depth_m")
-    if asked is None or not (asked > 0).any():
-        return cloud[:0]
-    cloud = cloud[asked[_scene_index(cloud)] > 0]
+def hidden_underside(cloud, scene: Mapping[str, torch.Tensor], spacing: float, cell: float = 0.005):
+    """The part below what the cameras saw, for scenes whose cameras all look from above.
+
+    Along the outline seen from above, the lowest point seen is where the object is widest. The underside is
+    the mirror image of the top about that height, and never reaches below the support. This holds for objects
+    that lie, hang or are held: a sheet stays thin and a round bar becomes round.
+    """
+    hidden = scene["underside_hidden"].bool()
+    cloud = cloud[hidden[_scene_index(cloud)]]
+    if not len(cloud):
+        return cloud
     owner = _scene_index(cloud)
     normal = scene["plane_normal"].float()
     other = torch.eye(3, device=cloud.device)[normal.abs().argmin(1)]
     first = torch.nn.functional.normalize(torch.linalg.cross(normal, other), dim=1)
     axes = torch.stack((first, torch.linalg.cross(normal, first), normal), 1)
     place = torch.einsum("nij,nj->ni", axes[owner], cloud[:, :3] - scene["plane_point"][owner])
-    spots = torch.cat((owner[:, None], torch.floor(place[:, :2] / spacing).long()), 1)
-    spots, inverse = torch.unique(spots, dim=0, return_inverse=True)
-    lowest = torch.full((len(spots),), torch.inf, device=cloud.device).scatter_reduce(0, inverse, place[:, 2], "amin")
-    levels = torch.where(lowest < asked[spots[:, 0]], lowest / spacing, 0.0).long().clamp_min(0)
-    level = torch.arange(int(levels.max()), device=cloud.device)
-    spot, height = (level[None] < levels[:, None]).nonzero(as_tuple=True)
-    local = torch.stack((spots[spot, 1], spots[spot, 2], height), 1) * spacing + spacing / 2
-    owner = spots[spot, 0]
-    points = scene["plane_point"][owner] + torch.einsum("nij,ni->nj", axes[owner], local)
-    return torch.cat((points, (owner * SCENE_GAP_M)[:, None]), 1).float()
+
+    # Highest and lowest point seen at each spot of a grid over the support: (B, 1, X, Y).
+    corner = torch.full((len(normal), 2), torch.inf, device=cloud.device)
+    corner = corner.scatter_reduce(0, owner[:, None].expand(-1, 2), place[:, :2], "amin") - 3 * cell
+    spot = ((place[:, :2] - corner[owner]) / cell).long()
+    size = (len(normal), 1, *(spot.amax(0) + 5).tolist())
+    flat = (owner * size[2] + spot[:, 0]) * size[3] + spot[:, 1]
+    empty = torch.full((size[0] * size[2] * size[3],), torch.inf, device=cloud.device)
+    low = empty.scatter_reduce(0, flat, place[:, 2], "amin").view(size)
+    top = -empty.scatter_reduce(0, flat, -place[:, 2], "amin").view(size)
+    seen = low.isfinite()
+
+    grow = lambda mask: torch.nn.functional.max_pool2d(mask.float(), 3, stride=1, padding=1) > 0
+    outline = ~grow(~grow(seen))  # without pinholes
+    rim = outline & grow(~outline)
+    inside = outline.float()
+    around = lambda value: torch.nn.functional.avg_pool2d(value * inside, 3, stride=1, padding=1) * 9
+    count = around(inside).clamp_min(1)
+
+    def spread(value, known):
+        """Smooth heights over the outline that agree with the known ones."""
+        value = torch.where(known, value, 0.0)
+        mean = value.sum((1, 2, 3), keepdim=True) / known.sum((1, 2, 3), keepdim=True).clamp_min(1)
+        value = torch.where(known, value, mean)
+        for _ in range(4 * max(size[2:])):
+            value = torch.where(known, value, around(value) / count)
+        return value
+
+    top = around(spread(top, seen)) / count
+    widest = spread(low, rim & seen)
+    until = torch.where(seen, low, top)  # what lies higher was seen
+    bottom = torch.minimum(2 * widest - top, until).clamp_min(0)
+
+    scene_index, _, row, column = outline.nonzero(as_tuple=True)
+    bottom, until = bottom[outline], until[outline]
+    level = torch.arange(int(((until - bottom).amax() / spacing).ceil().clamp_min(0)) + 1, device=cloud.device)
+    height = bottom[:, None] + (level + 0.5) * spacing
+    per_axis = max(1, round(cell / spacing))
+    step = (torch.arange(per_axis, device=cloud.device) + 0.5) / per_axis
+    found, layer = (height < until[:, None]).nonzero(as_tuple=True)
+    flat_place = torch.stack((row[found], column[found]), 1)[:, None] + torch.cartesian_prod(step, step)[None]
+    owner = scene_index[found]
+    flat_place = flat_place * cell + corner[owner][:, None]
+    local = torch.cat((flat_place, height[found, layer][:, None, None].expand(-1, per_axis**2, 1)), -1)
+    points = scene["plane_point"][owner][:, None] + torch.einsum("nij,nki->nkj", axes[owner], local)
+    return torch.cat((points, (owner * SCENE_GAP_M)[:, None, None].expand(-1, per_axis**2, 1)), -1).flatten(0, 1).float()
 
 
 class _Voxels:
@@ -193,8 +206,7 @@ def fill_particles(points, active, scene: Mapping[str, torch.Tensor], spacing: f
     """
     batch = torch.arange(len(points), device=points.device)[:, None].expand(points.shape[:2])
     cloud = torch.cat((points, batch[..., None] * SCENE_GAP_M), -1)[active].float()
-    extra = held_material(cloud, scene, spacing)
-    extra = torch.cat((extra, densify(torch.cat((cloud, extra)), spacing)))
+    extra = densify(cloud, spacing)
     extra = torch.cat((extra, hidden_underside(torch.cat((cloud, extra)), scene, spacing)))
     surface = torch.cat((cloud, extra))
     voxels = _Voxels(surface, len(points), cell)

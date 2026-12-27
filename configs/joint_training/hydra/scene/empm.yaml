@@ -1,22 +1,15 @@
-# How the hands and the table of the EMPM recordings touch the objects. All but contact_labels is the same for every clip.
+# How the EMPM recordings touch the objects. All but hidden_hand is the same for every clip.
 # joint_training/data/empm.py says where each value comes from.
 gravity: [0.0, 0.0, -9.8]
-table_z_m: 0.0
 table_friction: 1.0
-resting_below_m: 0.05
-touch_reach_m: 0.02
-grip_radius_m: 0.0125
-push_height_m: 0.05
-push_friction: 1.0
-# What a person saw in the first frame of each clip, in metres. Training labels only, never an input
-# of the model. joint_training/data/empm.py explains hold and push. A clip without an entry
-# uses the distance between hand and object points alone.
-contact_labels:
-  double_lift_cloth_test:  # two pinched corners
-    hold: [[0.2378, -0.3964, 0.0176], [0.2464, -0.0740, 0.0122]]
-  double_hand_rope_test:  # finger and thumb at each end
-    hold: [[0.2696, -0.5187, 0.1921], [0.2903, -0.4945, 0.1971], [0.2858, -0.0347, 0.2048], [0.3002, -0.0072, 0.2005]]
-  double_compress_playdoh_test:  # a rod under each hand, 1 to 2 cm away from the playdoh at first
-    push:
-      - [[0.362, -0.3676, 0.0], [0.500, -0.3624, 0.0]]
-      - [[0.363, -0.1824, 0.0], [0.501, -0.1876, 0.0]]
+hand_friction: 1.0
+hand_force_n: 10.0
+hand_piece_m: 0.03
+hand_thickness_m: 0.018
+# Finger ends and palms that no camera sees in the first frame, in metres, marked by a person.
+# A training label that says where the hand is; never an input of the model.
+hidden_hand:
+  double_lift_cloth_test: [[0.2378, -0.3964, 0.0176], [0.2464, -0.0740, 0.0122]]
+  double_lift_sloth_test: [[0.258, -0.4045, 0.0539], [0.2598, -0.3984, 0.066], [0.2386, -0.1052, 0.0699], [0.2639, -0.1125, 0.0645]]
+  double_hand_rope_test: [[0.2696, -0.5187, 0.1921], [0.2903, -0.4945, 0.1971], [0.2858, -0.0347, 0.2048], [0.3002, -0.0072, 0.2005]]
+  double_stretch_dough_test: [[0.445, -0.355, 0.118], [0.445, -0.335, 0.132], [0.445, -0.315, 0.133], [0.445, -0.295, 0.133], [0.445, -0.19, 0.129], [0.445, -0.21, 0.134], [0.445, -0.23, 0.137], [0.445, -0.25, 0.131], [0.465, -0.355, 0.118], [0.465, -0.335, 0.132], [0.465, -0.315, 0.133], [0.465, -0.295, 0.133], [0.465, -0.19, 0.129], [0.465, -0.21, 0.134], [0.465, -0.23, 0.137], [0.465, -0.25, 0.131], [0.485, -0.355, 0.118], [0.485, -0.335, 0.132], [0.485, -0.315, 0.133], [0.485, -0.295, 0.133], [0.485, -0.19, 0.129], [0.485, -0.21, 0.134], [0.485, -0.23, 0.137], [0.485, -0.25, 0.131]]

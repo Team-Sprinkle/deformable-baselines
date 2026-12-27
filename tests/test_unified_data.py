@@ -112,6 +112,22 @@ def _physassets_fixture(root: Path) -> Path:
     return data_list
 
 
+def _hand_fixture(sequence: Path) -> np.ndarray:
+    """What the EMPM preprocessing leaves behind: a depth cloud and one hand mask per camera."""
+    v, u = np.mgrid[:40, :48]
+    places = np.stack((u * 0.002, v * 0.002, 0.01 * np.sin(u * 0.3)), -1)
+    mask = np.zeros((40, 48), dtype=bool)
+    mask[4:36, 4:44] = True
+    (sequence / "pcd").mkdir()
+    np.savez(sequence / "pcd" / "0.npz", points=np.stack([places] * 3), masks=np.ones((3, 40, 48), dtype=bool))
+    for camera in range(3):
+        folder = sequence / "mask" / str(camera) / "0"
+        folder.mkdir(parents=True)
+        Image.fromarray((mask * 255).astype(np.uint8)).save(folder / "0.png")
+        (sequence / "mask" / f"mask_info_{camera}.json").write_text('{"0": "hand"}', encoding="utf-8")
+    return places[mask][::200]
+
+
 def _empm_fixture(root: Path, *, with_rollout: bool = True) -> Path:
     sequence = root / "cloth_sequence"
     intrinsics = []
@@ -141,7 +157,8 @@ def _empm_fixture(root: Path, *, with_rollout: bool = True) -> Path:
         pickle.dump(np.stack(c2ws), handle)
 
     if with_rollout:
-        time_steps, points, controllers = 4, 5, 2
+        time_steps, points, controllers = 4, 5, 6
+        hand = _hand_fixture(sequence)
         rollout = {
             "object_points": np.arange(time_steps * points * 3, dtype=np.float32).reshape(
                 time_steps, points, 3
@@ -150,9 +167,7 @@ def _empm_fixture(root: Path, *, with_rollout: bool = True) -> Path:
             "object_colors": np.full((time_steps, points, 3), 0.5, dtype=np.float32),
             "object_visibilities": np.ones((time_steps, points), dtype=bool),
             "object_motions_valid": np.ones((time_steps, points), dtype=bool),
-            "controller_points": np.zeros(
-                (time_steps, controllers, 3), dtype=np.float32
-            ),
+            "controller_points": np.broadcast_to(hand[:controllers], (time_steps, controllers, 3)).astype(np.float32),
             "surface_points": np.zeros((0, 3), dtype=np.float32),
             "interior_points": np.zeros((0, 3), dtype=np.float32),
         }
@@ -186,7 +201,7 @@ def test_physassets_adapter_matches_physgm_contract(tmp_path: Path) -> None:
     }
     identity = sample["metric"]["model_to_world"] @ sample["metric"]["world_to_model"]
     torch.testing.assert_close(identity, torch.eye(4), atol=1e-5, rtol=1e-5)
-    assert sample["scene"]["center"].shape == (50, 0, 3)
+    assert sample["scene"]["body_position"].shape == (50, 0, 3)
     assert sample["scene"]["plane_normal"].tolist() == [0.0, 1.0, 0.0]
     points = torch.tensor([[0.1, 0.2, 0.3]])
     model_points = transform_points(points, sample["metric"]["world_to_model"])
@@ -216,8 +231,8 @@ def test_empm_adapter_adds_rgbd_and_rollout(tmp_path: Path) -> None:
     assert sample["input_images"].shape == (3, 4, 32, 32)
     assert sample["aux"]["input_depth_m"].shape == (3, 1, 32, 32)
     assert sample["rollout"]["object_points_m"].shape == (4, 5, 3)
-    assert sample["rollout"]["controller_points_m"].shape == (4, 2, 3)
-    assert sample["scene"]["center"].shape == (4, 2, 3)  # both tracked hand points touch the object
+    assert sample["rollout"]["controller_points_m"].shape == (4, 6, 3)
+    assert sample["scene"]["body_position"].shape[0] == 4 and sample["scene"]["body_position"].shape[1] >= 1
     assert sample["scene"]["gravity"].tolist() == pytest.approx([0.0, 0.0, -9.8])
     assert sample["supervision"]["has_trajectory"] is True
     assert sample["supervision"]["has_physics_label"] is False
@@ -568,42 +583,51 @@ def test_dataloader_factory_uses_homogeneous_batches(tmp_path: Path) -> None:
     ]
 
 
-def test_empm_hands_hold_where_their_points_touch() -> None:
-    from joint_training.data.empm import held_positions
+def test_a_hand_is_followed_when_it_turns_and_a_bad_track_is_ignored() -> None:
+    from joint_training.data.empm import rigid_motion
 
-    points = torch.tensor([[0.0, -0.1, 0.0], [0.0, 0.1, 0.0]])
-    start = torch.tensor([[0.0, -0.11, 0.0], [0.0, -0.2, 0.0], [0.0, 0.15, 0.0], [0.0, 0.16, 0.0]])
-    move = torch.tensor([[0.0, 0.0, 0.01], [0.0, 0.0, 0.02], [0.03, 0.0, 0.0], [0.0, 0.0, 0.04]])
-    held = held_positions(points, torch.stack((start, start + move)), 2, 0.02)
-    torch.testing.assert_close(held[0], points[[0, 1, 1]])  # the far point of the first hand does not hold
-    torch.testing.assert_close(held[1] - held[0], move[[0, 2, 3]])
-
-
-def test_a_pinched_place_turns_with_its_hand_and_ignores_a_bad_track() -> None:
-    from joint_training.data.empm import pinched_path
-
-    generator = torch.Generator().manual_seed(0)
-    hand = torch.rand(12, 3, generator=generator) * 0.05
-    place = torch.tensor([0.0, 0.06, 0.0])
+    hand = torch.rand(12, 3, generator=torch.Generator().manual_seed(0)) * 0.05
     angle = torch.tensor(0.6)
     turn = torch.tensor([[angle.cos(), -angle.sin(), 0.0], [angle.sin(), angle.cos(), 0.0], [0.0, 0.0, 1.0]])
-    move = torch.tensor([0.1, 0.0, 0.2])
-    later = hand @ turn.T + move
+    later = hand @ turn.T + torch.tensor([0.1, 0.0, 0.2])
     later[3] += 0.05
-    path = pinched_path(torch.stack((hand, later)), place)
-    torch.testing.assert_close(path, torch.stack((place, turn @ place + move)), rtol=0, atol=2e-3)
+    rotation, position, origin = rigid_motion(torch.stack((hand, later)), torch.ones(12))
+    torch.testing.assert_close(rotation, torch.stack((torch.eye(3), turn)), rtol=0, atol=0.02)
+    torch.testing.assert_close(position[1], turn @ origin + torch.tensor([0.1, 0.0, 0.2]), rtol=0, atol=2e-3)
 
 
-def test_pushed_clips_get_faces_towards_the_object_that_never_grasp() -> None:
+def test_hidden_places_become_parts_of_the_nearest_hand() -> None:
     from joint_training.data.empm import empm_scene
-    from joint_training.data.scene import FACE, UNUSED, validate_scene
+    from joint_training.data.scene import validate_scene
 
-    points = torch.rand(50, 3) * torch.tensor([0.1, 0.1, 0.03])
-    hands = torch.tensor([[0.05, -0.05, 0.02], [0.05, 0.15, 0.02]]).repeat(3, 1, 1)
-    hands[2, 0, 1] += 0.02
-    rollout = {"object_points_m": points[None], "controller_points_m": hands, "timestamps_s": torch.arange(3) / 30}
-    scene = empm_scene(rollout, 2, labels={"push": [[[0.0, -0.02, 0.0], [0.1, -0.02, 0.0]], [[0.0, 0.12, 0.0], [0.1, 0.12, 0.0]]]})
+    sheet = torch.cartesian_prod(torch.arange(40) * 0.002, torch.arange(40) * 0.002, torch.zeros(1))
+    seen = torch.cat((sheet, sheet + torch.tensor([0.0, 0.3, 0.0])))
+    tracks = seen[::100].repeat(3, 1, 1)
+    tracks[:, tracks[0, :, 1] > 0.2, 2] += torch.tensor([0.0, 0.05, 0.1])[:, None]  # only the second hand rises
+    rollout = {"object_points_m": torch.rand(1, 50, 3) * 0.1, "controller_points_m": tracks, "timestamps_s": torch.arange(3) / 30}
+    view = torch.tensor([0.0, 0.0, -1.0]).expand(len(seen), 3)
+    table = torch.rand(500, 3) * torch.tensor([0.1, 0.1, 0.002]) + torch.tensor([0.0, 0.0, 0.009])
+    scene = empm_scene(rollout, seen, view, table, hidden=[[0.0, 0.28, 0.02]])
     validate_scene(scene, 3)
-    assert scene["kind"].tolist() == [FACE, UNUSED, FACE, UNUSED]
-    torch.testing.assert_close(scene["normal"][0, ::2, 1], torch.tensor([1.0, -1.0]))
-    torch.testing.assert_close(scene["center"][2, ::2, 1], torch.tensor([0.0, 0.12]), rtol=0, atol=1e-6)
+    assert scene["plane_point"][2] == pytest.approx(0.01, abs=5e-4)  # as the cameras saw it
+    rise = scene["body_position"][2, :, 2] - scene["body_position"][0, :, 2]
+    assert rise[-1] == pytest.approx(0.1, abs=1e-3)
+    assert len(rise) == 1 + len(empm_scene(rollout, seen, view, table)["friction"])
+    assert set((rise * 10).round().tolist()) == {0.0, 1.0}
+
+
+def test_a_deform360_finger_is_the_wedge_of_the_gripper_design() -> None:
+    from joint_training.data.deform360_scene import finger_planes
+
+    facing = torch.tensor([1.0, -1.0])
+    planes = finger_planes(torch.full((2,), 0.032), torch.full((2,), 0.0125), facing)
+    torch.testing.assert_close(planes[..., :3].norm(dim=-1), torch.ones(planes.shape[:2]))
+    for finger, side in enumerate((1.0, -1.0)):
+        thickness = []
+        for from_tip in (0.001, 0.0334, 0.0634, 0.11):  # the mesh is 1.5, 19.3, 30.2 and 39 mm thick there, the pad 2.1 mm
+            depth = torch.linspace(-0.01, 0.06, 7001)
+            place = torch.stack((torch.full_like(depth, 0.032 - from_tip), torch.zeros_like(depth), -side * depth), 1)
+            inside = (place @ planes[finger, :, :3].T <= planes[finger, :, 3]).all(1)
+            assert depth[inside].min() == pytest.approx(0.0, abs=2e-5)  # the pad face
+            thickness.append(depth[inside].max().item() * 1e3)
+        assert thickness == pytest.approx([4.2, 21.4, 32.3, 41.1], abs=1.5)

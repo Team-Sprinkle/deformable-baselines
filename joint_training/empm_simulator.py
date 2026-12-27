@@ -17,7 +17,7 @@ from torch import nn
 
 from .data.common import transform_points
 from .observed_geometry import observed_gaussian_seeds, observed_surface_gaussian_indices
-from .particle_fill import fill_particles, relative_volume
+from .postprocess import Postprocess
 from .scene_mpm import Scene, SceneMPMConfig, simulate
 
 
@@ -58,8 +58,6 @@ class EMPMSimulatorConfig:
     # Let the first frame carry its own weight (equilibrium.py). Off: it helped the spider and
     # cable clips slightly, hurt the rope, and gave no gain over 12 clips at the shared material.
     start_in_equilibrium: bool = True
-    # Tactile grasp labels may replace the geometric grasp test, in training mode only.
-    train_with_hold_labels: bool = False
     material_parameterization: str = "empm_E_nu"
     E_mpa_bias: float = 0.2
     E_mpa_min: float = 1e-3
@@ -84,7 +82,7 @@ class EMPMSimulatorConfig:
 
     def scene_mpm(self) -> SceneMPMConfig:
         return SceneMPMConfig(
-            dx=self.dx_m, density=self.density,
+            dx=self.dx_m, density=self.density, particle_volume_m3=(self.fill_spacing_m or 0.0025) ** 3,
             cfl=self.cfl, margin_m=self.domain_margin_m, segment_substeps=self.segment_substeps,
             start_in_equilibrium=self.start_in_equilibrium,
         )
@@ -245,7 +243,7 @@ class KnownEMPMMaterial(nn.Module):
     A null yield stress means that the material always springs back.
     """
 
-    VALUES = ("E_mpa", "nu", "density_kg_m3", "yield_stress_pa", "viscosity_pa_s")
+    VALUES = ("E_mpa", "nu", "density_kg_m3", "yield_stress_pa", "viscosity_pa_s", "table_friction", "kept_bend")
 
     def __init__(self, config: EMPMSimulatorConfig, materials: Mapping[str, Mapping[str, Mapping[str, float | None]]]):
         super().__init__()
@@ -259,19 +257,22 @@ class KnownEMPMMaterial(nn.Module):
                 value["yield_stress_pa"], value["viscosity_pa_s"] = math.inf, 0.0
             if not config.E_mpa_min <= value["E_mpa"] <= config.E_mpa_max or not config.nu_min <= value["nu"] <= config.nu_max:
                 raise ValueError(f"E or nu of {key} is outside the material bounds")
-            if value["density_kg_m3"] <= 0 or min(value["yield_stress_pa"], value["viscosity_pa_s"]) < 0:
-                raise ValueError(f"Density of {key} must be positive, yield stress and viscosity not negative")
+            if value["density_kg_m3"] <= 0 or min(value["yield_stress_pa"], value["viscosity_pa_s"], value["table_friction"]) < 0:
+                raise ValueError(f"Density of {key} must be positive, yield stress, viscosity and friction not negative")
+            if not 0 <= value["kept_bend"] <= 1:
+                raise ValueError(f"The kept bend of {key} must lie between 0 and 1")
 
     def forward(self, batch: Mapping[str, Any]) -> dict[str, torch.Tensor]:
         keys = list(zip(batch["dataset_name"], batch["sequence_id"], strict=True))
         if missing := [key for key in keys if key not in self.materials]:
             raise KeyError(f"No known material for {missing}")
         device = batch["scene"]["intervals_s"].device
-        e, nu, density, yield_stress, viscosity = torch.tensor(
+        e, nu, density, yield_stress, viscosity, table_friction, kept_bend = torch.tensor(
             [[self.materials[key][name] for name in self.VALUES] for key in keys], device=device, dtype=torch.float32).unbind(1)
         return {
             "empm_E_mpa": e, "empm_nu": nu, "empm_density": density,
-            "empm_yield_stress_pa": yield_stress, "empm_viscosity_pa_s": viscosity,
+            "empm_yield_stress_pa": yield_stress, "empm_viscosity_pa_s": viscosity, "empm_table_friction": table_friction,
+            "empm_kept_bend": kept_bend,
             "E_base_mpa": e, "nu_base": nu, "E_delta_mpa": torch.zeros_like(e), "nu_delta": torch.zeros_like(nu),
         }
 
@@ -407,7 +408,8 @@ class EMPMDifferentiableSimulator(nn.Module):
         simulated_metric, deformation, diagnostics = self._rollout(
             initial_metric, point_mask, e_pa, nu, frames, batch, needs_deformation=gaussian_indices is not None,
             yield_stress=backend_output.get("empm_yield_stress_pa"), viscosity=backend_output.get("empm_viscosity_pa_s"),
-            density=backend_output.get("empm_density"),
+            density=backend_output.get("empm_density"), table_friction=backend_output.get("empm_table_friction"),
+            kept_bend=backend_output.get("empm_kept_bend"),
         )
         output = {
             "object_points_m": simulated_metric,
@@ -449,32 +451,30 @@ class EMPMDifferentiableSimulator(nn.Module):
                 output["deformed_gaussians"]["valid_mask"] = point_mask
         return output
 
-    def _rollout(self, initial, point_mask, e_pa, nu, frames, batch, *, needs_deformation, yield_stress=None, viscosity=None, density=None):
-        """Return positions (B, T, N, 3), deformation (B, T, N, 3, 3) and diagnostics."""
+    def _rollout(self, initial, point_mask, e_pa, nu, frames, batch, *, needs_deformation, yield_stress=None, viscosity=None, density=None, table_friction=None, kept_bend=None):
+        """Return positions (B, T, N, 3), deformation (B, T, N, 3, 3) and diagnostics.
+
+        Friction belongs to the object as much as to the table: ``table_friction`` (B,) of a known object
+        replaces the scene's common value. ``kept_bend`` (B,) is how much of the bend of the first frame has
+        become its natural shape, 0 by default: a new rope is straight, a cable stored in a coil is not.
+        """
         if batch.get("scene") is None:
             raise KeyError("The simulator needs batch['scene']. Enable include_scene on the dataset.")
-        values = {key: value[:, :frames] if key in {"center", "half_u", "half_v", "normal", "held"}
+        values = {key: value[:, :frames] if key in {"body_rotation", "body_position", "force_n"}
                   else value[:, :frames - 1] if key == "intervals_s" else value
                   for key, value in batch["scene"].items()}
-        use_labels = self.config.train_with_hold_labels and self.training
-        if use_labels and "held" not in values:
-            raise KeyError("train_with_hold_labels needs scene.held from the dataset")
-        scene = Scene(**{key: values[key] for key in Scene.KEYS}, held=values["held"] if use_labels else None)
+        if table_friction is not None:
+            values["plane_friction"] = table_friction
+        scene = Scene(**{key: values[key] for key in Scene.KEYS})
         count = initial.shape[1]
         active = torch.ones(initial.shape[:2], dtype=torch.bool, device=initial.device) if point_mask is None else point_mask.bool()
-        particles, moving, volume = initial.float(), active, None
+        postprocess = Postprocess(self.config.fill_spacing_m, self.config.thin_fill_spacing_m, self.config.thin_below_m, self.config.dx_m)
         with torch.autocast(device_type=initial.device.type, enabled=False):
-            if self.config.fill_spacing_m is not None:
-                extra, extra_active = fill_particles(
-                    particles.detach(), active, values, self.config.fill_spacing_m,
-                    self.config.thin_fill_spacing_m, self.config.thin_below_m, self.config.dx_m)
-                particles, moving = torch.cat((particles, extra), 1), torch.cat((active, extra_active), 1)
-                volume = relative_volume(particles.detach(), moving, self.config.fill_spacing_m)
-            result = simulate(particles, e_pa, nu, scene, self.config.scene_mpm(), moving, volume, yield_stress, viscosity, density)
+            whole = postprocess(initial.float(), active, values, kept_bend)
+            result = simulate(whole.position, e_pa, nu, scene, self.config.scene_mpm(), whole.active, whole.volume, yield_stress, viscosity, density, whole.bend)
         return result["positions"][:, :, :count], result["deformation"][:, :, :count], {
             "substeps_per_frame": result["substeps"].float().mean().to(initial.device),
-            "simulated_particles": moving.sum(1).float().mean(),
-            "grasped_frames": result["grasped"].any(-1).float().sum(1).mean(),
+            "simulated_particles": whole.active.sum(1).float().mean(),
         }
 
     def _decode_material(

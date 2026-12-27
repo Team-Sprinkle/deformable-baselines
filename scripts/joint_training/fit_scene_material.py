@@ -12,18 +12,18 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from joint_training.data.deform360_scene import deform360_scene, lift_to_table
+from joint_training.data.deform360_scene import deform360_scene, lift_to_table, smooth_first_frame
 from joint_training.empm_simulator import EMPMSimulatorConfig
 
 
-def load(episode: Path, labels: Path | None):
+def load(episode: Path):
     with np.load(episode / "rollout.npz", allow_pickle=False) as data:
         points = lift_to_table(torch.from_numpy(data["object_points"]).float())
         valid = torch.from_numpy(data["object_visibilities"] & data["object_motions_valid"])
     frames = len(points)
-    path = None if labels is None else labels / episode.parent.name / f"{episode.name}.npz"
-    scene, _ = deform360_scene(episode, range(frames), frames, hold_labels=path)
-    return points[None].cuda(), valid[None].cuda(), {key: value[None].cuda() for key, value in scene.items()}
+    scene, _ = deform360_scene(episode, range(frames), frames)
+    points = smooth_first_frame(points.cuda(), torch.ones_like(valid))
+    return points[None], valid[None].cuda(), {key: value[None].cuda() for key, value in scene.items()}
 
 
 def main():
@@ -35,13 +35,12 @@ def main():
     parser.add_argument("--E-kpa", type=float, default=200.0)
     parser.add_argument("--density", type=float, default=2000.0)
     parser.add_argument("--materials", type=Path, help="JSON of E_kpa and density per object, instead of the two flags above")
-    parser.add_argument("--hold-labels", type=Path, help="Tactile labels, used while fitting and never while evaluating")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     report = []
     materials = json.loads(args.materials.read_text()) if args.materials else {}
     for episode in args.episodes:
-        points, valid, scene = load(episode, args.hold_labels)
+        points, valid, scene = load(episode)
         total = points.shape[1]
         frames = min(args.frames or total, total)
         material = materials[episode.parent.name] if args.materials else {"E_kpa": args.E_kpa, "density": args.density}
@@ -49,7 +48,7 @@ def main():
         nu = torch.tensor([0.3]).cuda()
 
         def run(count, training):
-            config = EMPMSimulatorConfig(max_frames=max(count, 2), density=material["density"], train_with_hold_labels=training and args.hold_labels is not None)
+            config = EMPMSimulatorConfig(max_frames=max(count, 2), density=material["density"])
             simulator = config.build().train(training)
             batch = {"scene": scene, "rollout": {
                 "object_points_m": points[:, :count], "controller_points_m": points[:, :count, :1],
@@ -70,7 +69,7 @@ def main():
             late = total * 7 // 10
             row = {"E_kpa": log_E.exp().item() * 1000, "mean_mm": distance[mask].mean().item(),
                    "last30pct_mm": distance[:, late:][mask[:, late:]].mean().item(), "seconds": round(time.time() - began, 1),
-                   "particles": int(output["simulated_particles"]), "grasped_frames": output["grasped_frames"].item()}
+                   "particles": int(output["simulated_particles"])}
             if frames < total:
                 row["unseen_frames_mm"] = distance[:, frames:][mask[:, frames:]].mean().item()
             return row

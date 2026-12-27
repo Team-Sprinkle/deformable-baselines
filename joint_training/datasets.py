@@ -115,7 +115,6 @@ class PreparedDeform360Dataset(Deform360Dataset):
         include_gripper_geometry: bool = False,
         initial_surface_capacity: int | None = None,
         include_scene: bool = False,
-        hold_labels_root: str | Path | None = None,
         scene: Mapping[str, Any] | None = None,
     ):
         root = Path(root)
@@ -160,7 +159,6 @@ class PreparedDeform360Dataset(Deform360Dataset):
                 include_gripper_geometry=include_gripper_geometry,
                 initial_surface_capacity=initial_surface_capacity,
                 include_scene=include_scene,
-                hold_labels_root=hold_labels_root,
                 scene=Deform360SceneConfig(**(scene or {})),
                 fixed_object_points=fixed_object_points,
                 fixed_controller_points=fixed_controller_points,

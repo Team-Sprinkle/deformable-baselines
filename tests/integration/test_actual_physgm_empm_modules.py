@@ -136,18 +136,16 @@ def test_actual_empm_rollout_resets_and_renders_reasonably(actual_context) -> No
 
 def test_synthetic_trajectory_recovers_E_without_labels() -> None:
     """A gripped block sags under gravity; its trajectory alone must identify E."""
-    from joint_training.data.scene import face_surfaces, make_scene
+    from joint_training.data.scene import box_planes, make_bodies, make_scene
 
     device, frames = torch.device("cuda:0"), 6
     axis = lambda length: (torch.arange(round(length / 0.0025)) + 0.5) * 0.0025
     points = torch.cartesian_prod(axis(0.05), axis(0.01), axis(0.01)).float().to(device)
-    corners = torch.tensor([
-        [[-0.002, -0.002, 0.0], [0.012, -0.002, 0.0], [-0.002, 0.012, 0.0]],
-        [[-0.002, -0.002, 0.01], [0.012, -0.002, 0.01], [-0.002, 0.012, 0.01]],
-    ]).expand(frames, 2, 3, 3)
+    size = torch.tensor([[0.007, 0.007, 0.01]] * 2)
+    position = torch.tensor([[0.005, 0.005, -0.01], [0.005, 0.005, 0.02]]).expand(frames, 2, 3)
     scene = make_scene(
         torch.full((frames - 1,), 0.01), (0.0, -9.8, 0.0),
-        surfaces=face_surfaces(corners, torch.ones(2, dtype=torch.bool), torch.tensor([0.01])),
+        bodies=make_bodies(torch.eye(3).expand(frames, 2, 3, 3), position, box_planes(-size, size), 1.0, 2e4),
     )
     config = EMPMSimulatorConfig(particle_source="rollout", max_frames=frames, density=1000.0, fill_spacing_m=None)
     simulator = EMPMDifferentiableSimulator(config).to(device)

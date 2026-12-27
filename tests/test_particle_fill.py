@@ -1,46 +1,38 @@
 import pytest
 import torch
 
-from joint_training.data.scene import face_surfaces, make_scene
+from joint_training.data.scene import make_scene
+from joint_training.data.depth_noise import without_depth_noise
 from joint_training.particle_fill import _Voxels, fill_particles, relative_volume
 
 
-def _scene(shift=0.0):
-    corners = torch.tensor([
-        [[0.0, 0.0, 0.0], [0.02, 0.0, 0.0], [0.0, 0.01, 0.0]],
-        [[0.0, 0.0, 0.02], [0.02, 0.0, 0.02], [0.0, 0.01, 0.02]],
-    ]) + shift
-    return make_scene(torch.ones(1), (0.0, -9.8, 0.0), surfaces=face_surfaces(
-        corners.expand(2, 2, 3, 3), torch.ones(2, dtype=torch.bool), torch.tensor([0.005])))
+def _scene():
+    return make_scene(torch.ones(1), (0.0, -9.8, 0.0))
 
 
 def _batch(*scenes):
     return {key: torch.stack([scene[key] for scene in scenes]) for key in scenes[0]}
 
 
-def test_hidden_grip_material_and_sparse_sheets_are_filled() -> None:
+def test_sparse_sheets_are_filled() -> None:
     sheet = torch.cartesian_prod(torch.arange(12) * 0.005 + 0.02, torch.tensor([0.005]), torch.arange(8) * 0.005 - 0.01)
     extra, mask = fill_particles(sheet[None], torch.ones(1, len(sheet), dtype=torch.bool), _batch(_scene()))
-    extra = extra[mask]
-    held = extra[:, 0] < 0.015  # beyond this, midpoints join the grip to the sheet
-    assert held.sum() >= 40
-    assert ((extra[held, 2] - 0.01).abs() < 0.0026).all()  # as thick as the tightest gap, centred
-    cloud = torch.cat((sheet, extra))
+    cloud = torch.cat((sheet, extra[mask]))
     assert torch.cdist(sheet, cloud).topk(2, largest=False).values[:, 1].median() < 0.0045
+    assert cloud[:, 1].std() < 1e-6 and (cloud.amin(0) >= sheet.amin(0) - 1e-6).all()  # nothing beyond the sheet
 
 
-def test_scenes_are_filled_independently_and_far_objects_get_no_grip_material() -> None:
+def test_scenes_are_filled_independently() -> None:
     line = torch.stack((torch.arange(20) * 0.005 + 0.02, torch.full((20,), 0.005), torch.full((20,), 0.01)), -1)
     active = torch.ones(1, 20, dtype=torch.bool)
     alone, alone_mask = fill_particles(line[None], active, _batch(_scene()))
-    far = line + 0.5
-    both, mask = fill_particles(torch.stack((line, far)), active.expand(2, -1), _batch(_scene(), _scene()))
+    both, mask = fill_particles(torch.stack((line, line + 0.5)), active.expand(2, -1), _batch(_scene(), _scene()))
     order = lambda x: x[torch.argsort(x[:, 0] * 1e4 + x[:, 1] * 1e2 + x[:, 2])]
     torch.testing.assert_close(order(both[0][mask[0]]), order(alone[alone_mask]))
     assert (both[1][mask[1]] > 0.45).all()
 
 
-def test_scenes_without_surfaces_are_accepted() -> None:
+def test_scenes_without_bodies_are_accepted() -> None:
     scene = make_scene(torch.ones(1), (0.0, -9.8, 0.0))
     points = torch.rand(1, 30, 3) * 0.02
     fill_particles(points, torch.ones(1, 30, dtype=torch.bool), _batch(scene))
@@ -88,12 +80,35 @@ def test_only_thin_parts_are_filled_closely_and_weight_stays_even() -> None:
     assert abs(tube_weight_close / tube_weight - 1) < 0.25
 
 
-def test_a_resting_object_seen_from_above_reaches_its_support() -> None:
-    top = torch.cartesian_prod(torch.arange(16) * 0.0025, torch.arange(16) * 0.0025, torch.tensor([0.02]))
-    active = torch.ones(2, len(top), dtype=torch.bool)
-    scenes = _batch(*(make_scene(torch.ones(1), (0.0, 0.0, -9.8), plane=((0.0, 0.0, 0.0), (0.0, 0.0, 1.0)),
-                                 underside_depth_m=depth) for depth in (0.03, 0.01)))
-    extra, mask = fill_particles(torch.stack((top, top)), active, scenes)
-    below = extra[0][mask[0]]
-    assert below[:, 2].min() == pytest.approx(0.00125, abs=1e-5) and below[:, 2].max() < 0.021
-    assert not mask[1].any()
+def test_what_is_seen_from_above_is_completed_to_its_real_thickness() -> None:
+    """The upper half of a bar becomes round, held or lying; a sheet stays thin; nothing passes the support."""
+    angle, along = torch.meshgrid(torch.linspace(0, 3.1416, 40), torch.arange(0, 0.12, 0.002), indexing="ij")
+    bar = torch.stack((along, 0.015 * angle.cos(), 0.015 * angle.sin()), -1).flatten(0, 1)
+    sheet = torch.cartesian_prod(torch.arange(60) * 0.002, torch.arange(40) * 0.002, torch.tensor([0.003]))
+    up = lambda height: torch.tensor([0.0, 0.0, height])
+    clouds = [bar + up(0.2), bar + up(0.015), bar + up(0.005), sheet, sheet + up(0.2)]
+    count = max(map(len, clouds))
+    points = torch.stack([torch.cat((cloud, cloud[:1].expand(count - len(cloud), 3))) for cloud in clouds])
+    active = torch.arange(count)[None] < torch.tensor([len(cloud) for cloud in clouds])[:, None]
+    seen_from_above = make_scene(torch.ones(1), (0.0, 0.0, -9.8), plane=((0.0, 0.0, 0.0), (0.0, 0.0, 1.0)), underside_hidden=True)
+    extra, mask = fill_particles(points, active, _batch(*[seen_from_above] * len(clouds)))
+    every, on = torch.cat((points, extra), 1), torch.cat((active, mask), 1)
+    volume = (relative_volume(every, on, 0.0025) * on).sum(1) * 0.0025**3
+    lowest = every[..., 2].masked_fill(~on, torch.inf).amin(1)
+    full = 3.1416 * 0.015**2 * 0.12
+    assert volume[:2].tolist() == pytest.approx([full, full], rel=0.25)
+    assert lowest[:2].tolist() == pytest.approx([0.185, 0.0], abs=0.004)
+    assert volume[2] < 0.9 * volume[0] and lowest[2] >= 0
+    assert (volume[3:] < 0.12 * 0.08 * 0.005).all()
+
+
+def test_depth_noise_is_removed_from_sheets_and_round_shapes_stay() -> None:
+    torch.manual_seed(0)
+    sheet = torch.rand(4000, 3) * torch.tensor([0.2, 0.0, 0.2])
+    sheet[:, 1] = 0.002 * torch.randn(4000)
+    assert without_depth_noise(sheet, 0.003)[:, 1].std() < 0.001
+    angle = torch.rand(4000) * torch.pi
+    bar = torch.stack((0.012 * angle.cos(), 0.012 * angle.sin(), torch.rand(4000) * 0.2), 1)
+    assert without_depth_noise(bar, 0.003)[:, :2].norm(dim=1).mean().item() == pytest.approx(0.012, abs=2e-4)
+    cord = torch.stack((0.003 * (2 * angle).cos(), 0.003 * (2 * angle).sin(), torch.rand(4000) * 0.2), 1)
+    torch.testing.assert_close(without_depth_noise(cord, 0.003), cord)

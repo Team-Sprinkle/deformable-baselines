@@ -76,12 +76,16 @@ python -m joint_training.main config_name=empm_deform360 backend=physgm mpm=empm
 
 `mpm=empm` is the default. It simulates batches in metres and seconds and knows
 no dataset names: gravity, recorded frame intervals, the support plane and the
-contact surfaces arrive in `batch["scene"]`, which each dataset builds
-(`data/scene.py`, `data/deform360_scene.py`). `particle_fill.py` adds the
-material hidden by grippers, fills sparse sheets and closed shapes, and fills parts
-thinner than `thin_below_m` more closely with proportionally smaller particles. `scene_mpm.py` holds the
-solver and its gradients. `mpm.config.train_with_hold_labels=true` uses tactile
-grasp labels in training mode only; evaluation never reads them.
+moving bodies (fingers, hands) arrive in `batch["scene"]`, which each dataset builds
+(`data/scene.py`, `data/deform360_scene.py`, `data/empm.py`). Bodies and support
+follow one contact law: no penetration, and Coulomb friction on the normal force,
+with which a body may also be pressed on. What a gripper closes on moves
+with it until it opens. `postprocess.py` completes the object the same way for every
+dataset: `particle_fill.py` adds the material that no camera saw, with closer and
+proportionally smaller particles in parts thinner than `thin_below_m`, and
+`rest_shape.py` finds how ropes and cloths that are first seen bent differ from their
+straight or flat shape. Camera noise is removed by the dataset itself. `scene_mpm.py` holds the
+solver and its gradients.
 
 `mpm=empm_native` keeps the released EMPM solver, its scaled coordinates and its
 contact boxes for comparison (`empm_native_simulator.py`). It requires batch

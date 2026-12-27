@@ -22,7 +22,7 @@ from .common import (
     transform_camera_poses,
 )
 from .deform360_grippers import load_deform360_grippers
-from .deform360_scene import Deform360SceneConfig, deform360_scene, lift_to_table
+from .deform360_scene import Deform360SceneConfig, deform360_scene, lift_to_table, smooth_first_frame
 from .schema import validate_unified_sample
 
 
@@ -55,7 +55,6 @@ class Deform360DatasetConfig:
     include_scene: bool = False
     max_grippers: int = 2
     scene: Deform360SceneConfig = Deform360SceneConfig()
-    hold_labels_root: str | Path | None = None
 
 
 class Deform360Dataset(Dataset):
@@ -170,15 +169,15 @@ class Deform360Dataset(Dataset):
             if self.config.include_scene:
                 rollout["object_points_m"] = lift_to_table(rollout["object_points_m"], self.config.scene.floor_y_m)
                 total_frames = rollout["object_points_m"].shape[0]
-                labels = self.config.hold_labels_root
                 scene, times = deform360_scene(
                     episode_dir, self._dynamic_frame_indices(frame_index, total_frames), total_frames,
                     gripper_count=self.config.max_grippers, config=self.config.scene,
-                    hold_labels=None if labels is None else Path(labels) / episode_dir.parent.name / f"{episode_dir.name}.npz",
                 )
             rollout = self._slice_rollout(rollout, frame_index)
             if self.config.include_scene:
                 rollout["timestamps_s"] = times
+                rollout["object_points_m"] = smooth_first_frame(
+                    rollout["object_points_m"], rollout["point_visibility"], self.config.scene.depth_noise_m)
             capacity = self.config.initial_surface_capacity
             if capacity is not None:
                 visible = rollout["point_visibility"][0].bool()
