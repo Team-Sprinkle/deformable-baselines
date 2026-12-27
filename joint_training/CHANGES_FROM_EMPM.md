@@ -54,9 +54,18 @@ below the table. Enclosed space is filled.
 
 ## 6. Engineering
 
-Batches in metres and seconds, gradients by replaying segments, and substeps recorded once and sent to the GPU
-together. The last one and a faster natural-shape search take the doll from 53 to 15 s with the same result.
-EMPM clips did not get faster.
+Batches in metres and seconds, and gradients by replaying segments. For speed, with the same results:
+
+- Substeps are recorded once and sent to the GPU together.
+- The search for the part of a hand that touches stops as soon as one of its planes gives the answer. EMPM hands
+  have about 50 parts of 64 planes.
+- From 20,000 particles on, 8 neighbours are added up before they are written to the grid.
+- The natural shape is computed only near thin parts, from nearby points.
+
+Tried without success: a grid only around the object (no gain) and fewer particles inside thick bodies (10 to 15%
+faster, but other results). Twice the time step or 5 mm particle spacing blow up the climbing rope.
+
+`scripts/joint_training/golden_check.py` compares motion, gradients and time with a trusted version in half a minute.
 
 ## Does not generalize yet
 

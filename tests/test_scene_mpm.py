@@ -364,3 +364,46 @@ def test_captured_substeps_give_the_same_motion(monkeypatch) -> None:
     captured = run()
     monkeypatch.setattr(module, "GRAPH_SUBSTEPS", 10**6)
     torch.testing.assert_close(captured, run(), atol=2e-5, rtol=0)
+
+
+def test_skipping_far_parts_changes_nothing(monkeypatch) -> None:
+    import joint_training.scene_mpm as module
+
+    # Many small boxes of a hand, some of them turned, squeeze a block from both sides.
+    x = block((0.04, 0.02, 0.02))
+    boxes = [(0.006, 0.004, 0.005)] * 24
+    s = scene(9, boxes=boxes, gravity=(0.0, -9.8, 0.0))
+    generator = torch.Generator().manual_seed(0)
+    place = torch.rand(24, 3, generator=generator).to(CUDA) * torch.tensor([0.05, 0.0, 0.03], device=CUDA) - torch.tensor([0.025, 0.0, 0.015], device=CUDA)
+    side = torch.where(torch.arange(24, device=CUDA) % 2 == 0, 1.0, -1.0)
+    s.body_position[0] = x.mean(0) + place
+    s.body_position[0, ..., 1] += side * torch.linspace(0.016, 0.011, 9, device=CUDA)[:, None]
+    s.body_rotation[0] = torch.linalg.qr(torch.randn(24, 3, 3, generator=generator).to(CUDA)).Q
+    run = lambda: simulate(x[None], values(1e5), values(0.3), s, CONFIG)["positions"]
+    quick = run()
+    assert (quick[0, -1] - x).norm(dim=1).max() > 0.002
+    monkeypatch.setattr(module, "part_reach", lambda planes: torch.full(planes.shape[:2], 1e9, device=planes.device))
+    torch.testing.assert_close(quick, run(), atol=2e-5, rtol=0)
+
+
+def test_the_reach_of_a_box_is_its_corner() -> None:
+    from joint_training.scene_mpm import TOUCH_M, part_reach
+
+    s = scene(2, boxes=[(0.02, 0.03, 0.06)])
+    reach = part_reach(s.body_planes)
+    corner = torch.stack([s.body_planes[0, 0, s.body_planes[0, 0, :, a].abs() > 0.5, 3].max() for a in range(3)])
+    assert (corner + TOUCH_M).norm().item() <= reach.item() <= 1.02 * (corner + TOUCH_M).norm().item()
+    assert part_reach(s.body_planes[:, :, :4]).item() > 1e8  # open on one side
+
+
+def test_adding_up_neighbours_first_gives_the_same_motion(monkeypatch) -> None:
+    import joint_training.scene_mpm as module
+
+    x = block((0.04, 0.02, 0.02))
+    order = torch.randperm(len(x), generator=torch.Generator().manual_seed(0)).to(CUDA)  # any order goes in and comes out
+    x, s = x[order], gripped(8)
+    run = lambda: simulate(x[None], values(1e5), values(0.3), s, FIXED)["positions"]
+    single = run()
+    torch.testing.assert_close(single[0, 0], x, atol=1e-6, rtol=0)
+    monkeypatch.setattr(module, "MANY", 1)
+    torch.testing.assert_close(run(), single, atol=2e-5, rtol=0)

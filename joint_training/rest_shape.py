@@ -85,20 +85,29 @@ def bent_from_rest(points, active):
     around = torch.zeros(int(cell.max()) + 1, 4, device=cloud.device).index_add_(0, cell, cloud)
     around = around / torch.bincount(cell)[:, None]  # one point for each filled cell: equal weight for equal volume
 
-    middle = torch.empty_like(around)
+    middle, thin_cell = torch.empty_like(around), torch.zeros(len(around), dtype=torch.bool, device=around.device)
     for group in _groups(around):
         part = around[group]
         near, kept = _neighbours(part, around)
         spread, axes = _axes(near, around[kept, :3])
         cord, sheet = _kinds(spread, near.sum(1))
+        thin_cell[group] = cord | sheet
         local = torch.einsum("pni,pij->pnj", around[kept, :3][None] - part[:, None, :3], axes) / REACH_M
         zero = torch.zeros_like(part[:, :1])
         shift = torch.cat((_line(near, local)[:, 0], zero), 1) * cord[:, None]
         shift = shift + torch.cat((_surface(near, local)[:, :1], zero, zero), 1) * sheet[:, None]
         middle[group] = torch.cat((part[:, :3] + REACH_M * torch.einsum("pij,pj->pi", axes, shift), part[:, 3:]), 1)
 
+    # Only what lies in or next to a thin cell can be thin itself.
+    beside, thin_cells = torch.zeros_like(thin_cell), around[thin_cell]
+    for group in _groups(around):
+        close = ((thin_cells >= around[group].amin(0) - 0.01) & (thin_cells <= around[group].amax(0) + 0.01)).all(1)
+        if close.any():
+            beside[group] = (torch.cdist(around[group], thin_cells[close], compute_mode="donot_use_mm_for_euclid_dist") < 0.01).any(1)
+    candidates = beside[cell].nonzero()[:, 0]
     result = eye.expand(len(cloud), 3, 3).clone()
-    for group in _groups(cloud):
+    for group in _groups(cloud[candidates]) if len(candidates) else ():
+        group = candidates[group]
         part = cloud[group]
         near, kept = _neighbours(part, around)
         cord, sheet = _kinds(_axes(near, around[kept, :3])[0], near.sum(1))

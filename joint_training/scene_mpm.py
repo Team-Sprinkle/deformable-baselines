@@ -77,6 +77,8 @@ class SceneMPMConfig:
             raise ValueError("A segment needs at least one substep")
 
 
+GROUP = 8  # neighbouring particles that are added up before they go to the grid,
+MANY = 20_000  # from so many particles on; for fewer the GPU has room to take each on its own, which is faster
 GRAPH_SUBSTEPS = 16  # substeps sent to the GPU at once; even, so that they end in the state they started from
 TOUCH_M = 0.0005  # what lies this near to the surface of a body, or inside it, touches it
 SHEAR = 0.57735  # shear stress at which a material flows, over its yield stress when pulled
@@ -171,7 +173,16 @@ class Bodies:
     linear: wp.array2d(dtype=wp.vec3)
     angular: wp.array2d(dtype=wp.vec3)
     planes: wp.array3d(dtype=wp.vec4)
+    reach: wp.array2d(dtype=float)  # nothing farther from ``position`` than this touches the part
     count: int
+
+
+@wp.func
+def internal_stress(f: wp.mat33, turn: wp.mat33, initial: wp.mat33, mu: float, lam: float):
+    """Kirchhoff stress of the deformation ``f`` with the rotation ``turn``, on top of what the first frame carries."""
+    J = wp.determinant(f)
+    tau = 2.0 * mu * (f - turn) * wp.transpose(f) + wp.identity(n=3, dtype=float) * (lam * J * (J - 1.0))
+    return 0.5 * (tau + wp.transpose(tau)) + f * bearable(initial, mu) * wp.transpose(f)
 
 
 @wp.kernel
@@ -185,11 +196,8 @@ def particles_to_grid(
     if active[b, p] == 0:
         return
     inv_dx = 1.0 / dx
-    f = F[b, p]
-    J = wp.determinant(f)
-    tau = 2.0 * mu[b] * (f - closest_rotation(f)) * wp.transpose(f) + wp.identity(n=3, dtype=float) * (lam[b] * J * (J - 1.0))
-    tau = 0.5 * (tau + wp.transpose(tau)) + f * bearable(initial[b, p], mu[b]) * wp.transpose(f)
     base = base_node(x[b, p], inv_dx)
+    tau = internal_stress(F[b, p], closest_rotation(F[b, p]), initial[b, p], mu[b], lam[b])
     fx = x[b, p] * inv_dx - wp.vec3(float(base[0]), float(base[1]), float(base[2]))
     w = spline(fx)
     dw = spline_slope(fx)
@@ -204,6 +212,60 @@ def particles_to_grid(
                 wp.atomic_add(momentum, b, base[0] + i, base[1] + j, base[2] + k,
                               weight * density[b] * (v[b, p] + C[b, p] * offset) - step[b] * (tau * slope))
                 wp.atomic_add(mass, b, base[0] + i, base[1] + j, base[2] + k, weight * density[b])
+
+
+Nodes = wp.types.matrix(shape=(27, 4), dtype=wp.float32)  # momentum and mass on the 27 nodes of a particle
+
+
+@wp.func
+def hand_over(held: Nodes, b: int, base: wp.vec3i, momentum: wp.array4d(dtype=wp.vec3), mass: wp.array4d(dtype=float)):
+    for i in range(3):
+        for j in range(3):
+            for k in range(3):
+                n = 9 * i + 3 * j + k
+                wp.atomic_add(momentum, b, base[0] + i, base[1] + j, base[2] + k, wp.vec3(held[n, 0], held[n, 1], held[n, 2]))
+                wp.atomic_add(mass, b, base[0] + i, base[1] + j, base[2] + k, held[n, 3])
+
+
+@wp.kernel
+def groups_to_grid(
+    x: wp.array2d(dtype=wp.vec3), v: wp.array2d(dtype=wp.vec3), C: wp.array2d(dtype=wp.mat33), F: wp.array2d(dtype=wp.mat33),
+    active: wp.array2d(dtype=int), volume: wp.array2d(dtype=float), initial: wp.array2d(dtype=wp.mat33), mu: wp.array(dtype=float), lam: wp.array(dtype=float),
+    step: wp.array(dtype=float), density: wp.array(dtype=float), dx: float, size: int,
+    momentum: wp.array4d(dtype=wp.vec3), mass: wp.array4d(dtype=float),
+):
+    """``particles_to_grid`` for ``size`` neighbours at a time, which mostly share their nodes: far fewer writes."""
+    b, group = wp.tid()
+    inv_dx = 1.0 / dx
+    held = Nodes()
+    at = wp.vec3i(-1, -1, -1)
+    for p in range(group * size, wp.min((group + 1) * size, x.shape[1])):
+        if active[b, p] != 0:
+            base = base_node(x[b, p], inv_dx)
+            if base[0] != at[0] or base[1] != at[1] or base[2] != at[2]:
+                if at[0] >= 0:
+                    hand_over(held, b, at, momentum, mass)
+                held = Nodes()
+                at = base
+            tau = internal_stress(F[b, p], closest_rotation(F[b, p]), initial[b, p], mu[b], lam[b])
+            fx = x[b, p] * inv_dx - wp.vec3(float(base[0]), float(base[1]), float(base[2]))
+            w = spline(fx)
+            dw = spline_slope(fx)
+            share = volume[b, p]
+            for i in range(3):
+                for j in range(3):
+                    for k in range(3):
+                        offset = (wp.vec3(float(i), float(j), float(k)) - fx) * dx
+                        weight = share * w[i, 0] * w[j, 1] * w[k, 2]
+                        slope = wp.vec3(dw[i, 0] * w[j, 1] * w[k, 2], w[i, 0] * dw[j, 1] * w[k, 2], w[i, 0] * w[j, 1] * dw[k, 2]) * inv_dx * share
+                        add = weight * density[b] * (v[b, p] + C[b, p] * offset) - step[b] * (tau * slope)
+                        n = 9 * i + 3 * j + k
+                        held[n, 0] = held[n, 0] + add[0]
+                        held[n, 1] = held[n, 1] + add[1]
+                        held[n, 2] = held[n, 2] + add[2]
+                        held[n, 3] = held[n, 3] + weight * density[b]
+    if at[0] >= 0:
+        hand_over(held, b, at, momentum, mass)
 
 
 @wp.func
@@ -229,13 +291,18 @@ def turned(axis: wp.vec3, v: wp.vec3):
 
 
 @wp.func
-def distance_to(s: Bodies, b: int, q: int, at: wp.vec3, t: float):
-    """Distance of ``at`` from the surface of part q, negative inside."""
+def distance_to(s: Bodies, b: int, q: int, at: wp.vec3, t: float, enough: float):
+    """Distance of ``at`` from the surface of part q, negative inside; or some value from ``enough`` on, if it is that far.
+
+    Hands have parts with dozens of planes. One plane is often all it takes to know that a part does not matter.
+    """
     local = wp.transpose(s.rotation[b, q]) * turned(-t * s.angular[b, q], at - s.position[b, q] - t * s.linear[b, q])
     distance = float(-1.0e9)
     for k in range(s.planes.shape[2]):
         plane = s.planes[b, q, k]
         distance = wp.max(distance, wp.dot(wp.vec3(plane[0], plane[1], plane[2]), local) - plane[3])
+        if distance >= enough:
+            return distance
     return distance
 
 
@@ -259,8 +326,9 @@ def mark_touched(
     b, p = wp.tid()
     if active[b, p] == 0:
         return
+    now = float(clock[0] + substep) * step[b]
     for q in range(s.count):
-        if distance_to(s, b, q, x[b, p], float(clock[0] + substep) * step[b]) < TOUCH_M:
+        if wp.length(x[b, p] - s.position[b, q] - now * s.linear[b, q]) < s.reach[b, q] and distance_to(s, b, q, x[b, p], now, TOUCH_M) < TOUCH_M:
             base = base_node(x[b, p], 1.0 / dx)
             w = spline(x[b, p] / dx - wp.vec3(float(base[0]), float(base[1]), float(base[2])))
             for i in range(3):
@@ -277,11 +345,16 @@ def nearest_part(s: Bodies, b: int, at: wp.vec3, t: float):
     found = int(0)
     nearest = float(1.0e9)
     for q in range(s.count):
-        distance = distance_to(s, b, q, at, t)
+        distance = distance_to(s, b, q, at, t, nearest)
         if distance < nearest:
             nearest = distance
             found = q
     return found
+
+
+@wp.func_grad(nearest_part)
+def adj_nearest_part(s: Bodies, b: int, at: wp.vec3, t: float, adj_ret: int):
+    pass  # which part it is does not vary smoothly
 
 
 @wp.func
@@ -397,6 +470,30 @@ def rotation_vector(turn: torch.Tensor) -> torch.Tensor:
     return sine * (angle / size.clamp_min(1e-12))[..., None]
 
 
+def part_reach(planes: torch.Tensor) -> torch.Tensor:
+    """``Bodies.reach`` (B, G) of convex parts with ``planes`` (B, G, K, 4).
+
+    The reach is that of the farthest corner, where three planes meet inside all others. A part without an end
+    in some direction, or without corners, gets an endless reach and is never skipped.
+    """
+    planes = planes.double()
+    normal, offset = planes[..., :3], planes[..., 3] + TOUCH_M
+    device, count = planes.device, planes.shape[2]
+    endless = torch.full(planes.shape[:2], 1.0e9, device=device, dtype=planes.dtype)
+    if count < 4 or not planes.shape[1]:
+        return endless.float()
+    three = torch.combinations(torch.arange(count, device=device), 3)
+    meet, at = normal[:, :, three], offset[:, :, three]
+    real = torch.linalg.det(meet).abs() > 1e-6
+    corner = torch.linalg.solve(torch.where(real[..., None, None], meet, torch.eye(3, device=device, dtype=planes.dtype)), at)
+    inside = (torch.einsum("bgmi,bgki->bgmk", corner, normal) <= offset[:, :, None] + 1e-6).all(-1) & real
+    reach = corner.norm(dim=-1).masked_fill(~inside, 0).amax(-1)
+    directions = torch.cartesian_prod(*[torch.arange(-1, 2, device=device, dtype=planes.dtype)] * 3)
+    directions = torch.nn.functional.normalize(directions[directions.abs().sum(1) > 0], dim=1)
+    bounded = (torch.einsum("bgki,di->bgkd", normal, directions).amax(2) > 0.05).all(-1) & inside.any(-1)
+    return torch.where(bounded, 1.01 * reach, endless).float()
+
+
 def wave_speed(mu: torch.Tensor, lam: torch.Tensor, density: torch.Tensor) -> torch.Tensor:
     return ((lam + 2 * mu) / density).sqrt()
 
@@ -460,6 +557,7 @@ class _Rollout:
         self.plane_friction = wp.from_torch(scene.plane_friction.float().contiguous(), dtype=wp.float32)
         self.density_values, self.density = density, wp.from_torch(density.float().contiguous(), dtype=wp.float32)
         self.plane_point, self.plane_normal = vec(scene.plane_point - self.origin), vec(scene.plane_normal)
+        self.reach = part_reach(scene.body_planes)
         self.scratch = None
         self.taped = None
         self.clock = wp.zeros(1, dtype=wp.int32, device=self.device)  # substeps of this frame that captured graphs have done
@@ -496,6 +594,7 @@ class _Rollout:
         out.position = vec(first[:, near] - self.origin[:, None], wp.vec3)
         out.rotation, out.linear, out.angular = vec(now, wp.mat33), vec(linear, wp.vec3), vec(angular, wp.vec3)
         out.planes = vec(scene.body_planes[:, near], wp.vec4)
+        out.reach = wp.from_torch(self.reach[:, near].contiguous(), dtype=wp.float32)
         out.count = len(near)
         return out
 
@@ -523,13 +622,16 @@ class _Rollout:
         make = lambda dtype: wp.zeros((self.batch, *self.shape), dtype=dtype, device=self.device, requires_grad=grad)
         return make(wp.vec3), make(wp.float32), make(wp.vec3), wp.zeros((self.batch, *self.shape), dtype=wp.float32, device=self.device)
 
-    def step(self, before, after, grids, material, step, bodies, substep):
+    def step(self, before, after, grids, material, step, bodies, substep, grouped=False):
         c, momentum, mass, velocity, touched = self.config, *grids
         if bodies.count:
             wp.launch(mark_touched, dim=(self.batch, self.count), device=self.device, record_tape=False,
                       inputs=[before.x, self.active, bodies, step, substep, self.clock, c.dx, self.volume, self.density], outputs=[touched])
-        wp.launch(particles_to_grid, dim=(self.batch, self.count), device=self.device, inputs=[
-            before.x, before.v, before.C, before.F, self.active, self.volume, self.initial, *material, step, self.density, c.dx], outputs=[momentum, mass])
+        values = [before.x, before.v, before.C, before.F, self.active, self.volume, self.initial, *material, step, self.density, c.dx]
+        if grouped and self.batch * self.count >= MANY:
+            wp.launch(groups_to_grid, dim=(self.batch, math.ceil(self.count / GROUP)), device=self.device, inputs=[*values, GROUP], outputs=[momentum, mass], record_tape=False)
+        else:
+            wp.launch(particles_to_grid, dim=(self.batch, self.count), device=self.device, inputs=values, outputs=[momentum, mass])
         wp.launch(update_grid, dim=(self.batch, *self.shape), device=self.device, inputs=[
             momentum, mass, self.gravity, self.plane_point, self.plane_normal, bodies, step, substep, self.clock, c.dx, self.density,
             self.plane_friction, touched, self.yield_stress, self.viscosity, c.particle_volume_m3], outputs=[velocity])
@@ -542,7 +644,7 @@ class _Rollout:
         A recording keeps its scalars and its arrays. What changes between frames is therefore copied into the
         arrays that it was made with, and the time within the frame is counted on the GPU.
         """
-        names = ("position", "rotation", "linear", "angular", "planes")
+        names = ("position", "rotation", "linear", "angular", "planes", "reach")
         if bodies.count not in self.graphs:
             own, own_step = Bodies(), wp.clone(step)
             own.count = bodies.count
@@ -554,7 +656,7 @@ class _Rollout:
                 for index in range(GRAPH_SUBSTEPS):
                     for grid in grids:
                         grid.zero_()
-                    self.step(now, following, grids, material, own_step, own, index)
+                    self.step(now, following, grids, material, own_step, own, index, grouped=True)
                     now, following = following, now
                 wp.launch(tick, dim=1, inputs=[self.clock, GRAPH_SUBSTEPS], device=self.device, record_tape=False)
             self.graphs[bodies.count] = capture.graph, own, own_step, material
@@ -584,7 +686,7 @@ class _Rollout:
                 kept.append((substep, now.read()))
             for grid in grids:
                 grid.zero_()
-            self.step(now, following, grids, material, step, bodies, substep)
+            self.step(now, following, grids, material, step, bodies, substep, grouped=True)
             now, following = following, now
         return kept if keep_every else now.read()
 
@@ -617,9 +719,21 @@ class _Rollout:
         return states[0].adjoint(), wp.to_torch(mu.grad).clone(), wp.to_torch(lam.grad).clone()
 
 
+def placed(values: torch.Tensor, order: torch.Tensor) -> torch.Tensor:
+    """``values`` (B, N, ...) in the ``order`` (B, N)."""
+    return values.gather(1, order.view(*order.shape, *[1] * (values.ndim - 2)).expand_as(values)).contiguous()
+
+
 class _SceneRollout(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x0, mu, lam, active, volume, yield_stress, viscosity, density, scene, config, bent):
+        # Particles that lie together stand together in the list, for ``groups_to_grid``.
+        cell = torch.floor((x0 - torch.where(active[..., None], x0, torch.inf).amin(1, keepdim=True)) / config.dx).long()
+        extent = cell[active].amax(0) + 2
+        order = ((cell[..., 0] * extent[1] + cell[..., 1]) * extent[2] + cell[..., 2]).masked_fill(~active, torch.iinfo(torch.long).max).argsort(dim=1, stable=True)
+        back = order.argsort(1)
+        x0, active, volume = placed(x0, order), active.gather(1, order), volume.gather(1, order)
+        bent = None if bent is None else placed(bent, order)
         run = _Rollout(scene, x0, active, volume, yield_stress, viscosity, density, config)
         batch, count = x0.shape[:2]
         identity = torch.eye(3, device=x0.device).expand(batch, count, 3, 3)
@@ -637,11 +751,11 @@ class _SceneRollout(torch.autograd.Function):
             states.append(state)
             substeps.append(steps)
         run.scratch, run.graphs = None, {}
-        ctx.run, ctx.states, ctx.substeps = run, states, substeps
+        ctx.run, ctx.states, ctx.substeps, ctx.order, ctx.back = run, states, substeps, order, back
         ctx.save_for_backward(mu, lam)
         ctx.set_materialize_grads(False)
-        positions = torch.stack([s[0] for s in states], 1) + run.origin[:, None, None]
-        return positions, torch.stack([s[3] for s in states], 1), torch.tensor(substeps)
+        positions = torch.stack([placed(s[0], back) for s in states], 1) + run.origin[:, None, None]
+        return positions, torch.stack([placed(s[3], back) for s in states], 1), torch.tensor(substeps)
 
     @staticmethod
     def backward(ctx, grad_x, grad_F, _substeps):
@@ -651,8 +765,8 @@ class _SceneRollout(torch.autograd.Function):
         adjoint = zeros
 
         def add_output(adjoint, frame):
-            x = adjoint[0] if grad_x is None else adjoint[0] + grad_x[:, frame]
-            F = adjoint[3] if grad_F is None else adjoint[3] + grad_F[:, frame]
+            x = adjoint[0] if grad_x is None else adjoint[0] + placed(grad_x[:, frame], ctx.order)
+            F = adjoint[3] if grad_F is None else adjoint[3] + placed(grad_F[:, frame], ctx.order)
             return x, adjoint[1], adjoint[2], F
 
         material = tuple(wp.from_torch(v.contiguous(), dtype=wp.float32) for v in (mu, lam))
@@ -670,7 +784,7 @@ class _SceneRollout(torch.autograd.Function):
         ctx.states = None
         if not all(torch.isfinite(v).all() for v in (grad_mu, grad_lam, adjoint[0])):
             raise FloatingPointError("Simulator gradient is not finite")
-        return adjoint[0], grad_mu, grad_lam, None, None, None, None, None, None, None, None
+        return placed(adjoint[0], ctx.back), grad_mu, grad_lam, None, None, None, None, None, None, None, None
 
 
 def simulate(x0, E_pa, nu, scene: Scene, config: SceneMPMConfig = SceneMPMConfig(), active=None, volume=None, yield_stress_pa=None, viscosity_pa_s=None, density=None, bent=None):
