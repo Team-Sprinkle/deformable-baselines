@@ -219,7 +219,10 @@ def restore_hidden_volume(points, active, volume, scene: Mapping[str, torch.Tens
 
     if not near.any() or not rest.any():
         return volume
-    typical = around(rest)[0].nanmedian(1, keepdim=True).values
+    # The same as nanmedian, which has no deterministic version on the GPU. Sorting puts nan last.
+    amount = around(rest)[0]
+    middle = ((~amount.isnan()).sum(1, keepdim=True) - 1).clamp_min(0) // 2
+    typical = amount.sort(1).values.gather(1, middle)
     amount, index = around(near)
     factor = (typical / amount).nan_to_num(nan=1.0).clamp_min(1.0)
     return volume * torch.ones_like(volume).scatter_reduce(1, index, factor, "amax")
