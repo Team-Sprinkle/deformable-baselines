@@ -5,3 +5,7 @@ config:
   net: vgg
   background_rgb: ${render_background_rgb}
   max_resolution: 128
+  # How many of the target views LPIPS compares. Its time grows with their number; the other losses use all views.
+  cameras: 4
+  # Drop features of the metric at random while training. The same two images then give another loss every time.
+  dropout: false

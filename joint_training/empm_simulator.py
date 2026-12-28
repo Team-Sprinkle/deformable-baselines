@@ -69,6 +69,9 @@ class EMPMSimulatorConfig:
     # Predict E or nu for every point of the object from the image at its pixel, not one for the whole object.
     E_per_point: bool = False
     nu_per_point: bool = False
+    # Points about this far apart share the E and nu predicted for them, whatever the loss. The simulation resolves
+    # no less than a cell. How much they may differ beyond that is up to MaterialRegularityLoss.
+    material_share_m: float = 0.01
     pixel_feature_dim: int = 128  # of PhysGM's dense head
     align_gaussians_to_observation: bool = True
     gaussian_initialization: str = "physgm"
@@ -115,6 +118,8 @@ class EMPMSimulatorConfig:
             raise ValueError("Poisson-ratio bounds must be ordered below 0.5")
         if not 0 < self.E_mpa_min < self.E_mpa_max:
             raise ValueError("EMPM E bounds must be positive and ordered")
+        if self.material_share_m <= 0:
+            raise ValueError("material_share_m must be positive")
         if self.material_hidden_dim <= 0:
             raise ValueError("material_hidden_dim must be positive")
         if not self.alignment_scale_min <= self.alignment_scale_max:
@@ -449,6 +454,12 @@ class EMPMDifferentiableSimulator(nn.Module):
                 if every.shape != backend_output["gaussians"]["opacity"].shape[:2]:
                     raise ValueError(f"Per-point {name} needs one value for every Gaussian")
                 each = every[rows, gaussian_indices].float()
+                with torch.autocast(device_type=device.type, enabled=False):
+                    # Neighbours share it. Stiffness spans decades, so its mean is taken in logarithms.
+                    each = each.log() if name == "E" else each
+                    each = shared(each[..., None], used, initial_metric.float(), self.config.material_share_m)[..., 0]
+                    spreads["material_log_E" if name == "E" else "material_nu"] = each + math.log(1e6) if name == "E" else each
+                    each = each.exp() if name == "E" else each
                 with torch.no_grad():
                     if name == "E":
                         reported = torch.stack([value[mask].log().mean().exp() for value, mask in zip(each, used)]) * 1e6  # geometric mean
@@ -462,6 +473,7 @@ class EMPMDifferentiableSimulator(nn.Module):
                 else:
                     nu_points, nu = each, reported
             shear_pa, bulk_pa = e_pa / (2.0 * (1.0 + nu)), e_pa / (3.0 * (1.0 - 2.0 * nu))
+            spreads |= {"material_points_m": initial_metric.detach().float(), "material_point_mask": used}
         simulated_metric, deformation, diagnostics = self._rollout(
             initial_metric, point_mask, e_points, nu_points, frames, batch, needs_deformation=gaussian_indices is not None,
             yield_stress=backend_output.get("empm_yield_stress_pa"), viscosity=backend_output.get("empm_viscosity_pa_s"),
@@ -531,11 +543,10 @@ class EMPMDifferentiableSimulator(nn.Module):
         postprocess = Postprocess(self.config.fill_spacing_m, self.config.thin_fill_spacing_m, self.config.thin_below_m, self.config.dx_m)
         with torch.autocast(device_type=initial.device.type, enabled=False):
             whole = postprocess(initial.float(), active, values, kept_bend)
-            if e_pa.ndim == 2:  # stiffness spans decades, so its mean is taken in logarithms
-                e_pa = shared(e_pa.log()[..., None], active, initial, self.config.dx_m)
-                e_pa = spread(e_pa, active, whole.position, whole.active)[..., 0].exp()
+            if e_pa.ndim == 2:
+                e_pa = spread(e_pa.log()[..., None], active, whole.position, whole.active)[..., 0].exp()
             if nu.ndim == 2:
-                nu = spread(shared(nu[..., None], active, initial, self.config.dx_m), active, whole.position, whole.active)[..., 0]
+                nu = spread(nu[..., None], active, whole.position, whole.active)[..., 0]
             velocity = self._initial_velocity(batch, initial, active, whole)
             result = simulate(whole.position, e_pa, nu, scene, self.config.scene_mpm(), whole.active, whole.volume, yield_stress, viscosity, density, whole.bend, needs_deformation, velocity)
         deformation = result["deformation"][:, :, :count] if needs_deformation else None

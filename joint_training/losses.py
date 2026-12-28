@@ -12,6 +12,7 @@ from .loss_components import (
     ChamferTrajectoryLoss,
     DynamicRenderingLoss,
     DynamicLPIPSLoss,
+    MaterialRegularityLoss,
     PhysicsLabelLoss,
     TrackedTrajectoryLoss,
     _zero,
@@ -28,6 +29,8 @@ class PostMPMLossWeights:
     material: float = 0.1
     youngs_modulus: float = 0.01
     poisson_ratio: float = 0.01
+    material_neighbour: float = 0.005
+    material_size: float = 0.002
 
     def by_loss_name(self) -> dict[str, float]:
         return {
@@ -39,6 +42,8 @@ class PostMPMLossWeights:
             "material_loss": self.material,
             "E_loss": self.youngs_modulus,
             "nu_loss": self.poisson_ratio,
+            "material_neighbour_loss": self.material_neighbour,
+            "material_size_loss": self.material_size,
         }
 
 
@@ -61,6 +66,7 @@ class UnifiedTrainingLoss(nn.Module):
                 "rendering": DynamicRenderingLoss(),
                 "perceptual": DynamicLPIPSLoss(),
                 "physics": PhysicsLabelLoss(),
+                "material": MaterialRegularityLoss(),
             }
         modules = {str(name): module for name, module in components.items()}
         if any(not isinstance(module, nn.Module) for module in modules.values()):

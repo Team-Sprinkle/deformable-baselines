@@ -7,3 +7,5 @@ dynamic_lpips: 0.1
 material: 0.1
 youngs_modulus: 0.01
 poisson_ratio: 0.01
+material_neighbour: 0.005
+material_size: 0.002

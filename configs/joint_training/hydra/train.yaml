@@ -10,6 +10,7 @@ defaults:
   - rendering_loss@loss.components.rendering: mse_opacity
   - perceptual_loss@loss.components.perceptual: lpips
   - physics_loss@loss.components.physics: labels
+  - material_loss@loss.components.material: regular
   - loss_weights@loss.weights: joint
   - validator: strict
   - model: unified

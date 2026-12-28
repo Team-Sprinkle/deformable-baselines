@@ -30,6 +30,8 @@ config:
   # nu_per_point cannot be combined with mpm.fixed_nu.
   E_per_point: false
   nu_per_point: false
+  # Points about this far apart always share the E and nu predicted for them. Beyond that, material_loss decides.
+  material_share_m: 0.01
   align_gaussians_to_observation: true
   gaussian_initialization: physgm
   observed_depth_match_radius_px: 3.0

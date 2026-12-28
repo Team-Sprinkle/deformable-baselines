@@ -1,0 +1,12 @@
+# What it costs E and nu of single points to differ from their neighbours and from the usual values.
+# Without E_per_point or nu_per_point both are zero. Their weights are material_neighbour and material_size.
+_target_: joint_training.loss_components.MaterialRegularityLoss
+config:
+  _target_: joint_training.loss_components.MaterialRegularityLossConfig
+  E_mpa: 0.2  # the usual values, the same for every object and solver
+  nu: 0.3
+  nu_unit: 0.1
+  reach_m: 0.02
+  per_m: 0.04
+  neighbours: 16
+  softness: 0.01

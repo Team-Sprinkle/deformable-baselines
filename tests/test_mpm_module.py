@@ -271,6 +271,22 @@ def test_added_points_take_the_mean_of_near_known_ones() -> None:
     assert values.grad[0, 2, 0] == 0 and (values.grad[0, :2, 0] > 1).all()
 
 
+def test_a_wider_share_leaves_less_difference_between_neighbours() -> None:
+    from joint_training.empm_simulator import EMPMSimulatorConfig
+    from joint_training.postprocess import shared
+
+    generator = torch.Generator().manual_seed(2)
+    points = torch.rand(1, 3000, 3, generator=generator) * torch.tensor([0.2, 0.03, 0.03])
+    raw = torch.randn(1, 3000, 1, generator=generator) + (points[..., :1] * 60).sin() * 3
+    known = torch.ones(1, 3000, dtype=torch.bool)
+    apart = torch.cdist(points[0], points[0])
+    pairs = ((apart > 0.01) & (apart < 0.02)).nonzero().T
+    change = [(out[0, pairs[0]] - out[0, pairs[1]]).abs().mean() for out in (shared(raw, known, points, width) for width in (0.01, 0.02, 0.04, 0.08))]
+    assert all(wider < 0.8 * narrower for narrower, wider in zip(change, change[1:]))
+    with pytest.raises(ValueError):
+        EMPMSimulatorConfig(material_share_m=0.0).validate()
+
+
 def test_velocity_comes_from_the_frame_before_only() -> None:
     from joint_training.data.deform360_scene import velocity_from_before
 

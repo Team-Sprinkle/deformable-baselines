@@ -236,3 +236,64 @@ def test_a_batch_gives_the_mean_of_its_objects_alone() -> None:
     whole, alone = losses(slice(None)), [losses(slice(k, k + 1)) for k in range(3)]
     for name in whole:
         assert abs(whole[name].item() - sum(one[name].item() for one in alone) / 3) < 1e-5, name
+
+
+def test_lpips_compares_the_chosen_cameras_and_drops_out_only_when_asked() -> None:
+    drawn = torch.rand(1, 2, 4, 4, 8, 8, requires_grad=True)
+    batch = {"dynamic": {"images": torch.rand(1, 2, 4, 4, 8, 8), "masks": torch.ones(1, 2, 4, 1, 8, 8)}}
+    for cameras, wanted in ((1, [0]), (2, [0, 2]), (4, [0, 1, 2, 3]), (9, [0, 1, 2, 3])):
+        loss = DynamicLPIPSLoss(DynamicLPIPSLossConfig(enabled=False, cameras=cameras))
+        assert loss._chosen_views(4) == wanted
+        object.__setattr__(loss.config, "enabled", True)
+        loss.metric = torch.nn.Sequential(torch.nn.Dropout(0.5))
+        network = loss.metric
+        network.forward = lambda a, b: (network[0](a) - network[0](b)).square().mean((1, 2, 3), keepdim=True)
+        loss.train()
+        assert loss.training and not network.training and not network[0].training
+        object.__setattr__(loss.config, "dropout", True)
+        assert loss.train() is loss and network[0].training
+        assert not loss.eval().metric[0].training
+        object.__setattr__(loss.config, "dropout", False)
+        loss.train()
+        value = loss(_backend(), {"renderings": drawn}, batch)["dynamic_lpips_loss"]
+        slope = torch.autograd.grad(value, drawn)[0]
+        assert [view for view in range(4) if slope[:, :, view].any()] == wanted
+    with pytest.raises(ValueError):
+        DynamicLPIPSLoss(DynamicLPIPSLossConfig(cameras=0))
+
+
+def test_material_loss_follows_its_formula() -> None:
+    import math
+    from joint_training.loss_components import MaterialRegularityLoss, MaterialRegularityLossConfig
+
+    x = torch.arange(200) * 0.001
+    points = torch.stack((x, torch.zeros(200), torch.zeros(200)), -1)[None].repeat(2, 1, 1)
+    mask = torch.ones(2, 200, dtype=torch.bool)
+    mask[1, 150:] = False
+    loss = MaterialRegularityLoss(MaterialRegularityLossConfig(E_mpa=0.2, nu=0.3))
+    usual = torch.full((2, 200), math.log(2e5))
+
+    def value(log_E, nu=None):
+        output = {"material_points_m": points, "material_point_mask": mask, "material_log_E": log_E, "object_points_m": points[:, None]}
+        if nu is not None:
+            output["material_nu"] = nu
+        out = loss({}, output, {})
+        return out["material_neighbour_loss"], out["material_size_loss"]
+
+    assert [part.item() for part in value(usual, torch.full((2, 200), 0.3))] == pytest.approx([0.0, 0.0], abs=1e-6)
+    apart, size = value(usual + math.log(10.0))  # a decade stiffer everywhere
+    assert apart.item() == pytest.approx(0.0, abs=1e-6) and size.item() == pytest.approx(1.0, rel=1e-4)
+    # ln E rises by 1 in 4 cm
+    assert value(usual + x / 0.04)[0].item() == pytest.approx(1.0, abs=0.1)
+    # one step costs about what the same rise costs when spread over the whole length
+    step, slope = (value(usual + 3 * shape)[0].item() for shape in ((x > 0.1).float(), x / x.max()))
+    assert step == pytest.approx(slope, rel=0.5)
+    assert value(usual, torch.full((2, 200), 0.4))[1].item() == pytest.approx(1.0, rel=1e-4)
+    wild = usual.clone()
+    wild[1, 150:] = 99.0  # padding
+    assert [part.item() for part in value(wild)] == pytest.approx([0.0, 0.0], abs=1e-6)
+    log_E = (usual + torch.randn(2, 200)).requires_grad_()
+    sum(value(log_E)).backward()
+    assert log_E.grad.isfinite().all() and not log_E.grad[1, 150:].any()
+    nothing = loss({}, {"object_points_m": points[:, None]}, {})
+    assert nothing["material_neighbour_loss"] == 0 and nothing["material_size_loss"] == 0

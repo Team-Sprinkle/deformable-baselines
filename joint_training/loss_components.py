@@ -264,6 +264,8 @@ class DynamicLPIPSLossConfig:
     background_rgb: tuple[float, float, float] = (1.0, 1.0, 1.0)
     max_resolution: int | None = None
     images_at_once: int = 16  # changes the memory, not the result
+    cameras: int = 4  # how many of the views it compares, evenly spread; all of them when there are fewer
+    dropout: bool = False  # drop features of the metric at random while training, which makes the loss random
 
 
 class DynamicLPIPSLoss(nn.Module):
@@ -273,6 +275,8 @@ class DynamicLPIPSLoss(nn.Module):
         super().__init__()
         self.config = config or DynamicLPIPSLossConfig()
         self.metric = None
+        if self.config.cameras < 1 or self.config.images_at_once < 1:
+            raise ValueError("LPIPS needs at least one camera and one image at once")
         if self.config.enabled:
             try:
                 from kiui.lpips import LPIPS
@@ -280,6 +284,16 @@ class DynamicLPIPSLoss(nn.Module):
                 raise ImportError("Dynamic LPIPS requires kiui") from exc
             self.metric = LPIPS(net=self.config.net).eval()
             self.metric.requires_grad_(False)
+
+    def train(self, mode: bool = True):
+        super().train(mode)
+        if self.metric is not None:
+            self.metric.train(mode and self.config.dropout)
+        return self
+
+    def _chosen_views(self, count: int) -> list[int]:
+        used = min(self.config.cameras, count)
+        return [index * count // used for index in range(used)]
 
     def forward(self, backend_output, mpm_output, batch):
         zero = _zero(backend_output, mpm_output)
@@ -290,11 +304,12 @@ class DynamicLPIPSLoss(nn.Module):
             mpm_output.get("renderings"), torch.Tensor
         ):
             raise RuntimeError("Dynamic LPIPS requires rendered MPM output")
-        rendered = mpm_output["renderings"]
-        target = target.to(rendered.device)
+        rendered = mpm_output["renderings"]  # (B, T, V, C, H, W)
+        views = self._chosen_views(rendered.shape[2])
+        rendered, target = rendered[:, :, views], target[:, :, views].to(rendered.device)
         mask = batch.get("dynamic", {}).get("masks")
         if isinstance(mask, torch.Tensor):
-            mask = mask.to(rendered.device, rendered.dtype)
+            mask = mask[:, :, views].to(rendered.device, rendered.dtype)
             background = torch.tensor(
                 self.config.background_rgb,
                 device=rendered.device,
@@ -321,6 +336,78 @@ class DynamicLPIPSLoss(nn.Module):
         return {
             "dynamic_lpips_loss": _MeanInPieces.apply(predicted_rgb, target_rgb, self.metric, self.config.images_at_once)
         }
+
+
+@dataclass(frozen=True)
+class MaterialRegularityLossConfig:
+    E_mpa: float = 0.2  # the usual values, from which a material has to be drawn away by what it was seen to do
+    nu: float = 0.3
+    nu_unit: float = 0.1  # a change of nu that weighs like one of E by a factor e, and like a decade of E in the size
+    reach_m: float = 0.02  # points nearer than this are neighbours
+    per_m: float = 0.04  # the difference is counted over this distance
+    neighbours: int = 16
+    softness: float = 0.01  # rounds off the absolute value at zero
+    seed: int = 0
+
+    def __post_init__(self):
+        if min(self.E_mpa, self.nu_unit, self.reach_m, self.per_m, self.neighbours, self.softness) <= 0:
+            raise ValueError("Every scale of the material loss must be positive")
+
+
+class MaterialRegularityLoss(nn.Module):
+    """What it costs a predicted material to vary within an object and to be unusual.
+
+    ``material_neighbour_loss`` is the mean of |d ln E| + |d nu| / ``nu_unit`` between near points, over ``per_m``. The
+    absolute value asks no more for one clear border than for a slow change of the same size.
+    ``material_size_loss`` is the mean square of the decades of E and the units of nu away from the usual values.
+    Both are zero for what is not predicted point by point. All objects weigh the same.
+    """
+
+    def __init__(self, config: MaterialRegularityLossConfig | None = None):
+        super().__init__()
+        self.config = config or MaterialRegularityLossConfig()
+
+    def _pairs(self, points, mask):
+        """Neighbours (N, K) of the points (N, 3) of one object, drawn alike every time, and which are real."""
+        generator = torch.Generator(device=points.device).manual_seed(self.config.seed)
+        count = min(self.config.neighbours, len(points))
+        found, real = [], []
+        for start in range(0, len(points), 1024):
+            part = points[start:start + 1024]
+            near = (torch.cdist(part, points) < self.config.reach_m) & mask & mask[start:start + 1024, None]
+            near[torch.arange(len(part)), torch.arange(start, start + len(part))] = False
+            draw = torch.rand(near.shape, generator=generator, device=points.device).masked_fill(~near, -1.0).topk(count, dim=1)
+            found.append(draw.indices)
+            real.append(draw.values >= 0)
+        return torch.cat(found), torch.cat(real)
+
+    def forward(self, backend_output, mpm_output, batch):
+        config, zero = self.config, _zero(backend_output, mpm_output)
+        output = mpm_output or {}
+        # In units in which a difference of one counts the same for both.
+        fields = [
+            (output["material_log_E"], 1.0, math.log(config.E_mpa * 1e6), math.log(10.0))] if "material_log_E" in output else []
+        if "material_nu" in output:
+            fields.append((output["material_nu"], config.nu_unit, config.nu, config.nu_unit))
+        if not fields:
+            return {"material_neighbour_loss": zero, "material_size_loss": zero}
+        points, mask = output["material_points_m"], output["material_point_mask"]
+        with torch.autocast(device_type=points.device.type, enabled=False):
+            apart, unusual = [], []
+            for index in range(len(points)):
+                with torch.no_grad():
+                    other, real = self._pairs(points[index], mask[index])
+                    distance = torch.linalg.vector_norm(points[index][:, None] - points[index][other], dim=-1).clamp_min(1e-3)
+                for value, unit, usual, wide in fields:
+                    value = value[index].float()
+                    change = (value[:, None] - value[other]) / unit
+                    change = (change.square() + config.softness**2).sqrt() - config.softness
+                    apart.append((change * config.per_m / distance * real).sum() / real.sum().clamp_min(1))
+                    unusual.append((((value - usual) / wide).square() * mask[index]).sum() / mask[index].sum().clamp_min(1))
+            return {
+                "material_neighbour_loss": torch.stack(apart).sum() / len(points),
+                "material_size_loss": torch.stack(unusual).sum() / len(points),
+            }
 
 
 @dataclass(frozen=True)
