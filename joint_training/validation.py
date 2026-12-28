@@ -155,6 +155,10 @@ class PipelineValidator:
             "particle_volume_sim",
             "bulk_modulus_pa",
             "shear_modulus_pa",
+            "E_low_pa",
+            "E_high_pa",
+            "nu_low",
+            "nu_high",
         ):
             value = output.get(key)
             if isinstance(value, torch.Tensor):

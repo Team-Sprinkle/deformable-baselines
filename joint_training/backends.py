@@ -44,6 +44,10 @@ class PhysGMBackend(nn.Module):
     def __init__(self, model: nn.Module):
         super().__init__()
         self.model = model
+        self._pixel_features: list[torch.Tensor] = []
+        head = getattr(getattr(model, "dpt_head", None), "scratch", None)
+        if head is not None:  # what the dense head knows of every pixel before it turns that into Gaussians
+            head.output_conv2.register_forward_pre_hook(lambda _, inputs: self._pixel_features.append(inputs[0]))
 
     def train(self, mode: bool = True):
         super().train(mode)
@@ -55,11 +59,18 @@ class PhysGMBackend(nn.Module):
         inputs = dict(extract_physgm_batch(batch))
         # Rendering supervision belongs after MPM in the dynamic wrapper.
         inputs.pop("test_images")
+        self._pixel_features.clear()
         output = self.model(inputs)
         if not isinstance(output, Mapping):
             raise TypeError("PhysGM must return a mapping")
         result = dict(output)
         validate_backend_output(result)
+        if self._pixel_features:
+            scenes = result["gaussians"]["xyz"].shape[0]
+            # (B * V, C, H, W) to (B, V * H * W, C), the order of the Gaussians
+            views = [part.view(scenes, -1, *part.shape[1:]) for part in self._pixel_features]
+            result["pixel_features"] = torch.cat(views, 1).movedim(2, -1).flatten(1, 3)
+            self._pixel_features.clear()
         return result
 
 

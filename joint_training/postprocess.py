@@ -16,7 +16,7 @@ from .particle_fill import fill_particles, relative_volume, restore_hidden_volum
 from .rest_shape import bent_from_rest
 from .reuse import Reuse, fingerprints
 
-PREPARED = Reuse()
+PREPARED, NEAREST = Reuse(), Reuse()
 
 
 @dataclass(frozen=True)
@@ -81,3 +81,59 @@ class Postprocess:
         sizes = (given + active[:, given:].sum(1)).tolist()  # the added ones stand first
         return [(points[index, given:size].clone(), None if volume is None else volume[index, :size].clone(), bend[index, :size].clone())
                 for index, size in enumerate(sizes)]
+
+
+def shared(values: torch.Tensor, known: torch.Tensor, points: torch.Tensor, cell_m: float) -> torch.Tensor:
+    """``values`` (B, G, D) of ``points`` (B, G, 3), each averaged with those about a grid cell around it.
+
+    The known ones go to a grid with the solver's splines and come back. Neighbours thus depend on each other, and
+    nothing varies faster than the simulation can resolve. A value that is the same everywhere stays as it is.
+    """
+    place = points.detach().double() / cell_m
+    place = place - torch.where(known[..., None], place, torch.inf).amin(1, keepdim=True).floor() + 2
+    place = torch.where(known[..., None], place, 2.0)
+    base = (place - 0.5).long()
+    f = (place - base).to(values.dtype)
+    w = torch.stack((0.5 * (1.5 - f) ** 2, 0.75 - (f - 1) ** 2, 0.5 * (f - 0.5) ** 2), -2)  # (B, G, 3, 3), node by axis
+    offset = torch.cartesian_prod(*[torch.arange(3, device=points.device)] * 3)
+    weight = w[..., offset[:, 0], 0] * w[..., offset[:, 1], 1] * w[..., offset[:, 2], 2] * known[..., None]
+    node = base[:, :, None] + offset
+    size = node.amax((0, 1, 2)) + 1
+    scene = torch.arange(len(points), device=points.device)[:, None, None]
+    flat = ((scene * size[0] + node[..., 0]) * size[1] + node[..., 1]) * size[2] + node[..., 2]
+    names, flat = torch.unique(flat, return_inverse=True)
+    amount = weight.new_zeros(len(names)).index_add_(0, flat.flatten(), weight.flatten())
+    total = values.new_zeros(len(names), values.shape[2]).index_add(0, flat.flatten(), (weight[..., None] * values[:, :, None]).flatten(0, 2))
+    mean = total / amount.clamp_min(1e-12)[:, None]
+    return torch.where(known[..., None], (weight[..., None] * mean[flat]).sum(2), values)
+
+
+def spread(values: torch.Tensor, known: torch.Tensor, points: torch.Tensor, active: torch.Tensor, count: int = 8) -> torch.Tensor:
+    """``values`` (B, G, D) of the first G points, for all of ``points`` (B, N, 3): the others take the mean of near ones.
+
+    ``known`` (B, G) says which values exist. Near ones weigh by one over distance. Gradients reach ``values``.
+    """
+    given = values.shape[1]
+    points = points.detach()
+
+    def near(new):
+        found = []
+        for index in new.tolist():
+            source = known[index].nonzero()[:, 0]
+            wanted = active[index].clone()
+            wanted[:given] &= ~known[index]
+            wanted = wanted.nonzero()[:, 0]
+            parts = [torch.cdist(part, points[index, source]).topk(min(count, len(source)), largest=False) for part in points[index, wanted].split(4096)]
+            if not parts:
+                found.append((wanted, wanted.new_zeros(0, 1), points.new_zeros(0, 1)))
+                continue
+            weight = 1 / torch.cat([part.values for part in parts]).clamp_min(1e-5)
+            found.append((wanted, source[torch.cat([part.indices for part in parts])], weight / weight.sum(1, keepdim=True)))
+        return found
+
+    keys = fingerprints(points * active[..., None], active, known)
+    out = torch.cat((values * known[..., None], values.new_zeros(len(points), points.shape[1] - given, values.shape[2])), 1)
+    rows = []
+    for index, (wanted, source, weight) in enumerate(NEAREST(keys, near, points.device)):
+        rows.append(out[index].index_copy(0, wanted, (values[index][source] * weight[..., None]).sum(1)) if len(wanted) else out[index])
+    return torch.stack(rows)

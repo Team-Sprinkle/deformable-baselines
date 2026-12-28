@@ -17,7 +17,7 @@ from torch import nn
 
 from .data.common import transform_points
 from .observed_geometry import observed_gaussian_seeds, observed_surface_gaussian_indices
-from .postprocess import Postprocess
+from .postprocess import Postprocess, shared, spread
 from .scene_mpm import Scene, SceneMPMConfig, simulate
 
 
@@ -66,6 +66,10 @@ class EMPMSimulatorConfig:
     nu_min: float = 0.01
     nu_max: float = 0.45
     material_hidden_dim: int = 32
+    # Predict E or nu for every point of the object from the image at its pixel, not one for the whole object.
+    E_per_point: bool = False
+    nu_per_point: bool = False
+    pixel_feature_dim: int = 128  # of PhysGM's dense head
     align_gaussians_to_observation: bool = True
     gaussian_initialization: str = "physgm"
     observed_depth_match_radius_px: float = 3.0
@@ -132,6 +136,12 @@ def bounded_E_mpa(raw: torch.Tensor, config) -> torch.Tensor:
     return (low + (high - low) * torch.sigmoid(raw + math.log(start / (1 - start)))).exp()
 
 
+def bounded_nu(raw: torch.Tensor, config) -> torch.Tensor:
+    """nu for an unbounded network value; zero gives ``nu_bias``. The gradient never vanishes, as with E."""
+    start = (config.nu_bias - config.nu_min) / (config.nu_max - config.nu_min)
+    return config.nu_min + (config.nu_max - config.nu_min) * torch.sigmoid(raw + math.log(start / (1 - start)))
+
+
 class EMPMMaterialHead(nn.Module):
     """Predict image-conditioned residuals around EMPM's safe defaults."""
 
@@ -151,8 +161,19 @@ class EMPMMaterialHead(nn.Module):
         nn.init.zeros_(self.E_head.bias)
         nn.init.zeros_(self.nu_head.weight)
         nn.init.zeros_(self.nu_head.bias)
+        if config.nu_per_point and fixed_nu is not None:
+            raise ValueError("nu cannot be both fixed and predicted for every point")
+        self.E_point_head = self._point_head(config) if config.E_per_point else None
+        self.nu_point_head = self._point_head(config) if config.nu_per_point else None
         if fixed_nu is not None:
             self.nu_head.requires_grad_(False)
+
+    @staticmethod
+    def _point_head(config: EMPMSimulatorConfig) -> nn.Module:
+        head = nn.Sequential(nn.LayerNorm(config.pixel_feature_dim), nn.Linear(config.pixel_feature_dim, 64), nn.SiLU(), nn.Linear(64, 1))
+        nn.init.zeros_(head[-1].weight)
+        nn.init.zeros_(head[-1].bias)
+        return head
 
     def forward(self, backend_output: Mapping[str, Any]) -> dict[str, torch.Tensor]:
         e_feature = backend_output["E_mu"].float().reshape(-1, 1)
@@ -165,7 +186,19 @@ class EMPMMaterialHead(nn.Module):
         hidden = self.encoder(
             torch.cat([e_feature, nu_feature, material_feature], dim=-1)
         )
-        e_mpa = bounded_E_mpa(self.E_head(hidden).squeeze(-1), self.config)
+        e_raw = self.E_head(hidden).squeeze(-1)
+        e_mpa = bounded_E_mpa(e_raw, self.config)
+        per_point = {}
+        if self.E_point_head is not None or self.nu_point_head is not None:
+            if "pixel_features" not in backend_output:
+                raise KeyError("A material for every point needs the per-pixel features of the backend")
+            pixels = backend_output["pixel_features"].float()
+        if self.E_point_head is not None:
+            per_point["empm_E_mpa_per_gaussian"] = bounded_E_mpa(
+                e_raw[:, None] + self.E_point_head(pixels).squeeze(-1), self.config)
+        if self.nu_point_head is not None:
+            per_point["empm_nu_per_gaussian"] = bounded_nu(
+                self.nu_head(hidden) + self.nu_point_head(pixels).squeeze(-1), self.config)
         e_base_mpa = torch.full_like(e_mpa, self.config.E_mpa_bias)
         e_delta = e_mpa - e_base_mpa
         if self.fixed_nu is None:
@@ -183,6 +216,7 @@ class EMPMMaterialHead(nn.Module):
             "nu_base": nu_base,
             "E_delta_mpa": e_delta,
             "nu_delta": nu_delta,
+            **per_point,
         }
 
 
@@ -404,8 +438,32 @@ class EMPMDifferentiableSimulator(nn.Module):
                 ) * scale[:, None, None] + observed_center
 
         e_pa, nu, bulk_pa, shear_pa = self._decode_material(backend_output, device)
+        spreads, e_points, nu_points = {}, e_pa, nu
+        chosen = {name: backend_output.get(key) for name, key in (("E", "empm_E_mpa_per_gaussian"), ("nu", "empm_nu_per_gaussian"))}
+        if gaussian_indices is not None and any(value is not None for value in chosen.values()):
+            rows = torch.arange(batch_size, device=device)[:, None]
+            used = torch.ones_like(gaussian_indices, dtype=torch.bool) if point_mask is None else point_mask.bool()
+            for name, every in chosen.items():
+                if every is None:
+                    continue
+                if every.shape != backend_output["gaussians"]["opacity"].shape[:2]:
+                    raise ValueError(f"Per-point {name} needs one value for every Gaussian")
+                each = every[rows, gaussian_indices].float()
+                with torch.no_grad():
+                    if name == "E":
+                        reported = torch.stack([value[mask].log().mean().exp() for value, mask in zip(each, used)]) * 1e6  # geometric mean
+                    else:
+                        reported = torch.stack([value[mask].mean() for value, mask in zip(each, used)])
+                    unit, scale = ("_pa", 1e6) if name == "E" else ("", 1.0)
+                    ends = torch.stack([value[mask].quantile(value.new_tensor([0.05, 0.95])) for value, mask in zip(each, used)]) * scale
+                    spreads |= {f"{name}_low{unit}": ends[:, 0], f"{name}_high{unit}": ends[:, 1], f"{name}_points{unit}": each.detach() * scale}
+                if name == "E":
+                    e_points, e_pa = each * 1e6, reported
+                else:
+                    nu_points, nu = each, reported
+            shear_pa, bulk_pa = e_pa / (2.0 * (1.0 + nu)), e_pa / (3.0 * (1.0 - 2.0 * nu))
         simulated_metric, deformation, diagnostics = self._rollout(
-            initial_metric, point_mask, e_pa, nu, frames, batch, needs_deformation=gaussian_indices is not None,
+            initial_metric, point_mask, e_points, nu_points, frames, batch, needs_deformation=gaussian_indices is not None,
             yield_stress=backend_output.get("empm_yield_stress_pa"), viscosity=backend_output.get("empm_viscosity_pa_s"),
             density=backend_output.get("empm_density"), table_friction=backend_output.get("empm_table_friction"),
             kept_bend=backend_output.get("empm_kept_bend"),
@@ -417,6 +475,7 @@ class EMPMDifferentiableSimulator(nn.Module):
             "bulk_modulus_pa": bulk_pa,
             "shear_modulus_pa": shear_pa,
             **diagnostics,
+            **spreads,
         }
         if recorded:
             output["target_object_points_m"] = target_tensor
@@ -456,6 +515,8 @@ class EMPMDifferentiableSimulator(nn.Module):
         Friction belongs to the object as much as to the table: ``table_friction`` (B,) of a known object
         replaces the scene's common value. ``kept_bend`` (B,) is how much of the bend of the first frame has
         become its natural shape, 0 by default: a new rope is straight, a cable stored in a coil is not.
+        ``e_pa`` and ``nu`` are (B,), or (B, N) for the particles of ``initial``. Where the recording starts in the middle of a
+        motion, the object starts with the velocity it has there, ``batch["rollout"]["initial_velocity_m_s"]``.
         """
         if batch.get("scene") is None:
             raise KeyError("The simulator needs batch['scene']. Enable include_scene on the dataset.")
@@ -470,12 +531,33 @@ class EMPMDifferentiableSimulator(nn.Module):
         postprocess = Postprocess(self.config.fill_spacing_m, self.config.thin_fill_spacing_m, self.config.thin_below_m, self.config.dx_m)
         with torch.autocast(device_type=initial.device.type, enabled=False):
             whole = postprocess(initial.float(), active, values, kept_bend)
-            result = simulate(whole.position, e_pa, nu, scene, self.config.scene_mpm(), whole.active, whole.volume, yield_stress, viscosity, density, whole.bend, needs_deformation)
+            if e_pa.ndim == 2:  # stiffness spans decades, so its mean is taken in logarithms
+                e_pa = shared(e_pa.log()[..., None], active, initial, self.config.dx_m)
+                e_pa = spread(e_pa, active, whole.position, whole.active)[..., 0].exp()
+            if nu.ndim == 2:
+                nu = spread(shared(nu[..., None], active, initial, self.config.dx_m), active, whole.position, whole.active)[..., 0]
+            velocity = self._initial_velocity(batch, initial, active, whole)
+            result = simulate(whole.position, e_pa, nu, scene, self.config.scene_mpm(), whole.active, whole.volume, yield_stress, viscosity, density, whole.bend, needs_deformation, velocity)
         deformation = result["deformation"][:, :, :count] if needs_deformation else None
         return result["positions"][:, :, :count], deformation, {
             "substeps_per_frame": result["substeps"].float().mean().to(initial.device),
             "simulated_particles": whole.active.sum(1).float().mean(),
         }
+
+    def _initial_velocity(self, batch, initial, active, whole):
+        """Velocity of all particles (B, N, 3) in the first frame, or None when it is not recorded or zero."""
+        rollout = batch.get("rollout") or {}
+        recorded = rollout.get("initial_velocity_m_s")
+        if recorded is None or not recorded.any():
+            return None
+        source, mask = rollout["object_points_m"][:, 0].float(), rollout["point_visibility"][:, 0].bool()
+        same = source.shape == initial.shape and torch.equal(source, initial.float())
+        recorded = shared(recorded.float(), mask, source, self.config.dx_m)  # single points carry the noise of their depth
+        if same:
+            return spread(recorded, active & mask, whole.position, whole.active)
+        joined = torch.cat((source, whole.position), 1)
+        present = torch.cat((mask, whole.active), 1)
+        return spread(recorded, mask, joined, present)[:, source.shape[1]:]
 
     def _decode_material(
         self, backend_output: Mapping[str, Any], device: torch.device
@@ -551,6 +633,8 @@ class DifferentiableMPM(nn.Module):
     ):
         super().__init__()
         base = config or EMPMSimulatorConfig()
+        if (base.E_per_point or base.nu_per_point) and (base.gaussian_initialization != "observed_surface" or not gaussian_rollout):
+            raise ValueError("A material for every point needs gaussian_initialization 'observed_surface', where recorded points have pixels")
         self.fit_material_directly = material_sequences is not None
         self.material_from_batch = self.fit_material_directly or known_materials is not None
         self.material_head = KnownEMPMMaterial(base, known_materials) if known_materials is not None else (

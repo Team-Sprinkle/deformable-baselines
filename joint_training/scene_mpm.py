@@ -1,6 +1,6 @@
 """Batched, differentiable MPM in metres, seconds and pascals.
 
-The simulator receives particles, one material per scene, and a scene: gravity,
+The simulator receives particles, their material, and a scene: gravity,
 frame intervals, an optional support plane and moving rigid bodies. It has no notion
 of datasets, grippers or hands. The constitutive law is EMPM's fixed-corotated elasticity.
 
@@ -224,7 +224,7 @@ def fits(base: wp.vec3i, x_nodes: int, y_nodes: int, z_nodes: int):
 @wp.kernel
 def particles_to_grid(
     x: wp.array2d(dtype=wp.vec3), v: wp.array2d(dtype=wp.vec3), C: wp.array2d(dtype=wp.mat33), F: wp.array2d(dtype=wp.mat33),
-    active: wp.array2d(dtype=int), volume: wp.array2d(dtype=float), initial: wp.array2d(dtype=wp.mat33), mu: wp.array(dtype=float), lam: wp.array(dtype=float),
+    active: wp.array2d(dtype=int), volume: wp.array2d(dtype=float), initial: wp.array2d(dtype=wp.mat33), mu: wp.array2d(dtype=float), lam: wp.array2d(dtype=float),
     step: wp.array(dtype=float), density: wp.array(dtype=float), dx: float, corner: wp.array(dtype=wp.vec3i), lost: wp.array(dtype=int),
     momentum: wp.array4d(dtype=wp.vec3), mass: wp.array4d(dtype=float),
 ):
@@ -237,7 +237,7 @@ def particles_to_grid(
     if not fits(base, mass.shape[1], mass.shape[2], mass.shape[3]):
         lost[0] = 1
         return
-    tau = internal_stress(F[b, p], closest_rotation(F[b, p]), initial[b, p], mu[b], lam[b])
+    tau = internal_stress(F[b, p], closest_rotation(F[b, p]), initial[b, p], mu[b, p], lam[b, p])
     fx = x[b, p] * inv_dx - wp.vec3(float(place[0]), float(place[1]), float(place[2]))
     w = spline(fx)
     # Only volumes relative to each other matter: they scale mass and stress alike.
@@ -283,7 +283,7 @@ def sum_of_team(value: wp.vec4) -> wp.vec4:
 @wp.kernel(enable_backward=False)
 def teams_to_grid(
     x: wp.array2d(dtype=wp.vec3), v: wp.array2d(dtype=wp.vec3), C: wp.array2d(dtype=wp.mat33), F: wp.array2d(dtype=wp.mat33),
-    active: wp.array2d(dtype=int), volume: wp.array2d(dtype=float), initial: wp.array2d(dtype=wp.mat33), mu: wp.array(dtype=float), lam: wp.array(dtype=float),
+    active: wp.array2d(dtype=int), volume: wp.array2d(dtype=float), initial: wp.array2d(dtype=wp.mat33), mu: wp.array2d(dtype=float), lam: wp.array2d(dtype=float),
     step: wp.array(dtype=float), density: wp.array(dtype=float), dx: float, corner: wp.array(dtype=wp.vec3i), lost: wp.array(dtype=int),
     momentum: wp.array4d(dtype=wp.vec3), mass: wp.array4d(dtype=float),
 ):
@@ -312,7 +312,7 @@ def teams_to_grid(
     if here:
         base = place - corner[b]
         share = volume[b, p]
-        push = internal_stress(F[b, p], closest_rotation(F[b, p]), initial[b, p], mu[b], lam[b]) * (4.0 * inv_dx * inv_dx * step[b] / density[b])
+        push = internal_stress(F[b, p], closest_rotation(F[b, p]), initial[b, p], mu[b, p], lam[b, p]) * (4.0 * inv_dx * inv_dx * step[b] / density[b])
         fx = x[b, p] * inv_dx - wp.vec3(float(place[0]), float(place[1]), float(place[2]))
     w = spline(fx)
     low = lowest_of_team(base)
@@ -514,7 +514,7 @@ def update_grid(
 @wp.kernel
 def grid_to_particles(
     x: wp.array2d(dtype=wp.vec3), F: wp.array2d(dtype=wp.mat33), active: wp.array2d(dtype=int),
-    velocity: wp.array4d(dtype=wp.vec3), step: wp.array(dtype=float), mu: wp.array(dtype=float), yield_stress: wp.array(dtype=float), viscosity: wp.array(dtype=float), dx: float, upper: wp.vec3, corner: wp.array(dtype=wp.vec3i),
+    velocity: wp.array4d(dtype=wp.vec3), step: wp.array(dtype=float), mu: wp.array2d(dtype=float), yield_stress: wp.array(dtype=float), viscosity: wp.array(dtype=float), dx: float, upper: wp.vec3, corner: wp.array(dtype=wp.vec3i),
     x_out: wp.array2d(dtype=wp.vec3), v_out: wp.array2d(dtype=wp.vec3),
     C_out: wp.array2d(dtype=wp.mat33), F_out: wp.array2d(dtype=wp.mat33),
 ):
@@ -548,7 +548,7 @@ def grid_to_particles(
     C_out[b, p] = new_C
     stretched = (wp.identity(n=3, dtype=float) + step[b] * new_C) * F[b, p]
     if yield_stress[b] < ELASTIC:
-        F_out[b, p] = yielded(stretched, closest_rotation(stretched), mu[b], yield_stress[b], viscosity[b], step[b])
+        F_out[b, p] = yielded(stretched, closest_rotation(stretched), mu[b, p], yield_stress[b], viscosity[b], step[b])
     else:
         F_out[b, p] = stretched
 
@@ -893,18 +893,20 @@ def together(x: torch.Tensor, active: torch.Tensor, volume: torch.Tensor, dx: fl
 
 class _SceneRollout(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x0, mu, lam, active, volume, yield_stress, viscosity, density, scene, config, bent, deform):
+    def forward(ctx, x0, mu, lam, active, volume, yield_stress, viscosity, density, scene, config, bent, deform, moving):
         order = together(x0 - torch.where(active[..., None], x0, torch.inf).amin(1, keepdim=True), active, volume, config.dx)
         back = order.argsort(1)
         x0, active, volume = placed(x0, order), active.gather(1, order), volume.gather(1, order)
+        mu, lam = placed(mu, order), placed(lam, order)
+        moving = torch.zeros_like(x0) if moving is None else (placed(moving, order) * active[..., None]).contiguous()
         bent = None if bent is None else placed(bent, order)
         run = _Rollout(scene, x0, active, volume, yield_stress, viscosity, density, config)
         batch, count = x0.shape[:2]
         identity = torch.eye(3, device=x0.device).expand(batch, count, 3, 3)
         start = identity if bent is None else bent.float()
-        state = ((x0 - run.origin[:, None]).contiguous(), torch.zeros_like(x0), torch.zeros_like(identity).contiguous(), start.contiguous())
+        state = ((x0 - run.origin[:, None]).contiguous(), moving, torch.zeros_like(identity).contiguous(), start.contiguous())
         material = tuple(wp.from_torch(v.contiguous(), dtype=wp.float32) for v in (mu, lam))
-        limit = config.cfl * config.dx / float(wave_speed(mu, lam, density).max())
+        limit = config.cfl * config.dx / float((wave_speed(mu, lam, density[:, None]) * active).max())
         if config.start_in_equilibrium:
             run.balance(state[0], x0, volume)
         # Without gradients only the positions of every frame are kept, and the deformation where it is asked for.
@@ -966,14 +968,17 @@ class _SceneRollout(torch.autograd.Function):
         ctx.states = None
         if not all(torch.isfinite(v).all() for v in (grad_mu, grad_lam, adjoint[0])):
             raise FloatingPointError("Simulator gradient is not finite")
-        return placed(adjoint[0], ctx.back), grad_mu, grad_lam, None, None, None, None, None, None, None, None, None
+        return placed(adjoint[0], ctx.back), placed(grad_mu, ctx.back), placed(grad_lam, ctx.back), *[None] * 10
 
 
-def simulate(x0, E_pa, nu, scene: Scene, config: SceneMPMConfig = SceneMPMConfig(), active=None, volume=None, yield_stress_pa=None, viscosity_pa_s=None, density=None, bent=None, deform=True):
+def simulate(x0, E_pa, nu, scene: Scene, config: SceneMPMConfig = SceneMPMConfig(), active=None, volume=None, yield_stress_pa=None, viscosity_pa_s=None, density=None, bent=None, deform=True, velocity=None):
     """Roll B scenes of N particles forward.
 
     Returns positions (B, T, N, 3) and deformation gradients (B, T, N, 3, 3), both
-    differentiable in ``x0``, ``E_pa`` and ``nu``.
+    differentiable in ``x0``, ``E_pa`` and ``nu``. ``E_pa`` and ``nu`` are (B,) each, or (B, N) for a
+    material that varies in the object.
+    The stiffest particle sets the time step.
+    ``velocity`` (B, N, 3) is that of the first frame in m/s, at rest by default.
     ``volume`` (B, N) is the relative volume of each particle, equal by default.
     ``yield_stress_pa`` (B,) is where the material stops springing back, as in dough; infinite, the default, is elastic.
     ``viscosity_pa_s`` (B,) resists the flow beyond it, 0 by default.
@@ -982,27 +987,31 @@ def simulate(x0, E_pa, nu, scene: Scene, config: SceneMPMConfig = SceneMPMConfig
     ``bent`` (B, N, 3, 3) is the deformation from the natural shape to the first frame, none by default.
     The returned deformation starts from the first frame and is the elastic part only.
     """
-    if x0.ndim != 3 or E_pa.shape != (len(x0),) or nu.shape != (len(x0),):
-        raise ValueError("Expected x0 (B, N, 3) with one E and nu per scene")
+    if x0.ndim != 3 or any(value.shape not in ((len(x0),), x0.shape[:2]) for value in (E_pa, nu)):
+        raise ValueError("Expected x0 (B, N, 3) with one E and one nu per scene or particle")
+    scenes = x0.new_ones(len(x0))
+    if velocity is not None and velocity.shape != x0.shape:
+        raise ValueError("Expected one initial velocity per particle")
     if len(scene.gravity) != len(x0):
         raise ValueError("Scene and particle batch sizes differ")
     active = torch.ones(x0.shape[:2], dtype=torch.bool, device=x0.device) if active is None else active
     volume = torch.ones(x0.shape[:2], device=x0.device) if volume is None else volume.detach()
     if volume.shape != x0.shape[:2] or not (volume >= 0).all():
         raise ValueError("Expected one relative volume per particle, 0 for those that only move along")
-    yield_stress = torch.full_like(E_pa, torch.inf) if yield_stress_pa is None else yield_stress_pa.detach()
-    if yield_stress.shape != E_pa.shape or not (yield_stress >= 0).all():
+    yield_stress = torch.full_like(scenes, torch.inf) if yield_stress_pa is None else yield_stress_pa.detach()
+    if yield_stress.shape != scenes.shape or not (yield_stress >= 0).all():
         raise ValueError("Expected one non-negative yield stress per scene")
-    viscosity = torch.zeros_like(E_pa) if viscosity_pa_s is None else viscosity_pa_s.detach()
-    if viscosity.shape != E_pa.shape or not (viscosity >= 0).all():
+    viscosity = torch.zeros_like(scenes) if viscosity_pa_s is None else viscosity_pa_s.detach()
+    if viscosity.shape != scenes.shape or not (viscosity >= 0).all():
         raise ValueError("Expected one non-negative viscosity per scene")
     E_pa, nu = E_pa.float(), nu.float()
-    mu = E_pa / (2 * (1 + nu))
-    lam = E_pa * nu / ((1 + nu) * (1 - 2 * nu))
-    density = torch.full_like(E_pa, config.density) if density is None else density.detach().float()
-    if density.shape != E_pa.shape or not (density > 0).all():
+    E_each, nu_each = (value if value.ndim == 2 else value[:, None].expand(x0.shape[:2]) for value in (E_pa, nu))
+    mu = E_each / (2 * (1 + nu_each))
+    lam = E_each * nu_each / ((1 + nu_each) * (1 - 2 * nu_each))
+    density = torch.full_like(scenes, config.density) if density is None else density.detach().float()
+    if density.shape != scenes.shape or not (density > 0).all():
         raise ValueError("Expected one positive density per scene")
-    positions, deformation, substeps = _SceneRollout.apply(x0.float(), mu, lam, active, volume, yield_stress, viscosity, density, scene, config, bent, deform)
+    positions, deformation, substeps = _SceneRollout.apply(x0.float(), mu, lam, active, volume, yield_stress, viscosity, density, scene, config, bent, deform, None if velocity is None else velocity.detach().float())
     if not deform:
         deformation = None
     elif bent is not None:

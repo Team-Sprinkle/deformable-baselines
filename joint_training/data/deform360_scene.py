@@ -71,6 +71,26 @@ def smooth_first_frame(points: torch.Tensor, visible: torch.Tensor, noise_m: flo
     return points + (clean - first)
 
 
+def velocity_from_before(points: torch.Tensor, valid: torch.Tensor, times_s: torch.Tensor, frame: int) -> torch.Tensor:
+    """Velocity (N, 3) with which the points (T, N, 3) arrive at ``frame``, from the frame before it alone.
+
+    It never looks ahead, so it gives away nothing of the motion to predict. Zero at the start of the recording.
+    A point that was not seen in both frames takes the velocity of the nearest one that was.
+    """
+    if frame == 0:
+        return torch.zeros_like(points[0])
+    velocity = (points[frame] - points[frame - 1]) / float(times_s[frame] - times_s[frame - 1])
+    seen = (valid[frame] & valid[frame - 1]).nonzero()[:, 0]
+    if not len(seen):
+        return torch.zeros_like(points[0])
+    missing = torch.ones(len(velocity), dtype=torch.bool)
+    missing[seen] = False
+    if missing.any():
+        nearest = torch.cat([torch.cdist(part, points[frame, seen]).argmin(1) for part in points[frame, missing].split(1024)])
+        velocity[missing] = velocity[seen[nearest]]
+    return velocity
+
+
 def pads_from_grippers(grippers: dict[str, torch.Tensor], closed_opening_m: float) -> tuple[torch.Tensor, torch.Tensor]:
     """Pad corners (T, 2G, 3, 3) and gaps (T, G).
 

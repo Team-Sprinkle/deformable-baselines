@@ -26,6 +26,10 @@ config:
   nu_min: 0.01
   nu_max: 0.45
   material_hidden_dim: 32
+  # One value for the whole object, or one for every point of it, predicted from its pixel. Each on its own.
+  # nu_per_point cannot be combined with mpm.fixed_nu.
+  E_per_point: false
+  nu_per_point: false
   align_gaussians_to_observation: true
   gaussian_initialization: physgm
   observed_depth_match_radius_px: 3.0

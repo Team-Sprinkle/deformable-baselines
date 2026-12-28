@@ -22,7 +22,9 @@ from .common import (
     transform_camera_poses,
 )
 from .deform360_grippers import load_deform360_grippers
-from .deform360_scene import Deform360SceneConfig, deform360_scene, lift_to_table, smooth_first_frame
+from .deform360_scene import (
+    Deform360SceneConfig, deform360_scene, lift_to_table, recorded_times_s, smooth_first_frame, velocity_from_before,
+)
 from .schema import validate_unified_sample
 
 
@@ -173,7 +175,14 @@ class Deform360Dataset(Dataset):
                     episode_dir, self._dynamic_frame_indices(frame_index, total_frames), total_frames,
                     gripper_count=self.config.max_grippers, config=self.config.scene,
                 )
+            before = None
+            if self.config.include_scene:
+                before = velocity_from_before(
+                    rollout["object_points_m"], rollout["point_visibility"].bool() & rollout["motion_valid"].bool(),
+                    recorded_times_s(episode_dir, total_frames), frame_index)
             rollout = self._slice_rollout(rollout, frame_index)
+            if before is not None:
+                rollout["initial_velocity_m_s"] = before
             if self.config.include_scene:
                 rollout["timestamps_s"] = times
                 rollout["object_points_m"] = smooth_first_frame(
@@ -193,6 +202,9 @@ class Deform360Dataset(Dataset):
                         padded = values.new_zeros((values.shape[0], capacity, *values.shape[2:]))
                     padded[:, :count] = values
                     rollout[key] = padded
+                if before is not None:
+                    rollout["initial_velocity_m_s"] = before.new_zeros(capacity, 3)
+                    rollout["initial_velocity_m_s"][:count] = before[visible]
                 rollout["initial_surface_m"] = rollout["object_points_m"][0]
                 rollout["initial_surface_mask"] = torch.arange(capacity) < count
             rollout = self._fix_rollout_shapes(rollout)
@@ -259,6 +271,8 @@ class Deform360Dataset(Dataset):
                 0, points.shape[1] - 1, object_count
             ).long()
             original_count = points.shape[1]
+            if isinstance(rollout.get("initial_velocity_m_s"), torch.Tensor):
+                rollout["initial_velocity_m_s"] = rollout["initial_velocity_m_s"][indices]
             for key in (
                 "object_points_m",
                 "object_colors",

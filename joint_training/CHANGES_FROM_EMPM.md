@@ -12,6 +12,7 @@ Every change is one rule for all datasets and objects, except what the last sect
 | [5](#5-underside-and-inside) | Underside and inside are filled | `particle_fill.py`: `hidden_underside`, `_Voxels` | only "densification" | not checked | unlikely |
 | [6](#6-engineering) | Batches, real units, gradients in segments, recorded GPU commands | `scene_mpm.py` | no | no | none, engineering |
 | [7](#7-stress-goes-through-the-weights) | Stress and velocity gradient go through the weights, not their slopes | `scene_mpm.py`: `teams_to_grid`, `grid_to_particles` | no | no, weight slopes | none, MLS-MPM of Hu et al. 2018 |
+| [8](#8-material-of-every-point-and-initial-velocity) | E and nu of every point from its pixel, shared among neighbours; the object starts with the velocity it has | `empm_simulator.py`: `EMPMMaterialHead`; `postprocess.py`: `shared`, `spread` | not checked | the solver keeps E and nu per particle | not checked |
 
 **Candidate** means only that EMPM does not have it. Related work beyond EMPM has not been searched, so none of
 these may be called new yet.
@@ -98,6 +99,29 @@ at 0.45 it did not in 20, and none of the 27 clips did in three.
 Two materials were chosen anew: the silk rope is stiffer, because it tore at the gripper, and the yellow cloth slides
 more easily. The others were chosen with the old transfer. No stiffness fits the tulle. Why single particles next to a
 gripper stretch so much is open.
+
+## 8. Material of every point, and initial velocity
+
+`E_per_point` and `nu_per_point` in `mpm/empm.yaml` are switched on their own, both off by default. A small network
+reads them from PhysGM's features of the pixel that shows the point. The values go to a 10 mm grid with the solver's
+splines and back, so that neighbours depend on each other. Added particles take the mean of the 8 nearest points.
+The stiffest particle sets the time step.
+
+A clip cut out of the middle of a motion starts with the velocity between the frame before it and its first frame.
+
+Five Deform360 objects trained together, 20 frames, 500 steps of one object each, nu 0.3:
+
+| trajectory loss | start | one E | E of every point, and velocity |
+|---|---|---|---|
+| 001-rope | 0.061 | 0.061 | 0.032 |
+| climbing rope | 0.057 | 0.047 | 0.035 |
+| bear | 0.080 | 0.079 | 0.052 |
+| necktie | 0.040 | 0.036 | 0.028 |
+| fur | 0.095 | 0.098 | 0.082 |
+
+In the 20 frames after those, the error of four of them fell too: 5.2 to 3.5, 6.3 to 5.3, 7.0 to 5.9 and 11.6 to 7.8 mm;
+the bear was not measured. The learned E spans 2 kPa to 10 MPa within one object, so it is no material constant. What is
+left lies within 2 cm of the gripper, where E changes little. nu of every point has not been trained yet.
 
 ## Does not generalize yet
 

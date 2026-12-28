@@ -22,8 +22,10 @@ config:
   e_parameter_tokens:
     - .E_token_decoder.
     - .material_head.E_head.
+    - .material_head.E_point_head.
   nu_parameter_tokens:
     - .nu_token_decoder.
     - .material_head.nu_head.
+    - .material_head.nu_point_head.
   gaussian_parameter_tokens:
     - .dpt_head.

@@ -254,3 +254,67 @@ def test_a_scene_without_recorded_motion_falls_freely() -> None:
     fallen = (output["object_points_m"][0, -1] - output["object_points_m"][0, 0]).mean(0)
     assert fallen[1].item() == pytest.approx(-0.5 * 9.8 * 0.08**2, rel=0.05)
     assert "target_object_points_m" not in output
+
+
+def test_added_points_take_the_mean_of_near_known_ones() -> None:
+    from joint_training.postprocess import spread
+
+    points = torch.tensor([[[0.0, 0, 0], [1.0, 0, 0], [5.0, 0, 0], [0.5, 0, 0], [0.0, 0, 1e-7]]])
+    values = torch.tensor([[[1.0], [3.0], [100.0]]], requires_grad=True)
+    known = torch.tensor([[True, True, False]])
+    active = torch.tensor([[True, True, True, True, False]])
+    out = spread(values, known, points, active)
+    assert out[0, :2, 0].tolist() == [1.0, 3.0]
+    assert 1.0 < out[0, 2, 0].item() < 3.0  # not known itself
+    assert abs(out[0, 3, 0].item() - 2.0) < 1e-5
+    out.sum().backward()
+    assert values.grad[0, 2, 0] == 0 and (values.grad[0, :2, 0] > 1).all()
+
+
+def test_velocity_comes_from_the_frame_before_only() -> None:
+    from joint_training.data.deform360_scene import velocity_from_before
+
+    points = torch.zeros(4, 3, 3)
+    points[:, :, 0] = torch.tensor([0.0, 1.0, 3.0])
+    points[1:, 0, 1], points[3] = 0.1, 9.0
+    valid = torch.ones(4, 3, dtype=torch.bool)
+    times = torch.tensor([0.0, 0.5, 0.75, 1.0])
+    assert not velocity_from_before(points, valid, times, 0).any()
+    assert torch.allclose(velocity_from_before(points, valid, times, 1)[0], torch.tensor([0.0, 0.2, 0.0]))
+    valid[1, 1] = False
+    assert torch.allclose(velocity_from_before(points, valid, times, 1)[1], torch.tensor([0.0, 0.2, 0.0]))
+
+
+def test_neighbours_share_their_values_and_far_points_do_not() -> None:
+    from joint_training.postprocess import shared
+
+    generator = torch.Generator().manual_seed(0)
+    points = torch.rand(2, 400, 3, generator=generator) * 0.05
+    points[:, 200:, 0] += 1.0  # a second lump far away
+    known = torch.ones(2, 400, dtype=torch.bool)
+    known[1, 390:] = False
+    assert torch.allclose(shared(torch.full((2, 400, 1), 3.0), known, points, 0.01), torch.tensor(3.0))
+    noise = torch.randn(2, 400, 1, generator=generator)
+    noise[:, 200:] += 50
+    noise.requires_grad_()
+    out = shared(noise, known, points, 0.01)
+    assert out[0, :200].std() < 0.7 * noise[0, :200].std()
+    assert out[0, :200].abs().max() < 5 and (out[0, 200:] > 45).all()
+    slope = torch.autograd.grad(out[0, 0, 0], noise)[0]
+    assert (slope[0, :200] != 0).sum() > 5 and not slope[0, 200:].any() and not slope[1].any()
+
+
+@pytest.mark.parametrize("E_each, nu_each", [(False, False), (True, False), (False, True), (True, True)])
+def test_E_and_nu_for_every_point_are_switched_on_their_own(E_each, nu_each) -> None:
+    from joint_training.empm_simulator import EMPMMaterialHead, EMPMSimulatorConfig
+
+    config = EMPMSimulatorConfig(E_per_point=E_each, nu_per_point=nu_each)
+    head = EMPMMaterialHead(config)
+    out = head({"E_mu": torch.zeros(2), "nu_mu": torch.zeros(2), "phys_logits": torch.zeros(2, 14), "pixel_features": torch.randn(2, 50, 128)})
+    assert ("empm_E_mpa_per_gaussian" in out) == E_each and ("empm_nu_per_gaussian" in out) == nu_each
+    if E_each:  # an untrained head starts from the common value
+        assert torch.allclose(out["empm_E_mpa_per_gaussian"], torch.full((2, 50), config.E_mpa_bias))
+    if nu_each:
+        assert torch.allclose(out["empm_nu_per_gaussian"], torch.full((2, 50), config.nu_bias))
+        with pytest.raises(ValueError):
+            EMPMMaterialHead(config, fixed_nu=0.3)

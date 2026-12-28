@@ -10,3 +10,4 @@ mpm:
   config:
     gaussian_initialization: observed_surface
     max_particles: ${datasets.deform360.initial_surface_capacity}
+    E_per_point: true

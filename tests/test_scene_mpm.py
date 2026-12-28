@@ -446,3 +446,41 @@ def test_undeformed_material_that_can_yield_has_a_gradient() -> None:
     E = values(5e4).requires_grad_()
     simulate(x[None], E, values(0.3), gripped(3), FIXED, yield_stress_pa=values(1e3))["positions"].sum().backward()
     assert E.grad.isfinite().all()
+
+
+def test_one_stiffness_for_all_particles_equals_one_for_the_scene():
+    x = block()[None]
+    whole = simulate(x, values(4e4), values(0.3), gripped(4), CONFIG)["positions"]
+    each = simulate(x, torch.full(x.shape[:2], 4e4, device=CUDA), values(0.3), gripped(4), CONFIG)["positions"]
+    assert (whole - each).abs().max() < 1e-5
+
+
+def test_stiffness_of_single_particles_has_the_right_gradient():
+    x = block()[None]
+    E = (4e4 * (1 + 0.5 * torch.sin(x[..., 0] * 150))).requires_grad_()
+    along = torch.cos(x[..., 0] * 90 + x[..., 1] * 60)
+    loss_of(E, x=x).backward()
+    with torch.no_grad():
+        numeric = (loss_of(E * (1 + 0.02 * along), x=x) - loss_of(E * (1 - 0.02 * along), x=x)) / 0.04
+    assert (E.grad * E * along).sum().item() == pytest.approx(numeric.item(), rel=0.08)
+
+
+def test_an_object_that_already_moves_keeps_moving():
+    x = block()[None]
+    speed = values(0.2, 0.0, -0.1)
+    out = simulate(x, values(1e5), values(0.3), scene(6, gravity=(0.0, 0.0, 0.0)), CONFIG, velocity=speed.expand_as(x))["positions"]
+    assert (out[0, -1] - x[0] - 0.05 * speed).abs().max() < 2e-5
+
+
+def test_nu_of_single_particles_has_the_right_gradient_and_matches_one_for_the_scene():
+    x = block()[None]
+    with torch.no_grad():
+        whole = simulate(x, values(4e4), values(0.3), gripped(4), CONFIG)["positions"]
+        each = simulate(x, values(4e4), torch.full(x.shape[:2], 0.3, device=CUDA), gripped(4), CONFIG)["positions"]
+    assert (whole - each).abs().max() < 1e-5
+    nu = (0.3 + 0.08 * torch.sin(x[..., 0] * 150)).requires_grad_()
+    along = 0.01 * torch.cos(x[..., 0] * 90 + x[..., 1] * 60)
+    loss_of(values(4e4), x=x, nu=nu).backward()
+    with torch.no_grad():
+        numeric = (loss_of(values(4e4), x=x, nu=nu + along) - loss_of(values(4e4), x=x, nu=nu - along)) / 2
+    assert (nu.grad * along).sum().item() == pytest.approx(numeric.item(), rel=0.08)
