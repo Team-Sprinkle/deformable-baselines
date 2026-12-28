@@ -396,14 +396,16 @@ def test_the_reach_of_a_box_is_its_corner() -> None:
     assert part_reach(s.body_planes[:, :, :4]).item() > 1e8  # open on one side
 
 
-def test_adding_up_neighbours_first_gives_the_same_motion(monkeypatch) -> None:
+def test_adding_up_in_teams_gives_the_same_motion(monkeypatch) -> None:
     import joint_training.scene_mpm as module
 
     x = block((0.04, 0.02, 0.02))
+    x = torch.cat((x, x[:3] + torch.tensor([0.3, 0.0, 0.1], device=CUDA)))  # and a few far from the rest of their block
     order = torch.randperm(len(x), generator=torch.Generator().manual_seed(0)).to(CUDA)  # any order goes in and comes out
     x, s = x[order], gripped(8)
     run = lambda: simulate(x[None], values(1e5), values(0.3), s, FIXED)["positions"]
-    single = run()
-    torch.testing.assert_close(single[0, 0], x, atol=1e-6, rtol=0)
-    monkeypatch.setattr(module, "MANY", 1)
-    torch.testing.assert_close(run(), single, atol=2e-5, rtol=0)
+    blocks = run()
+    torch.testing.assert_close(blocks[0, 0], x, atol=1e-6, rtol=0)
+    step = module._Rollout.step
+    monkeypatch.setattr(module._Rollout, "step", lambda self, *args, grouped=False: step(self, *args))
+    torch.testing.assert_close(run(), blocks, atol=2e-5, rtol=0)

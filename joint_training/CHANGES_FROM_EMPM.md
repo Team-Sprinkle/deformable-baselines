@@ -59,11 +59,20 @@ Batches in metres and seconds, and gradients by replaying segments. For speed, w
 - Substeps are recorded once and sent to the GPU together.
 - The search for the part of a hand that touches stops as soon as one of its planes gives the answer. EMPM hands
   have about 50 parts of 64 planes.
-- From 20,000 particles on, 8 neighbours are added up before they are written to the grid.
-- The natural shape is computed only near thin parts, from nearby points.
+- Teams of 32 GPU threads add up their particles among themselves, and one of them writes to the grid. Threads that
+  wait to add to the same node took 90% of that step.
+- The grid covers only the surroundings of the object, anew for every frame. This matters with many scenes at once.
+- Neighbours for the filling and the natural shape are summed by one GPU thread for each point.
+- What depends only on how a scene starts is computed once and used again for the same start (`reuse.py`).
+- Without gradients only positions are kept.
 
-Tried without success: a grid only around the object (no gain) and fewer particles inside thick bodies (10 to 15%
-faster, but other results). Twice the time step or 5 mm particle spacing blow up the climbing rope.
+64 scenes at once on one A10G, all different, 5 s each: 0.13 s per scene for the silk rope, 0.30 s for the necktie and
+0.38 s for the 001-rope. The goal for RL is 0.1 s.
+
+Tried without success: fewer particles inside thick bodies (other results), 32 particles summed by one thread for each
+node (slower), sums in memory shared by a block (slower), ordering the particles anew for every frame (no gain), and
+an iteration in place of the SVD (no gain, wrong for crushed particles). Twice the time step or 5 mm particle spacing
+blow up the climbing rope.
 
 `scripts/joint_training/golden_check.py` compares motion, gradients and time with a trusted version in half a minute.
 

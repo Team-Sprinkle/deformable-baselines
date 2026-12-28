@@ -12,13 +12,9 @@ from typing import Mapping
 
 import torch
 
+from .neighbour_sums import Neighbours
+
 SCENE_GAP_M = 1e3
-
-
-def _nearest(points, cloud, chunk=4096):
-    if not len(points):
-        return points.new_zeros(0)
-    return torch.cat([torch.cdist(part, cloud).amin(1) for part in points.split(chunk)])
 
 
 def _one_per_cell(points, size):
@@ -35,16 +31,12 @@ def densify(cloud, spacing: float, reach: float = 0.012, rounds: int = 3):
     if not start:
         return cloud
     for _ in range(rounds):
-        added = []
-        for part in cloud.split(4096):
-            distance, index = torch.cdist(part, cloud).topk(min(9, len(cloud)), largest=False)
-            middle = (part[:, None] + cloud[index]) / 2
-            added.append(middle[(distance > 1.5 * spacing) & (distance < reach)])
-        added = torch.cat(added)
+        distance, index = Neighbours(cloud, reach, SCENE_GAP_M).nearest(cloud, 9)
+        added = ((cloud[:, None] + cloud[index]) / 2)[(distance > 1.5 * spacing) & (distance < reach)]
         if not len(added):
             break
         added = _one_per_cell(added, spacing)
-        added = added[_nearest(added, cloud) > 0.6 * spacing]
+        added = added[~Neighbours(cloud, 0.6 * spacing, SCENE_GAP_M).near(added)]
         if not len(added):
             break
         cloud = torch.cat((cloud, added))

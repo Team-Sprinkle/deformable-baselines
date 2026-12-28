@@ -470,8 +470,9 @@ class EMPMDifferentiableSimulator(nn.Module):
         postprocess = Postprocess(self.config.fill_spacing_m, self.config.thin_fill_spacing_m, self.config.thin_below_m, self.config.dx_m)
         with torch.autocast(device_type=initial.device.type, enabled=False):
             whole = postprocess(initial.float(), active, values, kept_bend)
-            result = simulate(whole.position, e_pa, nu, scene, self.config.scene_mpm(), whole.active, whole.volume, yield_stress, viscosity, density, whole.bend)
-        return result["positions"][:, :, :count], result["deformation"][:, :, :count], {
+            result = simulate(whole.position, e_pa, nu, scene, self.config.scene_mpm(), whole.active, whole.volume, yield_stress, viscosity, density, whole.bend, needs_deformation)
+        deformation = result["deformation"][:, :, :count] if needs_deformation else None
+        return result["positions"][:, :, :count], deformation, {
             "substeps_per_frame": result["substeps"].float().mean().to(initial.device),
             "simulated_particles": whole.active.sum(1).float().mean(),
         }
