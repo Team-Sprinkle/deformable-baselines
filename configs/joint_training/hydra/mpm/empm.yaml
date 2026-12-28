@@ -10,7 +10,7 @@ config:
   # 5 mm tears stretched dough, 15 mm loses thin cloth from the hands.
   dx_m: 0.01
   density: 2000.0
-  cfl: 0.6
+  cfl: 0.45  # at 0.6 the EMPM pita blows up in some runs
   domain_margin_m: 0.08
   segment_substeps: 32
   fill_spacing_m: 0.0025

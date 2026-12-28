@@ -67,8 +67,10 @@ Batches in metres and seconds, and gradients by replaying segments. For speed, w
 For accuracy, not speed: the rotation of the deformation comes from Newton's iteration. Against exact values Warp's SVD is
 off by 1e-3 at 20% strain and 1e-2 at 60%, the iteration by less than 1e-6. EMPM uses the SVD.
 
-64 scenes at once on one A10G, all different, 5 s each: 0.13 s per scene for the silk rope, 0.30 s for the necktie and
-0.38 s for the 001-rope. The goal for RL is 0.1 s.
+- The balance of the first frame is solved for every scene by itself, and scenes that are done are left out.
+
+64 scenes at once on one A10G, all different, about 5 s each: 0.13 s per scene for the silk rope, 0.21 s for the
+necktie and 0.25 s for the 001-rope. The goal for RL is 0.1 s.
 
 Tried without success: fewer particles inside thick bodies (other results), 32 particles summed by one thread for each
 node (slower), sums in memory shared by a block (slower), and ordering the particles anew for every frame (no gain). 5 mm particle spacing
@@ -82,17 +84,20 @@ With slopes of the weights, a node that hardly belongs to a stretched particle g
 none of its mass. In the climbing rope one particle stretched 3.5 times next to the gripper drove such a node to
 93,000 m/s when it entered a new cell. With the weights themselves the force vanishes with the mass.
 
-The time step can be twice as long since (`cfl` 0.6): no clip blows up, and the 27 clips take half the time.
+The time step can be half as long again since (`cfl` 0.45 instead of 0.3). At 0.6 the EMPM pita blows up in some runs;
+at 0.45 it did not in 20, and none of the 27 clips did in three.
 
-| second-half error, mm | before | MLS | MLS, twice the step |
-|---|---|---|---|
-| 21 Deform360 clips | 19.29 | 19.34 | 19.46 |
-| 6 EMPM clips | 25.53 | 25.30 | 25.37 |
-| silk rope | 24.6 | 28.6 | 29.0 |
-| yellow cloth | 41.5 | 42.2 | 43.5 |
+| second-half error, mm | before | now |
+|---|---|---|
+| 21 Deform360 clips | 19.29 | 19.11 |
+| 6 EMPM clips | 25.53 | 25.33 |
+| silk rope | 24.6 | 25.9 |
+| yellow cloth | 41.5 | 38.8 |
+| belt | 21.5 | 22.5 |
 
-The silk rope is the one large loss, its cause is open. Materials were chosen with the old transfer. Why single
-particles next to a gripper stretch so much is open too.
+Two materials were chosen anew: the silk rope is stiffer, because it tore at the gripper, and the yellow cloth slides
+more easily. The others were chosen with the old transfer. No stiffness fits the tulle. Why single particles next to a
+gripper stretch so much is open.
 
 ## Does not generalize yet
 
