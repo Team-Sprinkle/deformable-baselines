@@ -207,6 +207,9 @@ class Bodies:
     count: int
 
 
+BODY_ARRAYS = ("position", "rotation", "linear", "angular", "planes", "reach")
+
+
 @wp.func
 def internal_stress(f: wp.mat33, turn: wp.mat33, initial: wp.mat33, mu: float, lam: float):
     """Kirchhoff stress of the deformation ``f`` with the rotation ``turn``, on top of what the first frame carries."""
@@ -553,6 +556,115 @@ def grid_to_particles(
         F_out[b, p] = stretched
 
 
+# ``grid_to_particles`` in two parts, for the way back only. Together they do the same.
+
+
+@wp.kernel
+def gather_velocity(
+    x: wp.array2d(dtype=wp.vec3), active: wp.array2d(dtype=int), velocity: wp.array4d(dtype=wp.vec3), dx: float, corner: wp.array(dtype=wp.vec3i),
+    v_out: wp.array2d(dtype=wp.vec3), C_out: wp.array2d(dtype=wp.mat33),
+):
+    b, p = wp.tid()
+    if active[b, p] == 0:
+        return
+    inv_dx = 1.0 / dx
+    place = base_node(x[b, p], inv_dx)
+    base = place - corner[b]
+    if not fits(base, velocity.shape[1], velocity.shape[2], velocity.shape[3]):
+        return
+    fx = x[b, p] * inv_dx - wp.vec3(float(place[0]), float(place[1]), float(place[2]))
+    w = spline(fx)
+    new_v = wp.vec3(0.0)
+    new_C = wp.mat33(0.0)
+    for i in range(3):
+        for j in range(3):
+            for k in range(3):
+                weight = w[i, 0] * w[j, 1] * w[k, 2]
+                g = velocity[b, base[0] + i, base[1] + j, base[2] + k]
+                new_v = new_v + weight * g
+                new_C = new_C + wp.outer(g, wp.vec3(float(i), float(j), float(k)) - fx) * (4.0 * inv_dx * weight)
+    v_out[b, p] = new_v
+    C_out[b, p] = new_C
+
+
+@wp.kernel
+def move_particles(
+    x: wp.array2d(dtype=wp.vec3), F: wp.array2d(dtype=wp.mat33), active: wp.array2d(dtype=int),
+    v: wp.array2d(dtype=wp.vec3), C: wp.array2d(dtype=wp.mat33), window: wp.vec3i,
+    step: wp.array(dtype=float), mu: wp.array2d(dtype=float), yield_stress: wp.array(dtype=float), viscosity: wp.array(dtype=float), dx: float, upper: wp.vec3, corner: wp.array(dtype=wp.vec3i),
+    x_out: wp.array2d(dtype=wp.vec3), F_out: wp.array2d(dtype=wp.mat33),
+):
+    b, p = wp.tid()
+    if active[b, p] == 0 or not fits(base_node(x[b, p], 1.0 / dx) - corner[b], window[0], window[1], window[2]):
+        x_out[b, p] = x[b, p]
+        F_out[b, p] = F[b, p]
+        return
+    moved = x[b, p] + step[b] * v[b, p]
+    x_out[b, p] = wp.vec3(
+        wp.clamp(moved[0], 2.0 * dx, upper[0]), wp.clamp(moved[1], 2.0 * dx, upper[1]), wp.clamp(moved[2], 2.0 * dx, upper[2]))
+    stretched = (wp.identity(n=3, dtype=float) + step[b] * C[b, p]) * F[b, p]
+    if yield_stress[b] < ELASTIC:
+        F_out[b, p] = yielded(stretched, closest_rotation(stretched), mu[b, p], yield_stress[b], viscosity[b], step[b])
+    else:
+        F_out[b, p] = stretched
+
+
+@wp.kernel(enable_backward=False)
+def teams_to_velocity_gradient(
+    x: wp.array2d(dtype=wp.vec3), active: wp.array2d(dtype=int), dx: float, corner: wp.array(dtype=wp.vec3i),
+    of_v: wp.array2d(dtype=wp.vec3), of_C: wp.array2d(dtype=wp.mat33),
+    of_velocity: wp.array4d(dtype=wp.vec3),
+):
+    """What ``gather_velocity`` passes back to the grid, added up by teams of 32 threads as in ``teams_to_grid``."""
+    b, team, lane = wp.tid()
+    p = team * TEAM + lane
+    inv_dx = 1.0 / dx
+    here = p < x.shape[1]
+    if here:
+        here = active[b, p] != 0
+    base = wp.vec3i(NOWHERE, NOWHERE, NOWHERE)
+    fx = wp.vec3(0.0)
+    flat = wp.vec3(0.0)
+    turn = wp.mat33(0.0)
+    if here:
+        place = base_node(x[b, p], inv_dx)
+        here = fits(place - corner[b], of_velocity.shape[1], of_velocity.shape[2], of_velocity.shape[3])
+        if here:
+            base = place - corner[b]
+            fx = x[b, p] * inv_dx - wp.vec3(float(place[0]), float(place[1]), float(place[2]))
+            flat = of_v[b, p]
+            turn = of_C[b, p] * (4.0 * inv_dx)
+    w = spline(fx)
+    low = lowest_of_team(base)
+    first = base - low
+    near = here and first[0] <= 3 and first[1] <= 3 and first[2] <= 3
+    most = wp.vec3i(0, 0, 0)
+    if near:
+        most = wp.vec3i(-first[0], -first[1], -first[2])
+    most = lowest_of_team(most)
+    if low[0] < NOWHERE:
+        for i in range(3 - most[0]):
+            for j in range(3 - most[1]):
+                for k in range(3 - most[2]):
+                    a = i - first[0]
+                    c = j - first[1]
+                    d = k - first[2]
+                    add = wp.vec4(0.0, 0.0, 0.0, 0.0)
+                    if near and a >= 0 and a < 3 and c >= 0 and c < 3 and d >= 0 and d < 3:
+                        weight = w[a, 0] * w[c, 1] * w[d, 2]
+                        value = weight * (flat + turn * (wp.vec3(float(a), float(c), float(d)) - fx))
+                        add = wp.vec4(value[0], value[1], value[2], weight)
+                    total = sum_of_team(add)
+                    if lane == 0 and total[3] > 0.0:
+                        wp.atomic_add(of_velocity, b, low[0] + i, low[1] + j, low[2] + k, wp.vec3(total[0], total[1], total[2]))
+    if here and not near:
+        for i in range(3):
+            for j in range(3):
+                for k in range(3):
+                    weight = w[i, 0] * w[j, 1] * w[k, 2]
+                    wp.atomic_add(of_velocity, b, base[0] + i, base[1] + j, base[2] + k, weight * (flat + turn * (wp.vec3(float(i), float(j), float(k)) - fx)))
+
+
 def rotation_vector(turn: torch.Tensor) -> torch.Tensor:
     """Axis times angle of rotation matrices (..., 3, 3)."""
     sine = 0.5 * torch.stack((turn[..., 2, 1] - turn[..., 1, 2], turn[..., 0, 2] - turn[..., 2, 0], turn[..., 1, 0] - turn[..., 0, 1]), -1)
@@ -654,7 +766,7 @@ class _Rollout:
         self.plane_point, self.plane_normal = vec(scene.plane_point - self.origin), vec(scene.plane_normal)
         self.reach = part_reach(scene.body_planes)
         self.scratch = None
-        self.taped = None
+        self.taped, self.tapes, self.tape_grids = None, {}, {}
         self.clock = wp.zeros(1, dtype=wp.int32, device=self.device)  # substeps of this frame that captured graphs have done
         self.graphs, self.grids = {}, {}
         self.corner = wp.zeros(self.batch, dtype=wp.vec3i, device=self.device)
@@ -773,7 +885,8 @@ class _Rollout:
         for sums in (momentum, mass, touched):
             sums.zero_()
 
-    def step(self, before, after, grids, material, step, bodies, substep, grouped=False):
+    def step(self, before, after, grids, material, step, bodies, substep, grouped=False, tape=None):
+        """One substep. ``grouped`` adds up particles by teams, whose way back ``tape`` learns from the plain kernel."""
         c, momentum, mass, velocity, touched = self.config, *grids
         if bodies.count:
             wp.launch(mark_touched, dim=(self.batch, self.writers), device=self.device, record_tape=False,
@@ -782,13 +895,32 @@ class _Rollout:
         if grouped and wp.get_device(self.device).is_cuda:
             wp.launch_tiled(teams_to_grid, dim=(self.batch, math.ceil(self.writers / TEAM)), block_dim=TEAM, device=self.device,
                             inputs=values, outputs=[momentum, mass], record_tape=False)
+            if tape is not None:
+                tape.record_launch(particles_to_grid, (self.batch, self.writers), 0, values, [momentum, mass], self.device, block_dim=256)
         else:
             wp.launch(particles_to_grid, dim=(self.batch, self.writers), device=self.device, inputs=values, outputs=[momentum, mass])
         wp.launch(update_grid, dim=(self.batch, *self.window), device=self.device, inputs=[
             momentum, mass, self.gravity, self.plane_point, self.plane_normal, bodies, step, substep, self.clock, c.dx, self.density,
             self.plane_friction, touched, self.yield_stress, self.viscosity, c.particle_volume_m3, self.corner], outputs=[velocity])
-        wp.launch(grid_to_particles, dim=(self.batch, self.count), device=self.device, inputs=[
+        by_teams = tape is not None and grouped and wp.get_device(self.device).is_cuda
+        wp.launch(grid_to_particles, dim=(self.batch, self.count), device=self.device, record_tape=not by_teams, inputs=[
             before.x, before.F, self.active, velocity, step, material[0], self.yield_stress, self.viscosity, c.dx, self.upper, self.corner], outputs=[after.x, after.v, after.C, after.F])
+        if by_teams:
+            tape.record_func(lambda: self._gather_back(before, after, velocity), [before.x, velocity, after.v, after.C])
+            tape.record_launch(move_particles, (self.batch, self.count), 0, [
+                before.x, before.F, self.active, after.v, after.C, wp.vec3i(*self.window), step, material[0], self.yield_stress, self.viscosity, c.dx, self.upper, self.corner],
+                [after.x, after.F], self.device, block_dim=256)
+
+    def _gather_back(self, before, after, velocity):
+        """The way back through ``gather_velocity``: by teams to the grid, by Warp to the places of the particles."""
+        dx = self.config.dx
+        wp.launch_tiled(teams_to_velocity_gradient, dim=(self.batch, math.ceil(self.count / TEAM)), block_dim=TEAM, device=self.device, record_tape=False,
+                        inputs=[before.x, self.active, dx, self.corner, after.v.grad, after.C.grad], outputs=[velocity.grad])
+        # Warp adds to the gradient that belongs to an array by itself, so this one must have none.
+        plain = wp.array(ptr=velocity.ptr, dtype=wp.vec3, shape=velocity.shape, strides=velocity.strides, device=velocity.device, copy=False)
+        wp.launch(gather_velocity, dim=(self.batch, self.count), device=self.device, record_tape=False, adjoint=True,
+                  inputs=[before.x, self.active, plain, dx, self.corner], outputs=[after.v, after.C],
+                  adj_inputs=[before.x.grad, None, None, None, None], adj_outputs=[after.v.grad, after.C.grad])
 
     def _captured(self, material, step, bodies):
         """The commands of ``GRAPH_SUBSTEPS`` substeps, recorded once for each number of bodies and window size.
@@ -796,12 +928,11 @@ class _Rollout:
         A recording keeps its scalars and its arrays. What changes between frames is therefore copied into the
         arrays that it was made with, and the time within the frame is counted on the GPU.
         """
-        names = ("position", "rotation", "linear", "angular", "planes", "reach")
         key = bodies.count, self.window
         if key not in self.graphs:
             own, own_step = Bodies(), wp.clone(step)
             own.count = bodies.count
-            for name in names:
+            for name in BODY_ARRAYS:
                 setattr(own, name, wp.clone(getattr(bodies, name)))
             wp.load_module(__name__, device=self.device)
             now, following = self.scratch
@@ -816,7 +947,7 @@ class _Rollout:
         graph, own, own_step, _ = self.graphs[key]
         wp.copy(own_step, step)
         if bodies.count:
-            for name in names:
+            for name in BODY_ARRAYS:
                 wp.copy(getattr(own, name), getattr(bodies, name))
         return graph
 
@@ -830,51 +961,97 @@ class _Rollout:
         grids = self.grids[self.window]
         now.load(values)
         kept = []
-        if not keep_every and start == 0 and stop >= GRAPH_SUBSTEPS and wp.get_device(self.device).is_cuda:
+        if start == 0 and stop >= GRAPH_SUBSTEPS and wp.get_device(self.device).is_cuda and not (keep_every or 0) % GRAPH_SUBSTEPS:
             graph = self._captured(material, step, bodies)
             self.clock.zero_()
-            for _ in range(stop // GRAPH_SUBSTEPS):
+            for done in range(0, stop - stop % GRAPH_SUBSTEPS, GRAPH_SUBSTEPS):
+                if keep_every and done % keep_every == 0:
+                    kept.append((done, now.read()))
                 wp.capture_launch(graph)
             self.clock.zero_()
             start = stop - stop % GRAPH_SUBSTEPS
         for substep in range(start, stop):
-            if keep_every and (substep - start) % keep_every == 0:
+            if keep_every and substep % keep_every == 0:
                 kept.append((substep, now.read()))
             self.clear(grids)
             self.step(now, following, grids, material, step, bodies, substep, grouped=True)
             now, following = following, now
         return kept if keep_every else now.read()
 
-    def differentiate(self, values, adjoint, mu, lam, step, bodies, start, stop):
-        """Replay substeps on a tape and pull ``adjoint`` back to the state before ``start``."""
-        length = stop - start
+    def _taped(self, length, mu, lam, step, bodies):
+        """What it takes to replay ``length`` substeps and go back through them, kept for the next segments like it.
+
+        On the GPU all of it is one recording. Otherwise nearly all the time goes into sending single commands.
+        """
         n = self.config.segment_substeps
         if self.taped is None:
-            self.taped = [[_State(self.batch, self.count, self.device, True) for _ in range(n + 1)], None, None]
-        if self.taped[2] != self.window:
-            self.taped[1:] = None, None
-            self.taped[1:] = [self._grids(True) for _ in range(n)], self.window
-        states, grids, _ = self.taped
-        mu = wp.from_torch(mu.clone().contiguous(), dtype=wp.float32, requires_grad=True)
-        lam = wp.from_torch(lam.clone().contiguous(), dtype=wp.float32, requires_grad=True)
-        for state in states:
-            for name, _ in _State.SHAPES:
-                getattr(state, name).zero_()
-                getattr(state, name).grad.zero_()
-        for grid in grids:
-            for array in grid:
-                array.zero_()
-                if array.requires_grad:
+            state = lambda grad: _State(self.batch, self.count, self.device, grad)
+            learned = [wp.from_torch(value.clone().contiguous(), dtype=wp.float32, requires_grad=True) for value in (mu, lam)]
+            self.taped = [state(True) for _ in range(n + 1)], state(False), state(False), learned
+        states, first, seed, learned = self.taped
+        if self.window not in self.tape_grids:
+            if len(self.tape_grids) >= 4:  # recordings hold on to their grids
+                self.tape_grids.clear()
+                self.tapes.clear()
+            self.tape_grids[self.window] = []
+        grids = self.tape_grids[self.window]
+        while len(grids) < length:
+            grids.append(self._grids(True))
+        key = length, bodies.count, self.window
+        if key in self.tapes:
+            return self.tapes[key]
+        own, own_step = Bodies(), wp.clone(step)
+        own.count = bodies.count
+        for name in BODY_ARRAYS:
+            setattr(own, name, wp.clone(getattr(bodies, name)))
+
+        def replay():
+            for state in states[:length + 1]:
+                for name, _ in _State.SHAPES:
+                    getattr(state, name).grad.zero_()
+            for grid in grids[:length]:
+                self.clear(grid)
+                for array in grid[:3]:
                     array.grad.zero_()
-        states[0].load(values)
-        tape = wp.Tape()
-        with tape:
-            for index in range(length):
-                self.step(states[index], states[index + 1], grids[index], (mu, lam), step, bodies, start + index)
-        seeds = {getattr(states[length], name): wp.from_torch(value.contiguous(), dtype=dtype)
-                 for (name, dtype), value in zip(_State.SHAPES, adjoint)}
-        tape.backward(grads=seeds)
-        return states[0].adjoint(), wp.to_torch(mu.grad).clone(), wp.to_torch(lam.grad).clone()
+            for value in learned:
+                value.grad.zero_()
+            for name, _ in _State.SHAPES:
+                wp.copy(getattr(states[0], name), getattr(first, name))
+            tape = wp.Tape()
+            with tape:
+                for index in range(length):
+                    self.step(states[index], states[index + 1], grids[index], learned, own_step, own, index, grouped=True, tape=tape)
+            for name, _ in _State.SHAPES:
+                wp.copy(getattr(states[length], name).grad, getattr(seed, name))
+            tape.backward()
+            return tape
+
+        graph = tape = None
+        if wp.get_device(self.device).is_cuda:
+            wp.load_module(__name__, device=self.device)
+            with wp.ScopedCapture(device=self.device, force_module_load=False) as capture:
+                tape = replay()
+            graph = capture.graph
+        self.tapes[key] = graph, replay, own, own_step, tape
+        return self.tapes[key]
+
+    def differentiate(self, values, adjoint, mu, lam, step, bodies, start, stop):
+        """Replay substeps on a tape and pull ``adjoint`` back to the state before ``start``."""
+        graph, replay, own, own_step, _ = self._taped(stop - start, mu, lam, step, bodies)
+        states, first, seed, learned = self.taped
+        first.load(values)
+        seed.load(adjoint)
+        wp.copy(own_step, step)
+        if bodies.count:
+            for name in BODY_ARRAYS:
+                wp.copy(getattr(own, name), getattr(bodies, name))
+        self.clock.fill_(start)  # the recording counts its substeps from here
+        if graph is None:
+            replay()
+        else:
+            wp.capture_launch(graph)
+        self.clock.zero_()
+        return states[0].adjoint(), *(wp.to_torch(value.grad).clone() for value in learned)
 
 
 def placed(values: torch.Tensor, order: torch.Tensor) -> torch.Tensor:
@@ -964,7 +1141,7 @@ class _SceneRollout(torch.autograd.Function):
                 grad_lam += d_lam
         adjoint = add_output(adjoint, 0)
         run.scratch = run.taped = None
-        run.grids = {}
+        run.graphs, run.grids, run.tapes, run.tape_grids = {}, {}, {}, {}
         ctx.states = None
         if not all(torch.isfinite(v).all() for v in (grad_mu, grad_lam, adjoint[0])):
             raise FloatingPointError("Simulator gradient is not finite")

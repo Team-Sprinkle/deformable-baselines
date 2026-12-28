@@ -203,7 +203,10 @@ class UnifiedTrainer:
                     item["nu_by_sample"] = (
                         nu_values.detach().float().cpu().tolist()
                     )
-                del e_values, nu_values
+                by_sample = simulation.get("trajectory_loss_by_sample")
+                if isinstance(by_sample, torch.Tensor):
+                    item["trajectory_loss_by_sample"] = by_sample.float().cpu().tolist()
+                del e_values, nu_values, by_sample
             item.update(validation_metrics)
             metrics.append(item)
             sample_last_losses.update(step_sample_losses)

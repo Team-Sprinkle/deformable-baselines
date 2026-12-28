@@ -194,3 +194,45 @@ def test_chamfer_matches_the_dense_definition_and_its_gradient() -> None:
     expected = (forward + back).mean()
     torch.testing.assert_close(loss, expected)
     torch.testing.assert_close(*(torch.autograd.grad(value, predicted)[0] for value in (loss, expected)))
+
+
+def test_pieces_give_the_same_mean_and_gradient_as_all_images_at_once() -> None:
+    from joint_training.loss_components import _MeanInPieces
+
+    torch.manual_seed(0)
+    network = torch.nn.Sequential(torch.nn.Conv2d(3, 4, 3), torch.nn.Tanh(), torch.nn.Conv2d(4, 1, 3)).double()
+    metric = lambda a, b: (network(a) - network(b)).square().mean((1, 2, 3), keepdim=True)
+    target = torch.rand(7, 3, 9, 9, dtype=torch.double)
+    images = torch.rand(7, 3, 9, 9, dtype=torch.double, requires_grad=True)
+    whole = metric(images, target).mean()
+    wanted = torch.autograd.grad(3 * whole, images)[0]
+    pieces = _MeanInPieces.apply(images, target, metric, 3)
+    assert abs(pieces.item() - whole.item()) < 1e-6
+    assert torch.allclose(torch.autograd.grad(3 * pieces, images)[0], wanted)
+    assert not _MeanInPieces.apply(images.detach(), target, metric, 3).requires_grad
+
+
+def test_a_batch_gives_the_mean_of_its_objects_alone() -> None:
+    from joint_training.loss_components import (
+        ChamferTrajectoryLoss, ChamferTrajectoryLossConfig, DynamicRenderingLoss, TrackedTrajectoryLoss, TrackedTrajectoryLossConfig,
+    )
+
+    generator = torch.Generator().manual_seed(1)
+    make = lambda *shape: torch.rand(*shape, generator=generator)
+    size = torch.tensor([0.1, 1.0, 5.0]).view(3, 1, 1, 1)
+    target, predicted = size * make(3, 4, 20, 3), size * make(3, 4, 20, 3)
+    seen = make(3, 4, 20) > 0.3
+    images, masks, drawn = make(3, 4, 2, 4, 8, 8), (make(3, 4, 2, 1, 8, 8) > 0.6).float(), make(3, 4, 2, 4, 8, 8)
+    parts = (TrackedTrajectoryLoss(TrackedTrajectoryLossConfig(normalize_by_target_motion=True)),
+             ChamferTrajectoryLoss(ChamferTrajectoryLossConfig(normalize_by_object_scale=True)), DynamicRenderingLoss())
+
+    def losses(which):
+        output = {"object_points_m": predicted[which], "target_object_points_m": target[which],
+                  "target_visibility": seen[which], "target_motion_valid": seen[which], "renderings": drawn[which]}
+        batch = {"supervision": {"has_trajectory": True}, "dynamic": {"images": images[which], "masks": masks[which]},
+                 "rollout": {"point_visibility": seen[which], "motion_valid": seen[which]}}
+        return {name: value for part in parts for name, value in part({}, output, batch).items()}
+
+    whole, alone = losses(slice(None)), [losses(slice(k, k + 1)) for k in range(3)]
+    for name in whole:
+        assert abs(whole[name].item() - sum(one[name].item() for one in alone) / 3) < 1e-5, name

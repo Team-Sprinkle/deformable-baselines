@@ -79,6 +79,11 @@ blew up the climbing rope before change 7 and makes thin objects thicker.
 
 `scripts/joint_training/golden_check.py` compares motion, gradients and time with a trusted version in half a minute.
 
+The way back is recorded in the same way, one recording for 32 substeps there and back, and what goes from particles to
+the grid is added up by teams there too. For 0.63 s of motion it takes 1.1 s instead of 3.7 s for the 001-rope, 1.4
+instead of 4.5 s for the fur and 3.4 instead of 5.7 s for the bear, with the same gradients. Five objects of a batch now fit in 22 GB, because LPIPS
+goes through 16 images at a time.
+
 ## 7. Stress goes through the weights
 
 With slopes of the weights, a node that hardly belongs to a stretched particle gets much of its force and next to

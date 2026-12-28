@@ -81,23 +81,26 @@ class TrackedTrajectoryLoss(nn.Module):
         displacement = torch.linalg.vector_norm(
             tracked - target, ord=self.config.norm_order, dim=-1
         )
-        loss = displacement[valid].mean() if valid.any() else zero
+        # Each object by itself, so that a batch gives the mean of what its objects give alone.
+        amount = valid.sum((1, 2))
+        each = (displacement * valid).sum((1, 2)) / amount.clamp_min(1)
         if self.config.normalize_by_target_motion:
             target_motion = torch.linalg.vector_norm(
                 target - target[:, :1], ord=self.config.norm_order, dim=-1
             )
-            motion_values = target_motion[valid]
-            motion_scale = (
-                motion_values.max()
-                if motion_values.numel()
-                else torch.tensor(0.0, device=target.device)
-            ).clamp_min(self.config.motion_scale_floor_m)
-            loss = loss / motion_scale
+            each = each / (target_motion * valid).amax((1, 2)).clamp_min(self.config.motion_scale_floor_m)
+        loss = each[amount > 0].mean() if valid.any() else zero
+        if isinstance(mpm_output, dict):
+            mpm_output["trajectory_loss_by_sample"] = each.detach()
         return {"trajectory_loss": loss}
 
 
-def _nearest_distance(points, cloud, cloud_mask, chunk: int = 1024):
-    """Distance to the nearest valid cloud point, keeping only the chosen pairs for autograd."""
+def _nearest_distance(points, cloud, cloud_mask, pairs: int = 100_000_000):
+    """Distance to the nearest valid cloud point, keeping only the chosen pairs for autograd.
+
+    ``pairs`` is how many distances are held at once, 4 bytes each.
+    """
+    chunk = max(1, min(1024, pairs // (cloud.shape[0] * cloud.shape[1])))
     with torch.no_grad():
         nearest = torch.cat([
             torch.cdist(part.float(), cloud.float()).masked_fill(~cloud_mask[:, None], torch.inf).argmin(dim=2)
@@ -155,11 +158,13 @@ class ChamferTrajectoryLoss(nn.Module):
             self.config.predicted_to_target_weight * predicted_to_target
             + self.config.target_to_predicted_weight * target_to_predicted
         )
-        loss = frame_losses[valid_frames].mean() if valid_frames.any() else zero
+        frames = valid_frames.view(predicted.shape[:2])
+        each = (frame_losses.view(predicted.shape[:2]) * frames).sum(1) / frames.sum(1).clamp_min(1)
         if self.config.normalize_by_object_scale:
             initial = target[:, 0]
-            object_scale = (initial.amax(dim=1) - initial.amin(dim=1)).amax()
-            loss = loss / object_scale.clamp_min(self.config.object_scale_floor_m)
+            object_scale = (initial.amax(dim=1) - initial.amin(dim=1)).amax(dim=1)
+            each = each / object_scale.clamp_min(self.config.object_scale_floor_m)
+        loss = each[frames.any(1)].mean() if valid_frames.any() else zero
         return {"chamfer_loss": loss}
 
 
@@ -211,10 +216,10 @@ class DynamicRenderingLoss(nn.Module):
         pred_alpha = rendered[..., 3:4, :, :]
         rgb_error = (pred_rgb - target_rgb).square()
         if self.config.use_object_mask and isinstance(provided_mask, torch.Tensor):
-            denominator = target_alpha.sum() * pred_rgb.shape[-3]
-            rgb_loss = (rgb_error * target_alpha).sum() / denominator.clamp_min(
+            denominator = target_alpha.flatten(1).sum(1) * pred_rgb.shape[-3]
+            rgb_loss = ((rgb_error * target_alpha).flatten(1).sum(1) / denominator.clamp_min(
                 self.config.mask_epsilon
-            )
+            )).mean()
             opacity_loss = (pred_alpha - target_alpha).square().mean()
         else:
             rgb_loss = rgb_error.mean()
@@ -226,12 +231,39 @@ class DynamicRenderingLoss(nn.Module):
         }
 
 
+class _MeanInPieces(torch.autograd.Function):
+    """Mean of ``metric(images, targets)``, a few images at a time.
+
+    Each piece goes back through the metric at once and forgets what it kept for that. Only the gradient of the
+    images stays, so the memory does not grow with the length of a clip.
+    """
+
+    @staticmethod
+    def forward(ctx, images, targets, metric, piece):
+        total, slopes = images.new_zeros((), dtype=torch.float32), []
+        for part, target in zip(images.split(piece), targets.split(piece)):
+            with torch.set_grad_enabled(ctx.needs_input_grad[0]):
+                part = part.detach().requires_grad_(ctx.needs_input_grad[0])
+                value = metric(part, target).float().mean() * (len(part) / len(images))
+                if ctx.needs_input_grad[0]:
+                    slopes.append(torch.autograd.grad(value, part)[0])
+            total += value.detach()
+        if slopes:
+            ctx.save_for_backward(torch.cat(slopes))
+        return total
+
+    @staticmethod
+    def backward(ctx, gradient):
+        return ctx.saved_tensors[0] * gradient, None, None, None
+
+
 @dataclass(frozen=True)
 class DynamicLPIPSLossConfig:
     enabled: bool = False
     net: str = "vgg"
     background_rgb: tuple[float, float, float] = (1.0, 1.0, 1.0)
     max_resolution: int | None = None
+    images_at_once: int = 16  # changes the memory, not the result
 
 
 class DynamicLPIPSLoss(nn.Module):
@@ -287,7 +319,7 @@ class DynamicLPIPSLoss(nn.Module):
                 target_rgb, size=size, mode="bilinear", align_corners=False
             )
         return {
-            "dynamic_lpips_loss": self.metric(predicted_rgb, target_rgb).mean()
+            "dynamic_lpips_loss": _MeanInPieces.apply(predicted_rgb, target_rgb, self.metric, self.config.images_at_once)
         }
 
 
