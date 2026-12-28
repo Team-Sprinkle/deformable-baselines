@@ -409,3 +409,40 @@ def test_adding_up_in_teams_gives_the_same_motion(monkeypatch) -> None:
     step = module._Rollout.step
     monkeypatch.setattr(module._Rollout, "step", lambda self, *args, grouped=False: step(self, *args))
     torch.testing.assert_close(run(), blocks, atol=2e-5, rtol=0)
+
+
+def test_the_rotation_is_exact_and_never_breaks_down() -> None:
+    import warp as wp
+
+    from joint_training.scene_mpm import closest_rotation
+
+    @wp.kernel
+    def rotation(F: wp.array(dtype=wp.mat33), out: wp.array(dtype=wp.mat33)):
+        out[wp.tid()] = closest_rotation(F[wp.tid()])
+
+    def evaluate(F):
+        source, out = (wp.array(values.float().numpy(), dtype=wp.mat33, device=CUDA, requires_grad=True) for values in (F, torch.zeros_like(F)))
+        with wp.Tape() as tape:
+            wp.launch(rotation, len(F), inputs=[source], outputs=[out], device=CUDA)
+        tape.backward(grads={out: wp.array(torch.ones(len(F), 3, 3).cumsum(1).numpy(), dtype=wp.mat33, device=CUDA)})
+        return torch.from_numpy(out.numpy()), torch.from_numpy(source.grad.numpy())
+
+    generator = torch.Generator().manual_seed(0)
+    random = lambda: torch.randn(3000, 3, 3, generator=generator, dtype=torch.double)
+    turn, axes = torch.linalg.qr(random()).Q, torch.linalg.qr(random()).Q
+    turn = turn * torch.linalg.det(turn)[:, None, None].sign()
+    strain = torch.tensor([0.02, 0.2, 0.6], dtype=torch.double).repeat(1000)[:, None]
+    stretch = torch.exp(torch.randn(3000, 3, generator=generator, dtype=torch.double) * strain)
+    found, slope = evaluate(turn @ axes @ torch.diag_embed(stretch) @ axes.mT)
+    torch.testing.assert_close(found, turn.float(), atol=2e-6, rtol=0)  # known exactly, not taken from another solver
+    assert slope.isfinite().all()
+
+    broken = [torch.zeros(3, 3), torch.diag(torch.tensor([1.0, 1.0, 0.0])), torch.diag(torch.tensor([1.0, 1.0, -0.2])), 1e-4 * torch.eye(3)]
+    assert all(values.isfinite().all() for values in evaluate(torch.stack(broken)))
+
+
+def test_undeformed_material_that_can_yield_has_a_gradient() -> None:
+    x = block()
+    E = values(5e4).requires_grad_()
+    simulate(x[None], E, values(0.3), gripped(3), FIXED, yield_stress_pa=values(1e3))["positions"].sum().backward()
+    assert E.grad.isfinite().all()

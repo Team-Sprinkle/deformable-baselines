@@ -93,7 +93,7 @@ def skew_vector(m: wp.mat33):
 
 
 @wp.func
-def closest_rotation(F: wp.mat33):
+def rotation_by_svd(F: wp.mat33):
     U = wp.mat33()
     V = wp.mat33()
     sigma = wp.vec3()
@@ -101,15 +101,45 @@ def closest_rotation(F: wp.mat33):
     return U * wp.transpose(V)
 
 
+@wp.func
+def broken_down(F: wp.mat33):
+    """Crushed flat, turned inside out, or zero: the rotation is hardly defined, and its slope has to be held."""
+    size = wp.ddot(F, F)
+    return wp.determinant(F) <= 1.0e-3 * size * wp.sqrt(size)
+
+
+@wp.func
+def closest_rotation(F: wp.mat33):
+    """Rotation part of F by Newton's iteration, right to single precision. Warp's SVD is off by 1e-3 at 20% strain."""
+    if broken_down(F):
+        return rotation_by_svd(F)
+    R = F
+    for _ in range(12):
+        other = wp.transpose(wp.inverse(R))
+        scale = wp.sqrt(wp.sqrt(wp.ddot(other, other) / wp.ddot(R, R)))
+        following = 0.5 * (scale * R + (1.0 / scale) * other)
+        change = following - R
+        R = following
+        if wp.ddot(change, change) < 1.0e-12:
+            break
+    return R
+
+
 @wp.func_grad(closest_rotation)
 def adj_closest_rotation(F: wp.mat33, adj_ret: wp.mat33):
     # The SVD adjoint divides by differences of singular values, which are zero at
-    # rest. The rotation itself only needs their pairwise sums.
+    # rest. The rotation itself only needs their pairwise sums, the eigenvalues of trace(S) - S.
+    R = closest_rotation(F)
+    if not broken_down(F):
+        S = wp.transpose(R) * F
+        S = 0.5 * (S + wp.transpose(S))
+        sums = wp.identity(n=3, dtype=float) * wp.trace(S) - S
+        wp.adjoint[F] += R * wp.skew(wp.inverse(sums) * skew_vector(wp.transpose(R) * adj_ret))
+        return
     U = wp.mat33()
     V = wp.mat33()
     sigma = wp.vec3()
     wp.svd3(F, U, sigma, V)
-    R = U * wp.transpose(V)
     w = wp.transpose(V) * skew_vector(wp.transpose(R) * adj_ret)
     y = V * wp.vec3(
         w[0] / wp.max(sigma[1] + sigma[2], 1.0e-3),
@@ -156,7 +186,7 @@ def yielded(strained: wp.mat33, turn: wp.mat33, mu: float, yield_stress: float, 
     stretch = wp.transpose(turn) * strained
     mean = wp.trace(stretch) / 3.0
     shape = stretch - wp.identity(n=3, dtype=float) * mean
-    size = wp.sqrt(wp.ddot(shape, shape))
+    size = wp.sqrt(wp.ddot(shape, shape) + 1.0e-20)  # not zero, where the slope of the root has no end
     limit = 0.8164966 * yield_stress / (2.0 * mu) * mean  # sqrt(2/3)
     if size <= limit:
         return strained

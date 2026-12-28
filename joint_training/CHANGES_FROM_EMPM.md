@@ -66,12 +66,14 @@ Batches in metres and seconds, and gradients by replaying segments. For speed, w
 - What depends only on how a scene starts is computed once and used again for the same start (`reuse.py`).
 - Without gradients only positions are kept.
 
+For accuracy, not speed: the rotation of the deformation comes from Newton's iteration. Against exact values Warp's SVD is
+off by 1e-3 at 20% strain and 1e-2 at 60%, the iteration by less than 1e-6. EMPM uses the SVD.
+
 64 scenes at once on one A10G, all different, 5 s each: 0.13 s per scene for the silk rope, 0.30 s for the necktie and
 0.38 s for the 001-rope. The goal for RL is 0.1 s.
 
 Tried without success: fewer particles inside thick bodies (other results), 32 particles summed by one thread for each
-node (slower), sums in memory shared by a block (slower), ordering the particles anew for every frame (no gain), and
-an iteration in place of the SVD (no gain, wrong for crushed particles). Twice the time step or 5 mm particle spacing
+node (slower), sums in memory shared by a block (slower), and ordering the particles anew for every frame (no gain). Twice the time step or 5 mm particle spacing
 blow up the climbing rope.
 
 `scripts/joint_training/golden_check.py` compares motion, gradients and time with a trusted version in half a minute.
