@@ -10,7 +10,7 @@ config:
   # 5 mm tears stretched dough, 15 mm loses thin cloth from the hands.
   dx_m: 0.01
   density: 2000.0
-  cfl: 0.3
+  cfl: 0.6
   domain_margin_m: 0.08
   segment_substeps: 32
   fill_spacing_m: 0.0025

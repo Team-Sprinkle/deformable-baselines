@@ -2,8 +2,11 @@
 
 The simulator receives particles, one material per scene, and a scene: gravity,
 frame intervals, an optional support plane and moving rigid bodies. It has no notion
-of datasets, grippers or hands. The constitutive law and transfers are EMPM's
-fixed-corotated elasticity and APIC.
+of datasets, grippers or hands. The constitutive law is EMPM's fixed-corotated elasticity.
+
+The transfers are APIC in the moving least squares form of Hu et al. (2018): stress and velocity gradient go
+through the weights, not through their slopes as in EMPM. With slopes, a node that hardly belongs to a stretched
+particle still gets much force from it and can reach any speed.
 
 Each quantity is written once per substep, because Warp keeps stale adjoints for
 overwritten array elements. Long rollouts are differentiated by replaying one
@@ -157,11 +160,6 @@ def spline(fx: wp.vec3):
 
 
 @wp.func
-def spline_slope(fx: wp.vec3):
-    return wp.matrix_from_rows(fx - wp.vec3(1.5), -2.0 * (fx - wp.vec3(1.0)), fx - wp.vec3(0.5))
-
-
-@wp.func
 def base_node(x: wp.vec3, inv_dx: float):
     return wp.vec3i(int(x[0] * inv_dx - 0.5), int(x[1] * inv_dx - 0.5), int(x[2] * inv_dx - 0.5))
 
@@ -242,17 +240,16 @@ def particles_to_grid(
     tau = internal_stress(F[b, p], closest_rotation(F[b, p]), initial[b, p], mu[b], lam[b])
     fx = x[b, p] * inv_dx - wp.vec3(float(place[0]), float(place[1]), float(place[2]))
     w = spline(fx)
-    dw = spline_slope(fx)
     # Only volumes relative to each other matter: they scale mass and stress alike.
     share = volume[b, p]
+    turn = C[b, p] - tau * (4.0 * inv_dx * inv_dx * step[b] / density[b])  # the stress acts like one more velocity gradient
     for i in range(3):
         for j in range(3):
             for k in range(3):
                 offset = (wp.vec3(float(i), float(j), float(k)) - fx) * dx
                 weight = share * w[i, 0] * w[j, 1] * w[k, 2]
-                slope = wp.vec3(dw[i, 0] * w[j, 1] * w[k, 2], w[i, 0] * dw[j, 1] * w[k, 2], w[i, 0] * w[j, 1] * dw[k, 2]) * inv_dx * share
                 wp.atomic_add(momentum, b, base[0] + i, base[1] + j, base[2] + k,
-                              weight * density[b] * (v[b, p] + C[b, p] * offset) - step[b] * (tau * slope))
+                              weight * density[b] * (v[b, p] + turn * offset))
                 wp.atomic_add(mass, b, base[0] + i, base[1] + j, base[2] + k, weight * density[b])
 
 
@@ -315,10 +312,9 @@ def teams_to_grid(
     if here:
         base = place - corner[b]
         share = volume[b, p]
-        push = internal_stress(F[b, p], closest_rotation(F[b, p]), initial[b, p], mu[b], lam[b]) * (step[b] * inv_dx * share)
+        push = internal_stress(F[b, p], closest_rotation(F[b, p]), initial[b, p], mu[b], lam[b]) * (4.0 * inv_dx * inv_dx * step[b] / density[b])
         fx = x[b, p] * inv_dx - wp.vec3(float(place[0]), float(place[1]), float(place[2]))
     w = spline(fx)
-    dw = spline_slope(fx)
     low = lowest_of_team(base)
     first = base - low
     near = here and first[0] <= 3 and first[1] <= 3 and first[2] <= 3
@@ -330,7 +326,7 @@ def teams_to_grid(
     turn = wp.mat33(0.0)
     if here:
         velocity = v[b, p]
-        turn = C[b, p]
+        turn = C[b, p] - push
     heavy = share * density[b]
     if low[0] < NOWHERE:
         for i in range(3 - most[0]):
@@ -342,8 +338,7 @@ def teams_to_grid(
                     add = wp.vec4(0.0, 0.0, 0.0, 0.0)
                     if near and a >= 0 and a < 3 and c >= 0 and c < 3 and d >= 0 and d < 3:
                         weight = heavy * w[a, 0] * w[c, 1] * w[d, 2]
-                        slope = wp.vec3(dw[a, 0] * w[c, 1] * w[d, 2], w[a, 0] * dw[c, 1] * w[d, 2], w[a, 0] * w[c, 1] * dw[d, 2])
-                        value = weight * (velocity + turn * ((wp.vec3(float(a), float(c), float(d)) - fx) * dx)) - push * slope
+                        value = weight * (velocity + turn * ((wp.vec3(float(a), float(c), float(d)) - fx) * dx))
                         add = wp.vec4(value[0], value[1], value[2], weight)
                     total = sum_of_team(add)
                     if lane == 0 and total[3] > 0.0:
@@ -354,9 +349,8 @@ def teams_to_grid(
             for j in range(3):
                 for k in range(3):
                     weight = heavy * w[i, 0] * w[j, 1] * w[k, 2]
-                    slope = wp.vec3(dw[i, 0] * w[j, 1] * w[k, 2], w[i, 0] * dw[j, 1] * w[k, 2], w[i, 0] * w[j, 1] * dw[k, 2])
                     wp.atomic_add(momentum, b, base[0] + i, base[1] + j, base[2] + k,
-                                  weight * (velocity + turn * ((wp.vec3(float(i), float(j), float(k)) - fx) * dx)) - push * slope)
+                                  weight * (velocity + turn * ((wp.vec3(float(i), float(j), float(k)) - fx) * dx)))
                     wp.atomic_add(mass, b, base[0] + i, base[1] + j, base[2] + k, weight)
 
 
@@ -538,25 +532,21 @@ def grid_to_particles(
         return
     fx = x[b, p] * inv_dx - wp.vec3(float(place[0]), float(place[1]), float(place[2]))
     w = spline(fx)
-    dw = spline_slope(fx)
     new_v = wp.vec3(0.0)
     new_C = wp.mat33(0.0)
-    grad_v = wp.mat33(0.0)
     for i in range(3):
         for j in range(3):
             for k in range(3):
                 weight = w[i, 0] * w[j, 1] * w[k, 2]
-                slope = wp.vec3(dw[i, 0] * w[j, 1] * w[k, 2], w[i, 0] * dw[j, 1] * w[k, 2], w[i, 0] * w[j, 1] * dw[k, 2]) * inv_dx
                 g = velocity[b, base[0] + i, base[1] + j, base[2] + k]
                 new_v = new_v + weight * g
                 new_C = new_C + wp.outer(g, wp.vec3(float(i), float(j), float(k)) - fx) * (4.0 * inv_dx * weight)
-                grad_v = grad_v + wp.outer(g, slope)
     moved = x[b, p] + step[b] * new_v
     x_out[b, p] = wp.vec3(
         wp.clamp(moved[0], 2.0 * dx, upper[0]), wp.clamp(moved[1], 2.0 * dx, upper[1]), wp.clamp(moved[2], 2.0 * dx, upper[2]))
     v_out[b, p] = new_v
     C_out[b, p] = new_C
-    stretched = (wp.identity(n=3, dtype=float) + step[b] * grad_v) * F[b, p]
+    stretched = (wp.identity(n=3, dtype=float) + step[b] * new_C) * F[b, p]
     if yield_stress[b] < ELASTIC:
         F_out[b, p] = yielded(stretched, closest_rotation(stretched), mu[b], yield_stress[b], viscosity[b], step[b])
     else:

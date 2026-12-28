@@ -49,7 +49,7 @@ class EMPMSimulatorConfig:
     max_particles: int = 4096
     dx_m: float = 0.01
     density: float = 2000.0
-    cfl: float = 0.3
+    cfl: float = 0.6
     domain_margin_m: float = 0.08
     segment_substeps: int = 32
     fill_spacing_m: float | None = 0.0025

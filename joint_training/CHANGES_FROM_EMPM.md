@@ -11,6 +11,7 @@ Every change is one rule for all datasets and objects, except what the last sect
 | [4](#4-natural-shape-of-ropes-and-cloths) | Ropes and cloths first seen bent get their natural shape | `rest_shape.py` | no, starts from the first frame | not checked | candidate |
 | [5](#5-underside-and-inside) | Underside and inside are filled | `particle_fill.py`: `hidden_underside`, `_Voxels` | only "densification" | not checked | unlikely |
 | [6](#6-engineering) | Batches, real units, gradients in segments, recorded GPU commands | `scene_mpm.py` | no | no | none, engineering |
+| [7](#7-stress-goes-through-the-weights) | Stress and velocity gradient go through the weights, not their slopes | `scene_mpm.py`: `teams_to_grid`, `grid_to_particles` | no | no, weight slopes | none, MLS-MPM of Hu et al. 2018 |
 
 **Candidate** means only that EMPM does not have it. Related work beyond EMPM has not been searched, so none of
 these may be called new yet.
@@ -29,11 +30,8 @@ Fixed-corotated elasticity resists less and less below half the volume, so a par
 The trial added `(J - 1)^3 / J` to the pressure for J < 1. That leaves stretch and small strains the same. Laws that
 resist collapse without bound, such as neo-Hookean ones, are standard; this is for stability only.
 
-**Not in the code: it failed.** Tried with the floor of J in the denominator at 0.05 and at 0.2:
-
-- **The EMPM pita blows up in both cases: 14.1 to 331.6 and 330.4 mm.** The cause is not known.
-- The climbing rope still blows up with twice the time step or with 5 mm particle spacing.
-- With 0.05, the 21 Deform360 clips and the other five EMPM clips change by at most 0.1 mm. Not run with 0.2.
+**Not in the code: it failed.** It blew up the EMPM pita (14.1 to 330 mm) and did not save the climbing rope, whose
+particles break when stretched, not when crushed. Change 7 is what cured it.
 
 ## 3. Material hidden by a hand or gripper
 
@@ -73,10 +71,28 @@ off by 1e-3 at 20% strain and 1e-2 at 60%, the iteration by less than 1e-6. EMPM
 0.38 s for the 001-rope. The goal for RL is 0.1 s.
 
 Tried without success: fewer particles inside thick bodies (other results), 32 particles summed by one thread for each
-node (slower), sums in memory shared by a block (slower), and ordering the particles anew for every frame (no gain). Twice the time step or 5 mm particle spacing
-blow up the climbing rope.
+node (slower), sums in memory shared by a block (slower), and ordering the particles anew for every frame (no gain). 5 mm particle spacing
+blew up the climbing rope before change 7 and makes thin objects thicker.
 
 `scripts/joint_training/golden_check.py` compares motion, gradients and time with a trusted version in half a minute.
+
+## 7. Stress goes through the weights
+
+With slopes of the weights, a node that hardly belongs to a stretched particle gets much of its force and next to
+none of its mass. In the climbing rope one particle stretched 3.5 times next to the gripper drove such a node to
+93,000 m/s when it entered a new cell. With the weights themselves the force vanishes with the mass.
+
+The time step can be twice as long since (`cfl` 0.6): no clip blows up, and the 27 clips take half the time.
+
+| second-half error, mm | before | MLS | MLS, twice the step |
+|---|---|---|---|
+| 21 Deform360 clips | 19.29 | 19.34 | 19.46 |
+| 6 EMPM clips | 25.53 | 25.30 | 25.37 |
+| silk rope | 24.6 | 28.6 | 29.0 |
+| yellow cloth | 41.5 | 42.2 | 43.5 |
+
+The silk rope is the one large loss, its cause is open. Materials were chosen with the old transfer. Why single
+particles next to a gripper stretch so much is open too.
 
 ## Does not generalize yet
 

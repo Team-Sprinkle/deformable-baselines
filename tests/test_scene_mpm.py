@@ -383,7 +383,7 @@ def test_skipping_far_parts_changes_nothing(monkeypatch) -> None:
     quick = run()
     assert (quick[0, -1] - x).norm(dim=1).max() > 0.002
     monkeypatch.setattr(module, "part_reach", lambda planes: torch.full(planes.shape[:2], 1e9, device=planes.device))
-    torch.testing.assert_close(quick, run(), atol=2e-5, rtol=0)
+    torch.testing.assert_close(quick, run(), atol=1.5e-4, rtol=0)  # the same code differs from itself by 5e-5
 
 
 def test_the_reach_of_a_box_is_its_corner() -> None:

@@ -14,16 +14,16 @@ import torch
 
 
 def _transfer(x, dx):
-    """Grid nodes (N, 27, 3), weights (N, 27) and weight gradients (N, 27, 3) of the solver's splines."""
+    """Grid nodes (N, 27, 3), weights (N, 27) and, in place of their gradients, the solver's (N, 27, 3): 4 / dx^2 times
+    weight and distance to the node."""
     base = (x / dx - 0.5).long()
     f = x / dx - base
     w = torch.stack((0.5 * (1.5 - f) ** 2, 0.75 - (f - 1) ** 2, 0.5 * (f - 0.5) ** 2), 1)
-    d = torch.stack((f - 1.5, -2 * (f - 1), f - 0.5), 1) / dx
     offset = torch.tensor(list(itertools.product(range(3), repeat=3)), device=x.device)
     i, j, k = offset.unbind(1)
     a, b, c = w[:, i, 0], w[:, j, 1], w[:, k, 2]
-    slope = torch.stack((d[:, i, 0] * b * c, a * d[:, j, 1] * c, a * b * d[:, k, 2]), -1)
-    return base[:, None] + offset, a * b * c, slope
+    weight = a * b * c
+    return base[:, None] + offset, weight, weight[..., None] * (offset - f[:, None]) * 4 / dx
 
 
 class _TwoLevel:
