@@ -33,6 +33,8 @@ class Deform360SceneConfig:
     # Scatter of the reconstructed points about the bare table.
     depth_noise_m: float = 0.003
     # Everyday objects lying on a table before they are moved: ropes in curves, cloths in wrinkles.
+    # 13 of the 41 cameras look up through the transparent table, so the recorded points include the underside.
+    underside_hidden: bool = False
     starts_bent: bool = True
     table_friction: float = 1.0  # with the object, not measured
 
@@ -152,7 +154,7 @@ def deform360_scene(
     scene = make_scene(
         times.diff(), config.gravity, plane=((0.0, config.floor_y_m, 0.0), (0.0, 1.0, 0.0)),
         bodies=make_bodies(rotation, face, planes),
-        underside_hidden=True, plane_friction=config.table_friction,
+        underside_hidden=config.underside_hidden, plane_friction=config.table_friction,
         starts_bent=config.starts_bent,
     )
     return scene, times - times[0]

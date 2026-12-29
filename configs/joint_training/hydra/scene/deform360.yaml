@@ -4,5 +4,7 @@ gravity: [0.0, -9.8, 0.0]
 floor_y_m: -0.009
 closed_opening_m: 0.0365
 depth_noise_m: 0.003
+# 13 of the 41 cameras look up through the transparent table, so the recorded points include the underside.
+underside_hidden: false
 starts_bent: true
 table_friction: 1.0

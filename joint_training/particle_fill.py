@@ -18,28 +18,40 @@ SCENE_GAP_M = 1e3
 
 
 def _one_per_cell(points, size):
+    """Indices of one point in every cell of ``size``, the first."""
     cells = torch.floor(points / size).long()
     _, inverse = torch.unique(cells, dim=0, return_inverse=True)
     order = torch.arange(len(points), device=points.device)
     first = torch.full((int(inverse.max()) + 1,), len(points), device=points.device)
-    return points[first.scatter_reduce(0, inverse, order, "amin")]
+    return first.scatter_reduce(0, inverse, order, "amin")
 
 
-def densify(cloud, spacing: float, reach: float = 0.012, rounds: int = 3):
-    """Midpoints between neighbours until gaps are near ``spacing``. Returns only the new points."""
+def densify(cloud, spacing: float, reach: float = 2.0, farthest: float = 0.03, rounds: int = 3):
+    """Midpoints between neighbours until gaps are near ``spacing``. Returns only the new points.
+
+    A gap is closed when it is at most ``reach`` times as wide as the points on both sides of it stand apart. That
+    is the distance to the third nearest, up to ``farthest``. So a surface that was recorded sparsely is closed,
+    and folds or parts that lie farther apart than its points stay apart.
+    """
     start = len(cloud)
     if not start:
         return cloud
+    distance, _ = Neighbours(cloud, farthest, SCENE_GAP_M).nearest(cloud, 4)  # the first is the point itself
+    limit = reach * distance[:, 3].clamp(max=farthest)
     for _ in range(rounds):
-        distance, index = Neighbours(cloud, reach, SCENE_GAP_M).nearest(cloud, 9)
-        added = ((cloud[:, None] + cloud[index]) / 2)[(distance > 1.5 * spacing) & (distance < reach)]
+        distance, index = Neighbours(cloud, farthest, SCENE_GAP_M).nearest(cloud, 9)
+        allowed = torch.minimum(limit[:, None], limit[index])
+        chosen = (distance > 1.5 * spacing) & (distance < allowed)
+        added, narrower = ((cloud[:, None] + cloud[index]) / 2)[chosen], allowed[chosen] / 2
+        limit = limit / 2  # what is left of a closed gap is half as wide
         if not len(added):
             break
-        added = _one_per_cell(added, spacing)
-        added = added[~Neighbours(cloud, 0.6 * spacing, SCENE_GAP_M).near(added)]
-        if not len(added):
+        first = _one_per_cell(added, spacing)
+        added, narrower = added[first], narrower[first]
+        free = ~Neighbours(cloud, 0.6 * spacing, SCENE_GAP_M).near(added)
+        if not free.any():
             break
-        cloud = torch.cat((cloud, added))
+        cloud, limit = torch.cat((cloud, added[free])), torch.cat((limit, narrower[free]))
     return cloud[start:]
 
 

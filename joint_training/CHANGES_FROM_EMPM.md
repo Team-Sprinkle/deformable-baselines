@@ -49,7 +49,23 @@ flat, by the shape around each point only. `kept_bend` is the share of the first
 ## 5. Underside and inside
 
 Cameras above the table miss the underside. It is mirrored about the height of the outline and never reaches
-below the table. Enclosed space is filled.
+below the table. Enclosed space is filled, as PhysGaussian does with rays through the density of its Gaussians.
+
+- Only EMPM's cameras all look from above. 13 of the 41 of Deform360 look up through the transparent table, so its points
+  include the underside. A second one had been added, which made ropes twice as thick.
+- A gap between points is closed up to twice the distance at which the points around it stand, not up to 12 mm: a
+  crumpled net had become a solid slab, and its folds stuck together.
+
+| second-half error, mm | before | now |
+|---|---|---|
+| 96 random Deform360 clips, one material for all, mean | 64.2 | 52.4 |
+| the same, median | 21.4 | 22.1 |
+| 75 of them whose points lie on the object in the photo, mean | 41.9 | 27.5 |
+| 21 Deform360 clips, materials chosen again | 19.1 | 19.5 |
+| 6 EMPM clips | 25.3 | 25.2 |
+
+E now fits the thing better: the nylon rope went from 2.7 to 27 MPa. A net whose points stand 8 mm apart still becomes
+a slab, because the points do not tell a hole from a gap. The squirrel among the random clips blows up in some runs.
 
 ## 6. Engineering
 

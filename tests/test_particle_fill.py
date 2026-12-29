@@ -22,6 +22,20 @@ def test_sparse_sheets_are_filled() -> None:
     assert cloud[:, 1].std() < 1e-6 and (cloud.amin(0) >= sheet.amin(0) - 1e-6).all()  # nothing beyond the sheet
 
 
+@pytest.mark.parametrize("apart", [0.002, 0.004, 0.007])
+def test_gaps_are_closed_in_proportion_to_the_spacing_of_the_points(apart) -> None:
+    from joint_training.particle_fill import densify
+
+    line = torch.arange(12) * apart
+    sheet = torch.cartesian_prod(line, torch.zeros(1), line)
+    fold = sheet + torch.tensor([0.0, 3 * apart, 0.0])
+    cloud = torch.cat((torch.cat((sheet, fold)), torch.zeros(2 * len(sheet), 1)), 1)
+    added = densify(cloud, 0.0025)
+    assert (torch.minimum(added[:, 1].abs(), (added[:, 1] - 3 * apart).abs()) < 1e-6).all()  # nothing between the folds
+    whole = torch.cat((cloud, added))[:, :3]
+    assert torch.cdist(whole, whole).topk(2, largest=False).values[:, 1].max() < 0.0043
+
+
 def test_scenes_are_filled_independently() -> None:
     line = torch.stack((torch.arange(20) * 0.005 + 0.02, torch.full((20,), 0.005), torch.full((20,), 0.01)), -1)
     active = torch.ones(1, 20, dtype=torch.bool)
