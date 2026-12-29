@@ -125,7 +125,7 @@ class Deform360Dataset(Dataset):
         frame_index = self.config.frame_index
         if self.config.select_motion_window and has_trajectory:
             frame_index = self._highest_motion_window(rollout)
-        with self.episode_loader_factory(episode_dir) as episode:
+        with RecordedSegment(self.episode_loader_factory(episode_dir), episode_dir) as episode:
             if frame_index < 0:
                 frame_index += len(episode)
             frame = episode[frame_index]
@@ -389,7 +389,7 @@ class Deform360Dataset(Dataset):
         camera_indices: Sequence[int],
         world_to_model: torch.Tensor,
     ) -> dict[str, torch.Tensor]:
-        with self.episode_loader_factory(episode_dir) as episode:
+        with RecordedSegment(self.episode_loader_factory(episode_dir), episode_dir) as episode:
             frame_indices = self._dynamic_frame_indices(start_frame, len(episode))
             images = []
             intrinsics = []
@@ -447,6 +447,48 @@ class Deform360Dataset(Dataset):
         if masks:
             result["masks"] = torch.stack(masks)
         return result
+class RecordedSegment:
+    """The frames of an episode that its points and masks belong to.
+
+    Preparing an episode cuts points and masks to the part with recorded motion, but copies the videos whole. Frame 0
+    of the points is then frame ``source_start_frame`` of the videos.
+    """
+
+    def __init__(self, episode: Any, episode_dir: Path):
+        self.episode = episode
+        path = Path(episode_dir) / "metadata.json"
+        metadata = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+        self.first, self.count = metadata.get("source_start_frame"), metadata.get("frame_num")
+        self.place = str(episode_dir)
+
+    def __enter__(self) -> "RecordedSegment":
+        self.episode = self.episode.__enter__()
+        whole = len(self.episode)
+        if self.first is None or self.count is None:
+            self.first, self.count = 0, whole
+        elif whole == self.count:  # the videos are cut as well
+            self.first = 0
+        elif whole < self.first + self.count:
+            self.episode.__exit__(None, None, None)
+            raise ValueError(f"{self.place}: {whole} video frames, but its points are frames {self.first} to {self.first + self.count - 1}")
+        return self
+
+    def __exit__(self, *problem: Any) -> Any:
+        return self.episode.__exit__(*problem)
+
+    def __len__(self) -> int:
+        return self.count
+
+    def __getitem__(self, index: int) -> Any:
+        if not 0 <= index < self.count:
+            raise IndexError(f"Frame {index} out of range 0..{self.count - 1}")
+        return self.episode[self.first + index]
+
+    @property
+    def cameras(self) -> Any:
+        return self.episode.cameras
+
+
 def _official_episode_loader(episode_dir: Path) -> Any:
     try:
         from deform360 import MultiViewDataset

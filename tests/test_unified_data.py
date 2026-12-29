@@ -640,3 +640,41 @@ def test_a_deform360_finger_is_the_wedge_of_the_gripper_design() -> None:
             assert depth[inside].min() == pytest.approx(0.0, abs=2e-5)  # the pad face
             thickness.append(depth[inside].max().item() * 1e3)
         assert thickness == pytest.approx([4.2, 21.4, 32.3, 41.1], abs=1.5)
+
+
+def test_photos_come_from_the_same_moment_as_the_points(tmp_path) -> None:
+    import json
+
+    from joint_training.data.deform360 import RecordedSegment
+
+    class Video:
+        cameras = ("a", "b")
+
+        def __init__(self, count):
+            self.count = count
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return None
+
+        def __len__(self):
+            return self.count
+
+        def __getitem__(self, index):
+            return index
+
+    def read(count, **metadata):
+        (tmp_path / "metadata.json").write_text(json.dumps(metadata))
+        with RecordedSegment(Video(count), tmp_path) as segment:
+            return len(segment), segment[0], segment[len(segment) - 1], segment.cameras
+
+    assert read(364, source_start_frame=151, frame_num=151) == (151, 151, 301, ("a", "b"))
+    assert read(151, source_start_frame=151, frame_num=151)[:3] == (151, 0, 150)  # videos already cut
+    assert read(40, fps=30.0)[:3] == (40, 0, 39)  # not cut at all
+    with pytest.raises(ValueError):
+        read(200, source_start_frame=151, frame_num=151)
+    (tmp_path / "metadata.json").write_text(json.dumps({"source_start_frame": 5, "frame_num": 10}))
+    with RecordedSegment(Video(50), tmp_path) as segment, pytest.raises(IndexError):
+        segment[10]

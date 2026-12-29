@@ -133,23 +133,30 @@ left lies within 2 cm of the gripper, where E changes little. nu of every point 
 Without a cost, E of single points went on rising to the limit of 40 MPa, while no object fits a single E above 1 MPa
 better than one below. Two losses (`MaterialRegularityLoss`), the same for every object, with E in Pa and nu:
 
-- neighbours: mean of (4 cm / d) (|d ln E| + |d nu| / 0.1) over pairs of points d < 2 cm apart, times 0.005
+- neighbours: mean of (4 cm / d) (|d ln E| + |d nu| / 0.1) over pairs of points d < 2 cm apart, times 0.01
 - size: mean of (log10(E / 0.2 MPa))^2 + ((nu - 0.3) / 0.1)^2, times 0.002
 
-The weights were estimated from the run without them, not tuned. Five objects at once, 200 updates; the first run still
-had dropout in LPIPS:
+Five objects at once, 200 updates each. The weights are those of neighbours and size:
 
-| | shared over 10 mm | shared over 40 mm | 10 mm and the two losses |
-|---|---|---|---|
-| trajectory loss, 0.068 at the start | 0.042 | 0.051 | 0.045 |
-| error in the 20 frames seen, mm | 2.4 | 3.2 | 2.6 |
-| error in the next 20 frames, mm | 5.4 | 6.4 | 5.8 |
-| substeps for each frame at the end | 1160 | 437 | 527 |
-| minutes | 89 | 51 | 54 |
+| | none | shared over 4 cm instead | 0.005, 0.002 | 0.025, 0.01 | 0.025, 0.002 | **0.01, 0.002** |
+|---|---|---|---|---|---|---|
+| photos | wrong | wrong | wrong | wrong | right | right |
+| trajectory loss, 0.068 at the start | 0.042 | 0.051 | 0.045 | 0.053 | 0.053 | 0.049 |
+| error in the 20 frames seen, mm | 2.4 | 3.2 | 2.6 | 3.1 | 3.2 | 2.9 |
+| error in the next 20 frames, mm | 5.4 | 6.4 | 5.8 | 6.0 | 6.1 | 6.1 |
+| substeps for each frame at the end | 1160 | 437 | 525 | 198 | 212 | 274 |
+| minutes | 89 | 51 | 54 | 38 | 38 | 42 |
 
-The errors are means of four objects, for the bear's recording ends too soon; one E of 0.2 MPa gives 4.0 and 7.5 mm.
-The losses keep most of the gain for 60% of the time. They slow the rise of E and do not end it: the substeps still
-grew from 370 to 527 over the last 100 updates. None of this was tried on objects that were not trained on.
+The errors are means of four objects without the bear; one E of 0.2 MPa gives 4.0 and 7.5 mm. Every run was made once.
+
+**Wrong photos:** until then every training on Deform360 saw photos from 2 to 5 s before the points they were to go
+with. Preparing a clip cuts points and masks to the part that moves and copies the videos whole, and the start of that
+part was not added when reading them (now `RecordedSegment` in `data/deform360.py`). Rendering loss at the end fell
+from 0.027 to 0.012 with the right photos; the trajectory loss did not change, since five objects can be learned by
+heart from any photo. The runs with given materials use no photos.
+
+The size weight hardly matters between 0.002 and 0.01; without it the 001-rope came out worse. The trajectory loss
+stays far from the target of 0.01. None of this was tried on objects that were not trained on.
 
 ## Does not generalize yet
 

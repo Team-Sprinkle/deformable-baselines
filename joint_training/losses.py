@@ -29,7 +29,7 @@ class PostMPMLossWeights:
     material: float = 0.1
     youngs_modulus: float = 0.01
     poisson_ratio: float = 0.01
-    material_neighbour: float = 0.005
+    material_neighbour: float = 0.01
     material_size: float = 0.002
 
     def by_loss_name(self) -> dict[str, float]:
