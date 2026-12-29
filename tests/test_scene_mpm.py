@@ -157,12 +157,14 @@ def test_position_gradient_matches_a_finite_difference():
 
 
 def test_segment_length_does_not_change_the_gradient():
-    grads = []
-    for length in (5, 64):
+    def gradient(length):
         E = values(4e4).requires_grad_()
         out = simulate(block()[None], E, values(0.3), gripped(4), SceneMPMConfig(density=1000.0, segment_substeps=length))
         (out["positions"][:, -1] * 1e3).square().mean().backward()
-        grads.append(E.grad.item())
+        return E.grad.item()
+
+    # The GPU adds in another order every time, which alone changes a single gradient by up to 0.07%.
+    grads = [sum(gradient(length) for _ in range(8)) / 8 for length in (5, 64)]
     assert grads[0] == pytest.approx(grads[1], rel=1e-3)
 
 

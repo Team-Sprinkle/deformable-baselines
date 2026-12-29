@@ -169,6 +169,19 @@ The direct parameter centers correspond to EMPM's default approximately
 The deterministic profile also caches each sample's initial opacity-selected
 particle indices so head updates cannot discontinuously change the MPM object.
 
+`config_name=overfit5_learned_material` predicts E for every point of five
+Deform360 objects at once, with the losses of `CHANGES_FROM_EMPM.md`, section 8.
+`run_score_overfit.sh` then scores a checkpoint in the frames it was trained on
+and in those that follow, and draws the learned E over the photos:
+
+```bash
+bash scripts/joint_training/run_hydra_train.sh config_name=overfit5_learned_material
+```
+
+```bash
+bash scripts/joint_training/run_score_overfit.sh --checkpoint outputs/overfit5_learned_material/last.pt
+```
+
 For a Deform360 geometry reference, set
 `mpm.config.gaussian_initialization=observed_depth`. It locates foreground
 Gaussian pixels using the input-view masks and their first-frame observed

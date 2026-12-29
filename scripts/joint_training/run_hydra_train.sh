@@ -33,4 +33,4 @@ docker run --rm --gpus "device=$gpu_index" --shm-size=8g \
     -v "$data_root:$data_root:ro" \
     -v "$cache_dir:/workspace/cache" \
     -w /workspace/repo --entrypoint python3 "$image_name" \
-    -m joint_training.main "$@"
+    ${JOINT_TRAINING_ENTRY:--m joint_training.main} "$@"

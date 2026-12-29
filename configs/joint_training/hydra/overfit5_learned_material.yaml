@@ -1,0 +1,31 @@
+# Overfit five Deform360 objects at once, predicting E for every point of each. The four left out are simulated too
+# badly to say anything about the prediction. 200 updates take about 42 minutes on an A10G.
+defaults:
+  - overfit5_density_matched
+  - _self_
+
+rollout_frames: 20
+datasets:
+  deform360:
+    root: ${data_root}/deform360_prepared_select
+    initial_surface_capacity: 10000
+    exclude_sequence_ids:
+      - 002-rope-silk/episode_1
+      - 009-yellow-cloth/episode_4
+      - 081-stripe-rope/episode_8
+      - 103-ice-pack-cloth/episode_9
+dataloader:
+  batch_sizes:
+    deform360: 5
+mpm:
+  fixed_nu: 0.3
+optimizer:
+  parameter_groups:
+    youngs_modulus:
+      lr: 0.001
+trainer:
+  config:
+    max_steps: 200
+    checkpoint_every: 50
+    require_overfit_target: false
+    output_dir: ${repo_root}/outputs/overfit5_learned_material
