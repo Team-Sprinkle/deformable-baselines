@@ -1,0 +1,243 @@
+{
+ "settings": {
+  "set": "21",
+  "solver": "tlmpm",
+  "materials": "tlmpm_before_refit.json",
+  "hands": "markers",
+  "repeat": 1,
+  "out": "tlmpm_before_refit_21.json"
+ },
+ "rows": [
+  {
+   "clip": "001-rope/episode_4",
+   "set": "21",
+   "good_truth": true,
+   "frames": 151,
+   "still_mm": 121.93,
+   "seconds": 22.7,
+   "first_mm": 7.41,
+   "second_mm": 26.1,
+   "blew_up": false
+  },
+  {
+   "clip": "002-rope-silk/episode_1",
+   "set": "21",
+   "good_truth": true,
+   "frames": 140,
+   "still_mm": 35.8,
+   "seconds": 0.9,
+   "first_mm": 8.62,
+   "second_mm": 26.02,
+   "blew_up": false
+  },
+  {
+   "clip": "006-fur/episode_3",
+   "set": "21",
+   "good_truth": true,
+   "frames": 119,
+   "still_mm": 110.16,
+   "seconds": 1.8,
+   "first_mm": 7.56,
+   "second_mm": 10.23,
+   "blew_up": false
+  },
+  {
+   "clip": "009-yellow-cloth/episode_4",
+   "set": "21",
+   "good_truth": true,
+   "frames": 242,
+   "still_mm": 114.12,
+   "seconds": 3.4,
+   "first_mm": 12.99,
+   "second_mm": 32.79,
+   "blew_up": false
+  },
+  {
+   "clip": "042-necktie-cloth/episode_4",
+   "set": "21",
+   "good_truth": true,
+   "frames": 147,
+   "still_mm": 37.85,
+   "seconds": 1.6,
+   "first_mm": 8.21,
+   "second_mm": 22.84,
+   "blew_up": false
+  },
+  {
+   "clip": "071-climbing-rope/episode_8",
+   "set": "21",
+   "good_truth": true,
+   "frames": 115,
+   "still_mm": 77.77,
+   "seconds": 3.4,
+   "first_mm": 5.17,
+   "second_mm": 9.79,
+   "blew_up": false
+  },
+  {
+   "clip": "081-stripe-rope/episode_8",
+   "set": "21",
+   "good_truth": true,
+   "frames": 164,
+   "still_mm": 60.41,
+   "seconds": 1.3,
+   "first_mm": 9.37,
+   "second_mm": 20.47,
+   "blew_up": false
+  },
+  {
+   "clip": "103-ice-pack-cloth/episode_9",
+   "set": "21",
+   "good_truth": true,
+   "frames": 170,
+   "still_mm": 40.77,
+   "seconds": 1.6,
+   "first_mm": 14.91,
+   "second_mm": 21.9,
+   "blew_up": false
+  },
+  {
+   "clip": "163-bear/episode_5",
+   "set": "21",
+   "good_truth": true,
+   "frames": 197,
+   "still_mm": 23.44,
+   "seconds": 3.2,
+   "first_mm": 10.64,
+   "second_mm": 28.19,
+   "blew_up": false
+  },
+  {
+   "clip": "003-cable/episode_2",
+   "set": "21",
+   "good_truth": true,
+   "frames": 98,
+   "still_mm": 71.31,
+   "seconds": 15.7,
+   "first_mm": 6.26,
+   "second_mm": 17.1,
+   "blew_up": false
+  },
+  {
+   "clip": "041-wrap-paper-cloth/episode_5",
+   "set": "21",
+   "good_truth": true,
+   "frames": 155,
+   "still_mm": 98.44,
+   "seconds": 27.1,
+   "first_mm": 14.83,
+   "second_mm": 28.03,
+   "blew_up": false
+  },
+  {
+   "clip": "044-doll/episode_1",
+   "set": "21",
+   "good_truth": true,
+   "frames": 169,
+   "still_mm": 9.42,
+   "seconds": 5.3,
+   "first_mm": 6.65,
+   "second_mm": 7.75,
+   "blew_up": false
+  },
+  {
+   "clip": "068-nylon-rope/episode_5",
+   "set": "21",
+   "good_truth": true,
+   "frames": 160,
+   "still_mm": 68.68,
+   "seconds": 42.6,
+   "first_mm": 9.75,
+   "second_mm": 13.95,
+   "blew_up": false
+  },
+  {
+   "clip": "078-fishing-line/episode_1",
+   "set": "21",
+   "good_truth": true,
+   "frames": 68,
+   "still_mm": 6.74,
+   "seconds": 1.2,
+   "first_mm": 4.8,
+   "second_mm": 5.98,
+   "blew_up": false
+  },
+  {
+   "clip": "096-octopus/episode_8",
+   "set": "21",
+   "good_truth": true,
+   "frames": 142,
+   "still_mm": 29.77,
+   "seconds": 11.3,
+   "first_mm": 8.72,
+   "second_mm": 16.56,
+   "blew_up": false
+  },
+  {
+   "clip": "097-pillow/episode_2",
+   "set": "21",
+   "good_truth": true,
+   "frames": 60,
+   "still_mm": 22.06,
+   "seconds": 2.4,
+   "first_mm": 9.34,
+   "second_mm": 14.01,
+   "blew_up": false
+  },
+  {
+   "clip": "124-tulle-fabric-cloth/episode_4",
+   "set": "21",
+   "good_truth": true,
+   "frames": 215,
+   "still_mm": 88.13,
+   "seconds": 2.9,
+   "first_mm": 26.84,
+   "second_mm": 57.5,
+   "blew_up": false
+  },
+  {
+   "clip": "140-rubber-glove-cloth/episode_6",
+   "set": "21",
+   "good_truth": true,
+   "frames": 157,
+   "still_mm": 19.67,
+   "seconds": 3.2,
+   "first_mm": 4.72,
+   "second_mm": 6.7,
+   "blew_up": false
+  },
+  {
+   "clip": "166-glove-green-cloth/episode_2",
+   "set": "21",
+   "good_truth": true,
+   "frames": 107,
+   "still_mm": 15.22,
+   "seconds": 1.7,
+   "first_mm": 8.67,
+   "second_mm": 11.96,
+   "blew_up": false
+  },
+  {
+   "clip": "170-spider/episode_7",
+   "set": "21",
+   "good_truth": true,
+   "frames": 171,
+   "still_mm": 21.93,
+   "seconds": 37.8,
+   "first_mm": 11.35,
+   "second_mm": 14.39,
+   "blew_up": false
+  },
+  {
+   "clip": "181-belt/episode_9",
+   "set": "21",
+   "good_truth": true,
+   "frames": 143,
+   "still_mm": 68.01,
+   "seconds": 7.3,
+   "first_mm": 7.88,
+   "second_mm": 24.35,
+   "blew_up": false
+  }
+ ]
+}

@@ -12,7 +12,7 @@ from dataclasses import dataclass
 
 import torch
 
-from .particle_fill import fill_particles, relative_volume, restore_hidden_volume
+from .particle_fill import between_pads, fill_particles, relative_volume, restore_hidden_volume
 from .rest_shape import bent_from_rest
 from .reuse import Reuse, fingerprints
 
@@ -45,7 +45,9 @@ class Postprocess:
         given, first = points.shape[1], points.detach()
         kept = first.new_zeros(len(first)) if kept_bend is None else kept_bend.detach()
         start = {key: value[:, :1] if key in {"body_rotation", "body_position"} else value
-                 for key, value in scene.items() if torch.is_tensor(value) and key != "intervals_s"}
+                 for key, value in scene.items() if torch.is_tensor(value) and key not in {"intervals_s", "body_felt", "body_pad"}}
+        if self.spacing_m is not None and scene.get("body_felt") is not None:
+            start.update(first_touches(scene))
         settings = first.new_tensor([self.spacing_m or 0, self.thin_spacing_m or 0, self.thin_below_m, self.cell_m]).expand(len(first), -1)
         used = first * active[..., None]
         keys = fingerprints(used, active, kept[:, None], settings, *(start[key].flatten(1) if start[key].ndim > 1 else start[key][:, None] for key in sorted(start)))
@@ -65,6 +67,26 @@ class Postprocess:
                 bend[index, :size] = bent
         return CompleteObject(points, active, volume, bend)
 
+    def _held(self, points, active, scene):
+        """The particles with those that fingers hide which feel something between them."""
+        extra = []
+        for index in range(len(points)):
+            found = [points[index, active[index]]]
+            for hand in range(0, scene["grip"].shape[1], 2):
+                if scene["grip"][index, hand]:
+                    pads = (scene[key][index, hand:hand + 2] for key in ("grip_rotation", "grip_position", "grip_pad"))
+                    found.append(between_pads(torch.cat(found), *pads, self.spacing_m))
+            extra.append(torch.cat(found[1:]) if len(found) > 1 else points[index, :0])
+        # The added particles of a scene have to stand together, before its padding.
+        sizes = [int(active[index].nonzero()[-1]) + 1 for index in range(len(points))]
+        total = max(size + len(more) for size, more in zip(sizes, extra))
+        room = max(total - points.shape[1], 0)
+        points = torch.cat((points, points[:, :1].repeat(1, room, 1)), 1)
+        active = torch.cat((active, active.new_zeros(len(active), room)), 1)
+        for index, (size, more) in enumerate(zip(sizes, extra)):
+            points[index, size:size + len(more)], active[index, size:size + len(more)] = more, True
+        return points, active
+
     def _prepare(self, points, active, scene, kept_bend):
         """What each scene needs besides its points: the added ones, all volumes and all bends."""
         given = points.shape[1]
@@ -73,6 +95,8 @@ class Postprocess:
             inside, inside_active = fill_particles(
                 points, active, scene, self.spacing_m, self.thin_spacing_m, self.thin_below_m, self.cell_m)
             points, active = torch.cat((points, inside), 1), torch.cat((active, inside_active), 1)
+            if "grip" in scene:
+                points, active = self._held(points, active, scene)
             volume = relative_volume(points, active, self.spacing_m)
             volume = restore_hidden_volume(points, active, volume, scene, self.cell_m)
         bend = bent_from_rest(points, active & scene["starts_bent"].bool()[:, None])
@@ -81,6 +105,15 @@ class Postprocess:
         sizes = (given + active[:, given:].sum(1)).tolist()  # the added ones stand first
         return [(points[index, given:size].clone(), None if volume is None else volume[index, :size].clone(), bend[index, :size].clone())
                 for index, size in enumerate(sizes)]
+
+
+def first_touches(scene: Mapping[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    """The pads (B, G) of every hand when it first feels the object, and whether it ever does."""
+    touches = scene["body_felt"]
+    at = touches.int().argmax(1)
+    row, part = torch.meshgrid(*(torch.arange(n, device=touches.device) for n in at.shape), indexing="ij")
+    return {"grip": touches.any(1), "grip_pad": scene["body_pad"],
+            "grip_rotation": scene["body_rotation"][row, at, part], "grip_position": scene["body_position"][row, at, part]}
 
 
 def shared(values: torch.Tensor, known: torch.Tensor, points: torch.Tensor, cell_m: float) -> torch.Tensor:

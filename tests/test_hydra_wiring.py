@@ -219,8 +219,8 @@ def test_known_materials_reach_the_simulator_by_sequence() -> None:
     batch = {"dataset_name": ["empm", "deform360"], "sequence_id": ["double_stretch_dough_test", "001-rope/episode_4"],
              "scene": {"intervals_s": torch.ones(2, 1)}}
     out = head(batch)
-    torch.testing.assert_close(out["empm_E_mpa"], torch.tensor([0.06, 0.035]))
-    torch.testing.assert_close(out["empm_table_friction"], torch.tensor([1.0, 0.1]))
+    torch.testing.assert_close(out["empm_E_mpa"], torch.tensor([0.165, 0.1155]))
+    torch.testing.assert_close(out["empm_table_friction"], torch.tensor([1.0, 1.0]))
     torch.testing.assert_close(out["empm_yield_stress_pa"], torch.tensor([150.0, torch.inf]))
     torch.testing.assert_close(out["empm_viscosity_pa_s"], torch.tensor([3000.0, 0.0]))
     torch.testing.assert_close(out["empm_density"], torch.tensor([1100.0, 700.0]))
@@ -244,4 +244,14 @@ def test_each_dataset_brings_its_own_contact_values() -> None:
     for name, config in (("deform360", Deform360SceneConfig), ("empm", EMPMSceneConfig)):
         assert set(cfg.datasets[name].scene) == {field.name for field in fields(config)}
     assert Deform360SceneConfig(**cfg.datasets.deform360.scene).table_friction == 0.4
+    written = OmegaConf.to_container(compose_cfg(overrides=["device=cpu", "datasets=all"]).datasets.deform360.scene, resolve=True)
+    assert (written["pads_from"], written["touch_from"]) == (Deform360SceneConfig.pads_from, Deform360SceneConfig.touch_from) == ("markers", "tactile")
     assert EMPMSceneConfig(**cfg.datasets.empm.scene).hand_piece_m == EMPMSceneConfig().hand_piece_m
+
+
+def test_the_total_lagrangian_solver_is_the_default() -> None:
+    from joint_training.empm_simulator import EMPMSimulatorConfig
+
+    mpm = compose_cfg(overrides=["device=cpu"]).mpm.config
+    assert mpm.total_lagrangian is EMPMSimulatorConfig.total_lagrangian is True
+    assert (mpm.self_contact, mpm.start_in_equilibrium, mpm.body_contact, mpm.cfl) == (True, False, "follow", 0.45)

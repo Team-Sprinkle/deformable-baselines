@@ -55,9 +55,16 @@ class EMPMSimulatorConfig:
     fill_spacing_m: float | None = 0.0025
     thin_fill_spacing_m: float | None = None
     thin_below_m: float = 0.025
-    # Let the first frame carry its own weight (equilibrium.py). Off: it helped the spider and
-    # cable clips slightly, hurt the rope, and gave no gain over 12 clips at the shared material.
-    start_in_equilibrium: bool = True
+    # Let the first frame carry its own weight (equilibrium.py). Off: thin objects have no definite answer, so that the
+    # same clip moved a little differently in every run, and it gained next to nothing over 21 clips.
+    start_in_equilibrium: bool = False
+    # Particles keep the grid nodes of the first frame (reference_mpm.py): no tearing, no merging. Off: the grid moves along.
+    total_lagrangian: bool = True
+    # With it, parts of the object that were apart in the first frame and meet later push each other. No effect without it.
+    self_contact: bool = True
+    # What touches a gripper or hand moves with it ("follow"), or, only with total_lagrangian, is pushed out and held by friction ("push").
+    body_contact: str = "follow"
+    body_friction: float = 1.0
     material_parameterization: str = "empm_E_nu"
     E_mpa_bias: float = 0.2
     E_mpa_min: float = 1e-3
@@ -90,7 +97,8 @@ class EMPMSimulatorConfig:
     def scene_mpm(self) -> SceneMPMConfig:
         return SceneMPMConfig(
             dx=self.dx_m, density=self.density, particle_volume_m3=(self.fill_spacing_m or 0.0025) ** 3, cfl=self.cfl, margin_m=self.domain_margin_m, segment_substeps=self.segment_substeps,
-            start_in_equilibrium=self.start_in_equilibrium,
+            start_in_equilibrium=self.start_in_equilibrium, total_lagrangian=self.total_lagrangian, self_contact=self.self_contact,
+            body_contact=self.body_contact, body_friction=self.body_friction,
         )
 
     def validate(self) -> None:

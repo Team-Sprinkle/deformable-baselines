@@ -15,6 +15,7 @@ short segment at a time from states stored at the frame boundaries.
 
 from __future__ import annotations
 
+from typing import Any
 from dataclasses import dataclass
 import math
 
@@ -73,17 +74,26 @@ class SceneMPMConfig:
     segment_substeps: int = 32
     max_grid_nodes: int = 20_000_000
     start_in_equilibrium: bool = False  # the first frame already carries its weight
+    total_lagrangian: bool = False  # particles keep the grid nodes of the first frame (reference_mpm.py)
+    self_contact: bool = True  # with total_lagrangian, parts of the object that meet push each other; the moving grid does so by itself
+    body_contact: str = "follow"  # what touches a body moves with it, or "push": it is only pushed out and held by friction
+    body_friction: float = 1.0  # of the bodies, with "push"
 
     def __post_init__(self):
         if min(self.dx, self.density, self.cfl, self.margin_m) <= 0:
             raise ValueError("MPM scales must be positive")
         if self.segment_substeps < 1:
             raise ValueError("A segment needs at least one substep")
+        if self.body_contact not in {"follow", "push"} or self.body_friction < 0:
+            raise ValueError("body_contact must be 'follow' or 'push', and its friction not negative")
+        if self.body_contact == "push" and not self.total_lagrangian:
+            raise ValueError("body_contact 'push' needs total_lagrangian")
 
 
 WINDOW_STEP = 8  # the window of the grid around the object grows by so many nodes, so that few sizes occur
 TEAM = 32  # GPU threads that run together, and add up their particles before one of them writes to the grid
 NOWHERE = wp.constant(1 << 30)  # node of a thread without a particle
+MEET_SUBSTEPS = 32  # after so many substeps, look again for parts of the object that are near each other
 GRAPH_SUBSTEPS = 16  # substeps sent to the GPU at once; even, so that they end in the state they started from
 TOUCH_M = 0.0005  # what lies this near to the surface of a body, or inside it, touches it
 SHEAR = 0.57735  # shear stress at which a material flows, over its yield stress when pulled
@@ -204,10 +214,11 @@ class Bodies:
     angular: wp.array2d(dtype=wp.vec3)
     planes: wp.array3d(dtype=wp.vec4)
     reach: wp.array2d(dtype=float)  # nothing farther from ``position`` than this touches the part
+    name: wp.array(dtype=int)  # which part of the scene it is; that stays when others come near
     count: int
 
 
-BODY_ARRAYS = ("position", "rotation", "linear", "angular", "planes", "reach")
+BODY_ARRAYS = ("position", "rotation", "linear", "angular", "planes", "reach", "name")
 
 
 @wp.func
@@ -400,9 +411,35 @@ def body_velocity(s: Bodies, b: int, q: int, at: wp.vec3, t: float):
     return s.linear[b, q] + wp.cross(s.angular[b, q], at - s.position[b, q] - t * s.linear[b, q])
 
 
+@wp.func
+def touches_any(s: Bodies, b: int, at: wp.vec3, now: float, near: float):
+    """Whether a place is in a body or as ``near`` as this to its surface."""
+    for q in range(s.count):
+        if wp.length(at - s.position[b, q] - now * s.linear[b, q]) < s.reach[b, q] + near and distance_to(s, b, q, at, now, near) < near:
+            return True
+    return False
+
+
 @wp.kernel
 def tick(clock: wp.array(dtype=int), substeps: int):
     clock[0] = clock[0] + substeps
+
+
+@wp.kernel
+def wait_when_done(
+    before: wp.array2d(dtype=Any), moved: wp.array2d(dtype=Any), needs: wp.array(dtype=int), substep: int, clock: wp.array(dtype=int),
+    after: wp.array2d(dtype=Any),
+):
+    """Scenes that have done the substeps they need for this frame stay as they are until the others are done too."""
+    b, p = wp.tid()
+    if clock[0] + substep < needs[b]:
+        after[b, p] = moved[b, p]
+    else:
+        after[b, p] = before[b, p]
+
+
+for _kind in (wp.vec3, wp.mat33, wp.vec4):  # known before anything is recorded
+    wp.overload(wait_when_done, [wp.array2d(dtype=_kind), wp.array2d(dtype=_kind), wp.array(dtype=int), int, wp.array(dtype=int), wp.array2d(dtype=_kind)])
 
 
 @wp.kernel
@@ -415,20 +452,18 @@ def mark_touched(
     b, p = wp.tid()
     if active[b, p] == 0 or volume[b, p] == 0.0:
         return
-    now = float(clock[0] + substep) * step[b]
-    for q in range(s.count):
-        if wp.length(x[b, p] - s.position[b, q] - now * s.linear[b, q]) < s.reach[b, q] and distance_to(s, b, q, x[b, p], now, TOUCH_M) < TOUCH_M:
-            place = base_node(x[b, p], 1.0 / dx)
-            base = place - corner[b]
-            if not fits(base, touched.shape[1], touched.shape[2], touched.shape[3]):
-                return
-            w = spline(x[b, p] / dx - wp.vec3(float(place[0]), float(place[1]), float(place[2])))
-            for i in range(3):
-                for j in range(3):
-                    for k in range(3):
-                        wp.atomic_add(touched, b, base[0] + i, base[1] + j, base[2] + k,
-                                      volume[b, p] * density[b] * w[i, 0] * w[j, 1] * w[k, 2])
-            return
+    if not touches_any(s, b, x[b, p], float(clock[0] + substep) * step[b], TOUCH_M):
+        return
+    place = base_node(x[b, p], 1.0 / dx)
+    base = place - corner[b]
+    if not fits(base, touched.shape[1], touched.shape[2], touched.shape[3]):
+        return
+    w = spline(x[b, p] / dx - wp.vec3(float(place[0]), float(place[1]), float(place[2])))
+    for i in range(3):
+        for j in range(3):
+            for k in range(3):
+                wp.atomic_add(touched, b, base[0] + i, base[1] + j, base[2] + k,
+                              volume[b, p] * density[b] * w[i, 0] * w[j, 1] * w[k, 2])
 
 
 @wp.func
@@ -725,6 +760,9 @@ BALANCED = Reuse()
 class _Rollout:
     """One batch of scenes prepared for stepping, with buffers reused between segments."""
 
+    State = _State
+    modules = (__name__,)  # with the kernels it launches
+
     def __init__(self, scene: Scene, x0: torch.Tensor, active: torch.Tensor, volume: torch.Tensor, yield_stress: torch.Tensor, viscosity: torch.Tensor, density: torch.Tensor, config: SceneMPMConfig):
         wp.init()
         self.config, self.scene = config, scene
@@ -765,6 +803,8 @@ class _Rollout:
         self.density_values, self.density = density, wp.from_torch(density.float().contiguous(), dtype=wp.float32)
         self.plane_point, self.plane_normal = vec(scene.plane_point - self.origin), vec(scene.plane_normal)
         self.reach = part_reach(scene.body_planes)
+        self.needs = wp.zeros(self.batch, dtype=wp.int32, device=self.device)  # substeps of each scene in this frame
+        self.uneven = False  # whether they differ
         self.scratch = None
         self.taped, self.tapes, self.tape_grids = None, {}, {}
         self.clock = wp.zeros(1, dtype=wp.int32, device=self.device)  # substeps of this frame that captured graphs have done
@@ -772,6 +812,22 @@ class _Rollout:
         self.corner = wp.zeros(self.batch, dtype=wp.vec3i, device=self.device)
         self.lost = wp.zeros(1, dtype=wp.int32, device=self.device)
         self.look(self.whole())
+
+    def begin(self, x0, moving, start):
+        """The first state, from the places, velocities and deformations of the particles."""
+        return (x0 - self.origin[:, None]).contiguous(), moving, torch.zeros_like(start).contiguous(), start.contiguous()
+
+    def parts(self, mu, lam):
+        """What stays the same through the motion and has a gradient, with its Warp type."""
+        return (mu, wp.float32), (lam, wp.float32)
+
+    def material(self, mu, lam):
+        return tuple(wp.from_torch(value.contiguous(), dtype=dtype) for value, dtype in self.parts(mu, lam))
+
+    variant = None  # of the substeps, where they are not all alike
+
+    def meet(self, x, v, step):
+        """Find out which parts of the object may touch each other soon. Here the grid sees to that."""
 
     def _fall(self, x0: torch.Tensor, active: torch.Tensor) -> torch.Tensor:
         """How far each scene (B, 3) can fall: to its plane, or freely for the whole clip."""
@@ -805,6 +861,7 @@ class _Rollout:
         out.rotation, out.linear, out.angular = vec(now, wp.mat33), vec(linear, wp.vec3), vec(angular, wp.vec3)
         out.planes = vec(scene.body_planes[:, near], wp.vec4)
         out.reach = wp.from_torch(self.reach[:, near].contiguous(), dtype=wp.float32)
+        out.name = wp.from_torch(near.int().contiguous(), dtype=wp.int32)
         out.count = len(near)
         return out
 
@@ -906,21 +963,42 @@ class _Rollout:
         wp.launch(grid_to_particles, dim=(self.batch, self.count), device=self.device, record_tape=not by_teams, inputs=[
             before.x, before.F, self.active, velocity, step, material[0], self.yield_stress, self.viscosity, c.dx, self.upper, self.corner], outputs=[after.x, after.v, after.C, after.F])
         if by_teams:
-            tape.record_func(lambda: self._gather_back(before, after, velocity), [before.x, velocity, after.v, after.C])
+            tape.record_func(lambda: self._gather_back(before.x, after, velocity), [before.x, velocity, after.v, after.C])
             tape.record_launch(move_particles, (self.batch, self.count), 0, [
                 before.x, before.F, self.active, after.v, after.C, wp.vec3i(*self.window), step, material[0], self.yield_stress, self.viscosity, c.dx, self.upper, self.corner],
                 [after.x, after.F], self.device, block_dim=256)
 
-    def _gather_back(self, before, after, velocity):
+    def pace(self, needs: list[int], interval: torch.Tensor):
+        """Set the substeps of each scene for this frame, which last (B,) ``interval``. Returns their length and the most."""
+        count = torch.tensor(needs, dtype=torch.int32, device=interval.device)
+        wp.copy(self.needs, wp.from_torch(count, dtype=wp.int32))
+        self.uneven = len(set(needs)) > 1
+        step = interval / count if self.uneven else interval / needs[0]
+        return wp.from_torch(step.contiguous().float(), dtype=wp.float32), max(needs)
+
+    def advance_one(self, before, after, moved, grids, material, step, bodies, substep, **how):
+        """One substep of the scenes that are not done yet. ``moved`` is room for a state."""
+        if not self.uneven:
+            return self.step(before, after, grids, material, step, bodies, substep, **how)
+        self.step(before, moved, grids, material, step, bodies, substep, **how)
+        for name, _ in self.State.SHAPES:
+            wp.launch(wait_when_done, dim=(self.batch, self.count), device=self.device, inputs=[
+                getattr(before, name), getattr(moved, name), self.needs, substep, self.clock], outputs=[getattr(after, name)])
+
+    def _gather_back(self, place, after, velocity):
         """The way back through ``gather_velocity``: by teams to the grid, by Warp to the places of the particles."""
         dx = self.config.dx
         wp.launch_tiled(teams_to_velocity_gradient, dim=(self.batch, math.ceil(self.count / TEAM)), block_dim=TEAM, device=self.device, record_tape=False,
-                        inputs=[before.x, self.active, dx, self.corner, after.v.grad, after.C.grad], outputs=[velocity.grad])
+                        inputs=[place, self.active, dx, self.corner, after.v.grad, after.C.grad], outputs=[velocity.grad])
         # Warp adds to the gradient that belongs to an array by itself, so this one must have none.
         plain = wp.array(ptr=velocity.ptr, dtype=wp.vec3, shape=velocity.shape, strides=velocity.strides, device=velocity.device, copy=False)
         wp.launch(gather_velocity, dim=(self.batch, self.count), device=self.device, record_tape=False, adjoint=True,
-                  inputs=[before.x, self.active, plain, dx, self.corner], outputs=[after.v, after.C],
-                  adj_inputs=[before.x.grad, None, None, None, None], adj_outputs=[after.v.grad, after.C.grad])
+                  inputs=[place, self.active, plain, dx, self.corner], outputs=[after.v, after.C],
+                  adj_inputs=[place.grad, None, None, None, None], adj_outputs=[after.v.grad, after.C.grad])
+
+    def _load_kernels(self):
+        for module in self.modules:
+            wp.load_module(module, device=self.device)
 
     def _captured(self, material, step, bodies):
         """The commands of ``GRAPH_SUBSTEPS`` substeps, recorded once for each number of bodies and window size.
@@ -928,19 +1006,19 @@ class _Rollout:
         A recording keeps its scalars and its arrays. What changes between frames is therefore copied into the
         arrays that it was made with, and the time within the frame is counted on the GPU.
         """
-        key = bodies.count, self.window
+        key = bodies.count, self.window, self.variant, self.uneven
         if key not in self.graphs:
             own, own_step = Bodies(), wp.clone(step)
             own.count = bodies.count
             for name in BODY_ARRAYS:
                 setattr(own, name, wp.clone(getattr(bodies, name)))
-            wp.load_module(__name__, device=self.device)
-            now, following = self.scratch
+            self._load_kernels()
+            now, following, moved = self.scratch
             grids = self.grids[self.window]
             with wp.ScopedCapture(device=self.device, force_module_load=False) as capture:
                 for index in range(GRAPH_SUBSTEPS):
                     self.clear(grids)
-                    self.step(now, following, grids, material, own_step, own, index, grouped=True)
+                    self.advance_one(now, following, moved, grids, material, own_step, own, index, grouped=True)
                     now, following = following, now
                 wp.launch(tick, dim=1, inputs=[self.clock, GRAPH_SUBSTEPS], device=self.device, record_tape=False)
             self.graphs[key] = capture.graph, own, own_step, material
@@ -954,27 +1032,34 @@ class _Rollout:
     def advance(self, values, material, step, bodies, start, stop, keep_every=None):
         """Forward only. Returns the final state, or the states before every ``keep_every`` substeps."""
         if self.scratch is None:
-            self.scratch = (_State(self.batch, self.count, self.device, False), _State(self.batch, self.count, self.device, False))
+            self.scratch = tuple(self.State(self.batch, self.count, self.device, False) for _ in range(3))
         if self.window not in self.grids:
             self.grids[self.window] = self._grids(False)
-        now, following = self.scratch
+        now, following, moved = self.scratch
         grids = self.grids[self.window]
         now.load(values)
         kept = []
         if start == 0 and stop >= GRAPH_SUBSTEPS and wp.get_device(self.device).is_cuda and not (keep_every or 0) % GRAPH_SUBSTEPS:
-            graph = self._captured(material, step, bodies)
+            self.meet(wp.to_torch(now.x), wp.to_torch(now.v), step)
+            graph, variant = self._captured(material, step, bodies), self.variant
             self.clock.zero_()
             for done in range(0, stop - stop % GRAPH_SUBSTEPS, GRAPH_SUBSTEPS):
                 if keep_every and done % keep_every == 0:
                     kept.append((done, now.read()))
+                if done and done % MEET_SUBSTEPS == 0:
+                    self.meet(wp.to_torch(now.x), wp.to_torch(now.v), step)
+                    if self.variant != variant:
+                        graph, variant = self._captured(material, step, bodies), self.variant
                 wp.capture_launch(graph)
             self.clock.zero_()
             start = stop - stop % GRAPH_SUBSTEPS
         for substep in range(start, stop):
             if keep_every and substep % keep_every == 0:
                 kept.append((substep, now.read()))
+            if substep % MEET_SUBSTEPS == 0:
+                self.meet(wp.to_torch(now.x), wp.to_torch(now.v), step)
             self.clear(grids)
-            self.step(now, following, grids, material, step, bodies, substep, grouped=True)
+            self.advance_one(now, following, moved, grids, material, step, bodies, substep, grouped=True)
             now, following = following, now
         return kept if keep_every else now.read()
 
@@ -985,10 +1070,10 @@ class _Rollout:
         """
         n = self.config.segment_substeps
         if self.taped is None:
-            state = lambda grad: _State(self.batch, self.count, self.device, grad)
-            learned = [wp.from_torch(value.clone().contiguous(), dtype=wp.float32, requires_grad=True) for value in (mu, lam)]
-            self.taped = [state(True) for _ in range(n + 1)], state(False), state(False), learned
-        states, first, seed, learned = self.taped
+            state = lambda grad: self.State(self.batch, self.count, self.device, grad)
+            learned = [wp.from_torch(value.clone().contiguous(), dtype=dtype, requires_grad=True) for value, dtype in self.parts(mu, lam)]
+            self.taped = [state(True) for _ in range(n + 1)], [], state(False), state(False), learned
+        states, moved, first, seed, learned = self.taped
         if self.window not in self.tape_grids:
             if len(self.tape_grids) >= 4:  # recordings hold on to their grids
                 self.tape_grids.clear()
@@ -997,7 +1082,9 @@ class _Rollout:
         grids = self.tape_grids[self.window]
         while len(grids) < length:
             grids.append(self._grids(True))
-        key = length, bodies.count, self.window
+        while self.uneven and len(moved) < length:
+            moved.append(self.State(self.batch, self.count, self.device, True))
+        key = length, bodies.count, self.window, self.variant, self.uneven
         if key in self.tapes:
             return self.tapes[key]
         own, own_step = Bodies(), wp.clone(step)
@@ -1006,29 +1093,29 @@ class _Rollout:
             setattr(own, name, wp.clone(getattr(bodies, name)))
 
         def replay():
-            for state in states[:length + 1]:
-                for name, _ in _State.SHAPES:
+            for state in (*states[:length + 1], *(moved[:length] if key[-1] else ())):
+                for name, _ in self.State.SHAPES:
                     getattr(state, name).grad.zero_()
             for grid in grids[:length]:
                 self.clear(grid)
-                for array in grid[:3]:
+                for array in grid[:-1]:  # all but what is touched
                     array.grad.zero_()
             for value in learned:
                 value.grad.zero_()
-            for name, _ in _State.SHAPES:
+            for name, _ in self.State.SHAPES:
                 wp.copy(getattr(states[0], name), getattr(first, name))
             tape = wp.Tape()
             with tape:
                 for index in range(length):
-                    self.step(states[index], states[index + 1], grids[index], learned, own_step, own, index, grouped=True, tape=tape)
-            for name, _ in _State.SHAPES:
+                    self.advance_one(states[index], states[index + 1], moved[index] if key[-1] else None, grids[index], learned, own_step, own, index, grouped=True, tape=tape)
+            for name, _ in self.State.SHAPES:
                 wp.copy(getattr(states[length], name).grad, getattr(seed, name))
             tape.backward()
             return tape
 
         graph = tape = None
         if wp.get_device(self.device).is_cuda:
-            wp.load_module(__name__, device=self.device)
+            self._load_kernels()
             with wp.ScopedCapture(device=self.device, force_module_load=False) as capture:
                 tape = replay()
             graph = capture.graph
@@ -1037,8 +1124,9 @@ class _Rollout:
 
     def differentiate(self, values, adjoint, mu, lam, step, bodies, start, stop):
         """Replay substeps on a tape and pull ``adjoint`` back to the state before ``start``."""
+        self.meet(values[0], values[1], step)
         graph, replay, own, own_step, _ = self._taped(stop - start, mu, lam, step, bodies)
-        states, first, seed, learned = self.taped
+        states, moved, first, seed, learned = self.taped
         first.load(values)
         seed.load(adjoint)
         wp.copy(own_step, step)
@@ -1077,13 +1165,19 @@ class _SceneRollout(torch.autograd.Function):
         mu, lam = placed(mu, order), placed(lam, order)
         moving = torch.zeros_like(x0) if moving is None else (placed(moving, order) * active[..., None]).contiguous()
         bent = None if bent is None else placed(bent, order)
-        run = _Rollout(scene, x0, active, volume, yield_stress, viscosity, density, config)
+        if config.total_lagrangian:
+            from .reference_mpm import ReferenceRollout as Rollout
+        else:
+            Rollout = _Rollout
+        run = Rollout(scene, x0, active, volume, yield_stress, viscosity, density, config)
         batch, count = x0.shape[:2]
         identity = torch.eye(3, device=x0.device).expand(batch, count, 3, 3)
         start = identity if bent is None else bent.float()
-        state = ((x0 - run.origin[:, None]).contiguous(), moving, torch.zeros_like(identity).contiguous(), start.contiguous())
-        material = tuple(wp.from_torch(v.contiguous(), dtype=wp.float32) for v in (mu, lam))
-        limit = config.cfl * config.dx / float((wave_speed(mu, lam, density[:, None]) * active).max())
+        state = run.begin(x0, moving, start)
+        material = run.material(mu, lam)
+        # Each scene by its own stiffest particle: how often particles and grid exchange their motion also damps it, so that
+        # a scene would otherwise move differently next to a stiffer one.
+        limits = [config.cfl * config.dx / speed for speed in (wave_speed(mu, lam, density[:, None]) * active).amax(1).tolist()]
         if config.start_in_equilibrium:
             run.balance(state[0], x0, volume)
         # Without gradients only the positions of every frame are kept, and the deformation where it is asked for.
@@ -1091,8 +1185,8 @@ class _SceneRollout(torch.autograd.Function):
         states, substeps, windows = [state], [], []
         positions, deformations = [placed(state[0], back)], [placed(state[3], back)] if deform else []
         for frame in range(scene.intervals_s.shape[1]):
-            steps = config.substeps_per_frame or int(math.ceil(float(scene.intervals_s[:, frame].max()) / limit))
-            step = wp.from_torch((scene.intervals_s[:, frame] / steps).contiguous().float(), dtype=wp.float32)
+            needs = [config.substeps_per_frame or int(math.ceil(interval / limit)) for interval, limit in zip(scene.intervals_s[:, frame].tolist(), limits)]
+            step, steps = run.pace(needs, scene.intervals_s[:, frame])
             bodies, window = run.bodies(frame, state[0]), run.around(frame, state[0], state[1])
             run.look(window)
             following = run.advance(state, material, step, bodies, 0, steps)
@@ -1107,45 +1201,47 @@ class _SceneRollout(torch.autograd.Function):
             positions.append(placed(state[0], back))
             if deform:
                 deformations.append(placed(state[3], back))
-            substeps.append(steps)
+            substeps.append(needs)
         run.scratch, run.graphs, run.grids = None, {}, {}
         ctx.run, ctx.states, ctx.substeps, ctx.windows, ctx.order, ctx.back = run, states, substeps, windows, order, back
         ctx.save_for_backward(mu, lam)
         ctx.set_materialize_grads(False)
         positions = torch.stack(positions, 1).add_(run.origin[:, None, None])
         deformations = torch.stack(deformations, 1) if deform else torch.zeros(batch, 0, device=x0.device)
-        return positions, deformations, torch.tensor(substeps)
+        return positions, deformations, torch.tensor([max(needs) for needs in substeps])
 
     @staticmethod
     def backward(ctx, grad_x, grad_F, _substeps):
         run, (mu, lam) = ctx.run, ctx.saved_tensors
         zeros = tuple(torch.zeros_like(value) for value in ctx.states[0])
-        grad_mu, grad_lam = torch.zeros_like(mu), torch.zeros_like(lam)
+        grads = [torch.zeros_like(value) for value, _ in run.parts(mu, lam)]
         adjoint = zeros
 
         def add_output(adjoint, frame):
             x = adjoint[0] if grad_x is None else adjoint[0] + placed(grad_x[:, frame], ctx.order)
             F = adjoint[3] if grad_F is None else adjoint[3] + placed(grad_F[:, frame], ctx.order)
-            return x, adjoint[1], adjoint[2], F
+            return x, adjoint[1], adjoint[2], F, *adjoint[4:]
 
-        material = tuple(wp.from_torch(v.contiguous(), dtype=wp.float32) for v in (mu, lam))
+        material = run.material(mu, lam)
         for frame in reversed(range(len(ctx.substeps))):
             adjoint = add_output(adjoint, frame + 1)
-            steps, length = ctx.substeps[frame], run.config.segment_substeps
-            step = wp.from_torch((run.scene.intervals_s[:, frame] / steps).contiguous().float(), dtype=wp.float32)
+            length = run.config.segment_substeps
+            step, steps = run.pace(ctx.substeps[frame], run.scene.intervals_s[:, frame])
             bodies = run.bodies(frame, ctx.states[frame][0])
             run.look(ctx.windows[frame])
             for start, values in reversed(run.advance(ctx.states[frame], material, step, bodies, 0, steps, keep_every=length)):
-                adjoint, d_mu, d_lam = run.differentiate(values, adjoint, mu, lam, step, bodies, start, min(start + length, steps))
-                grad_mu += d_mu
-                grad_lam += d_lam
+                adjoint, *more = run.differentiate(values, adjoint, mu, lam, step, bodies, start, min(start + length, steps))
+                for grad, part in zip(grads, more):
+                    grad += part
         adjoint = add_output(adjoint, 0)
+        grad_mu, grad_lam, *of_reference = grads
+        grad_x0 = sum(of_reference, adjoint[0])  # the first frame is also where the nodes of each particle are
         run.scratch = run.taped = None
         run.graphs, run.grids, run.tapes, run.tape_grids = {}, {}, {}, {}
         ctx.states = None
-        if not all(torch.isfinite(v).all() for v in (grad_mu, grad_lam, adjoint[0])):
+        if not all(torch.isfinite(v).all() for v in (grad_mu, grad_lam, grad_x0)):
             raise FloatingPointError("Simulator gradient is not finite")
-        return placed(adjoint[0], ctx.back), placed(grad_mu, ctx.back), placed(grad_lam, ctx.back), *[None] * 10
+        return placed(grad_x0, ctx.back), placed(grad_mu, ctx.back), placed(grad_lam, ctx.back), *[None] * 10
 
 
 def simulate(x0, E_pa, nu, scene: Scene, config: SceneMPMConfig = SceneMPMConfig(), active=None, volume=None, yield_stress_pa=None, viscosity_pa_s=None, density=None, bent=None, deform=True, velocity=None):
@@ -1154,7 +1250,7 @@ def simulate(x0, E_pa, nu, scene: Scene, config: SceneMPMConfig = SceneMPMConfig
     Returns positions (B, T, N, 3) and deformation gradients (B, T, N, 3, 3), both
     differentiable in ``x0``, ``E_pa`` and ``nu``. ``E_pa`` and ``nu`` are (B,) each, or (B, N) for a
     material that varies in the object.
-    The stiffest particle sets the time step.
+    The stiffest particle of each scene sets its time step, so that a scene moves the same whatever it is batched with.
     ``velocity`` (B, N, 3) is that of the first frame in m/s, at rest by default.
     ``volume`` (B, N) is the relative volume of each particle, equal by default.
     ``yield_stress_pa`` (B,) is where the material stops springing back, as in dough; infinite, the default, is elastic.

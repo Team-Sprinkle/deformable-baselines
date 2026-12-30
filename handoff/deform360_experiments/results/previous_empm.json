@@ -1,0 +1,56 @@
+{
+ "settings": {
+  "solver": "previous",
+  "out": "previous_empm.json"
+ },
+ "rows": [
+  {
+   "clip": "double_stretch_dough_test",
+   "frames": 155,
+   "points": 1488,
+   "first_mm": 10.08,
+   "second_mm": 34.7,
+   "blew_up": false
+  },
+  {
+   "clip": "double_compress_playdoh_test",
+   "frames": 165,
+   "points": 1509,
+   "first_mm": 5.55,
+   "second_mm": 10.15,
+   "blew_up": false
+  },
+  {
+   "clip": "double_hand_rope_test",
+   "frames": 200,
+   "points": 1353,
+   "first_mm": 33.93,
+   "second_mm": 33.51,
+   "blew_up": false
+  },
+  {
+   "clip": "double_lift_sloth_test",
+   "frames": 62,
+   "points": 4782,
+   "first_mm": 3.21,
+   "second_mm": 22.13,
+   "blew_up": false
+  },
+  {
+   "clip": "double_tear_pita_test",
+   "frames": 165,
+   "points": 1270,
+   "first_mm": 4.43,
+   "second_mm": 14.41,
+   "blew_up": false
+  },
+  {
+   "clip": "double_lift_cloth_test",
+   "frames": 200,
+   "points": 6175,
+   "first_mm": 16.21,
+   "second_mm": 39.08,
+   "blew_up": false
+  }
+ ]
+}

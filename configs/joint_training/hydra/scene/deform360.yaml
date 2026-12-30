@@ -8,3 +8,13 @@ depth_noise_m: 0.003
 underside_hidden: false
 starts_bent: true
 table_friction: 1.0
+# recorded: the released hand poses, off by about 1 cm. markers: from the markers on the fingers, measured in the
+# camera videos when an episode is first used (a minute or two) and then kept beside it.
+pads_from: markers
+# none, or tactile: what a pad feels is between the fingers, and is completed there where they hide it. A label for
+# training and tests only, not to be used where E is predicted for new motions. A clip without tactile.mp4 feels nothing.
+touch_from: tactile
+# More roots with OBJECT/episode_N, for videos that are not in the episode itself.
+video_roots:
+  - ${data_root}/deform360_index/files/processed
+  - ${data_root}/deform360_processed_1pct/processed

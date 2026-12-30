@@ -1,0 +1,38 @@
+# As measured.yaml, for mpm.config.total_lagrangian, the default. Neither set fits the other solver: on a moving grid the
+# grid itself gives way next to the grippers, and the E chosen there makes up for it.
+# Chosen with the default settings (pads from the finger markers, self contact, no first balance) by the tracking error over
+# the first half of each clip alone. First E / density out of 3, 10, 25, 50, 100, 300, 1000, 3000 m2/s2 (nylon rope and
+# cable also 10000 and 30000), table friction 0.1, 0.3, 1 and kept bend 0, 1. Around the best of those E times 0.55, 1,
+# 1.8 with nu 0.01, 0.15, 0.3, 0.4, 0.45, then friction 0.1 to 2 and kept bend 0, 0.5, 1. EMPM dough: yield stress 150,
+# 500, 2000 Pa and viscosity 3000, 10000, 60000 Pa s. Every choice was simulated a second time and came out the same.
+# The first half hardly tells some of them apart: for the rope and the tulle others do much better in the second half.
+# Densities are typical, not weighed. Chosen again by handoff/deform360_experiments/choose_materials.py.
+empm:
+  double_compress_playdoh_test: {E_mpa: 0.0195, nu: 0.15, density_kg_m3: 1300.0, yield_stress_pa: 2000.0, viscosity_pa_s: 3000.0, table_friction: 1.0, kept_bend: 1.0}
+  double_stretch_dough_test: {E_mpa: 0.165, nu: 0.3, density_kg_m3: 1100.0, yield_stress_pa: 150.0, viscosity_pa_s: 3000.0, table_friction: 1.0, kept_bend: 1.0}
+  double_hand_rope_test: {E_mpa: 0.12, nu: 0.3, density_kg_m3: 800.0, yield_stress_pa: null, viscosity_pa_s: null, table_friction: 0.1, kept_bend: 0.5}
+  double_lift_sloth_test: {E_mpa: 0.005, nu: 0.45, density_kg_m3: 100.0, yield_stress_pa: null, viscosity_pa_s: null, table_friction: 2.0, kept_bend: 0.0}
+  double_lift_cloth_test: {E_mpa: 0.01, nu: 0.01, density_kg_m3: 200.0, yield_stress_pa: null, viscosity_pa_s: null, table_friction: 0.3, kept_bend: 0.0}
+  double_tear_pita_test: {E_mpa: 0.006875, nu: 0.01, density_kg_m3: 500.0, yield_stress_pa: null, viscosity_pa_s: null, table_friction: 1.0, kept_bend: 0.0}
+deform360:
+  001-rope/episode_4: {E_mpa: 0.1155, nu: 0.3, density_kg_m3: 700.0, yield_stress_pa: null, viscosity_pa_s: null, table_friction: 1.0, kept_bend: 1.0}
+  002-rope-silk/episode_1: {E_mpa: 0.001, nu: 0.45, density_kg_m3: 500.0, yield_stress_pa: null, viscosity_pa_s: null, table_friction: 2.0, kept_bend: 0.0}
+  003-cable/episode_2: {E_mpa: 40.0, nu: 0.45, density_kg_m3: 1500.0, yield_stress_pa: null, viscosity_pa_s: null, table_friction: 0.1, kept_bend: 1.0}
+  006-fur/episode_3: {E_mpa: 0.027, nu: 0.01, density_kg_m3: 150.0, yield_stress_pa: null, viscosity_pa_s: null, table_friction: 2.0, kept_bend: 1.0}
+  009-yellow-cloth/episode_4: {E_mpa: 0.0075, nu: 0.01, density_kg_m3: 300.0, yield_stress_pa: null, viscosity_pa_s: null, table_friction: 0.3, kept_bend: 1.0}
+  041-wrap-paper-cloth/episode_5: {E_mpa: 3.78, nu: 0.01, density_kg_m3: 700.0, yield_stress_pa: null, viscosity_pa_s: null, table_friction: 2.0, kept_bend: 1.0}
+  042-necktie-cloth/episode_4: {E_mpa: 0.0012, nu: 0.45, density_kg_m3: 400.0, yield_stress_pa: null, viscosity_pa_s: null, table_friction: 2.0, kept_bend: 1.0}
+  044-doll/episode_1: {E_mpa: 0.00375, nu: 0.45, density_kg_m3: 150.0, yield_stress_pa: null, viscosity_pa_s: null, table_friction: 2.0, kept_bend: 0.5}
+  068-nylon-rope/episode_5: {E_mpa: 27.0, nu: 0.01, density_kg_m3: 900.0, yield_stress_pa: null, viscosity_pa_s: null, table_friction: 2.0, kept_bend: 1.0}
+  071-climbing-rope/episode_8: {E_mpa: 0.27, nu: 0.15, density_kg_m3: 900.0, yield_stress_pa: null, viscosity_pa_s: null, table_friction: 0.5, kept_bend: 0.5}
+  078-fishing-line/episode_1: {E_mpa: 0.0033, nu: 0.45, density_kg_m3: 1100.0, yield_stress_pa: null, viscosity_pa_s: null, table_friction: 2.0, kept_bend: 0.0}
+  081-stripe-rope/episode_8: {E_mpa: 0.007, nu: 0.15, density_kg_m3: 700.0, yield_stress_pa: null, viscosity_pa_s: null, table_friction: 0.1, kept_bend: 0.0}
+  096-octopus/episode_8: {E_mpa: 0.2475, nu: 0.15, density_kg_m3: 150.0, yield_stress_pa: null, viscosity_pa_s: null, table_friction: 0.5, kept_bend: 1.0}
+  097-pillow/episode_2: {E_mpa: 0.003, nu: 0.45, density_kg_m3: 60.0, yield_stress_pa: null, viscosity_pa_s: null, table_friction: 2.0, kept_bend: 1.0}
+  103-ice-pack-cloth/episode_9: {E_mpa: 0.004, nu: 0.15, density_kg_m3: 400.0, yield_stress_pa: null, viscosity_pa_s: null, table_friction: 0.1, kept_bend: 1.0}
+  124-tulle-fabric-cloth/episode_4: {E_mpa: 0.03, nu: 0.01, density_kg_m3: 100.0, yield_stress_pa: null, viscosity_pa_s: null, table_friction: 0.5, kept_bend: 0.0}
+  140-rubber-glove-cloth/episode_6: {E_mpa: 0.095, nu: 0.4, density_kg_m3: 950.0, yield_stress_pa: null, viscosity_pa_s: null, table_friction: 2.0, kept_bend: 1.0}
+  163-bear/episode_5: {E_mpa: 0.009, nu: 0.01, density_kg_m3: 100.0, yield_stress_pa: null, viscosity_pa_s: null, table_friction: 0.5, kept_bend: 1.0}
+  166-glove-green-cloth/episode_2: {E_mpa: 0.015, nu: 0.45, density_kg_m3: 300.0, yield_stress_pa: null, viscosity_pa_s: null, table_friction: 2.0, kept_bend: 1.0}
+  170-spider/episode_7: {E_mpa: 0.45, nu: 0.45, density_kg_m3: 150.0, yield_stress_pa: null, viscosity_pa_s: null, table_friction: 2.0, kept_bend: 0.5}
+  181-belt/episode_9: {E_mpa: 0.495, nu: 0.01, density_kg_m3: 900.0, yield_stress_pa: null, viscosity_pa_s: null, table_friction: 0.1, kept_bend: 1.0}

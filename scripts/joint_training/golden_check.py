@@ -84,7 +84,7 @@ def main():
     parser.add_argument("--golden", type=Path, required=True)
     parser.add_argument("--save", action="store_true")
     args = parser.parse_args()
-    head = KnownEMPMMaterial(EMPMSimulatorConfig(), yaml.safe_load((CONFIGS / "materials/measured.yaml").read_text()))
+    head = KnownEMPMMaterial(EMPMSimulatorConfig(), yaml.safe_load((CONFIGS / "materials/measured_total_lagrangian.yaml").read_text()))
     golden = {} if args.save else dict(np.load(args.golden))
     clips = [(name, None, lambda name=name: deform360_clip(args.deform360, name)) for name in DEFORM360]
     clips += [(name, frames, lambda name=name: empm_clip(args.empm, name)) for name, frames in EMPM.items()]

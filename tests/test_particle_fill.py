@@ -145,3 +145,30 @@ def test_what_a_gripper_hides_gets_the_material_of_the_rest() -> None:
     torch.testing.assert_close(after[1], before[1])  # nothing near it: unchanged
     alone = restore_hidden_volume(points[:1], active[:1], before[:1], _batch(held), 0.01)
     torch.testing.assert_close(alone[0], after[0])
+
+
+def test_what_two_pads_hide_is_continued_between_them_and_only_there():
+    from joint_training.particle_fill import between_pads
+
+    grid = (torch.arange(20) + 0.5) * 0.0025
+    sheet = torch.cartesian_prod(grid + 0.038, grid - 0.025, torch.tensor([0.0]))  # ends 6 mm before the pads, which reach to 32 mm
+    turn, pad = torch.eye(3).repeat(2, 1, 1), torch.tensor([[0.032, 0.0125, 1.0], [0.032, 0.0125, -1.0]])
+    face = torch.tensor([[0.0, 0.0, -0.0015], [0.0, 0.0, 0.0015]])
+    new = between_pads(sheet, turn, face, pad, 0.0025)
+    held = new[new[:, 0] < 0.032]
+    assert len(held) > 20 and held[:, 0].min() > 0.022 and held[:, 1].abs().max() < 0.0135 and held[:, 2].abs().max() < 0.0015
+    whole = torch.cat((sheet, new))
+    assert torch.cdist(new, whole).fill_diagonal_(1).topk(2, largest=False).values.max() < 0.005  # no gap on the way
+    assert not len(between_pads(whole, turn, face, pad, 0.0025))  # there is something between them now
+    assert not len(between_pads(sheet + torch.tensor([0.03, 0.0, 0.0]), turn, face, pad, 0.0025))  # nothing near
+
+
+def test_what_is_continued_goes_around_the_fingers():
+    from joint_training.particle_fill import between_pads
+
+    grid = (torch.arange(12) + 0.5) * 0.0025
+    hanging = torch.cartesian_prod(torch.tensor([0.034]), grid - 0.015, -grid - 0.006)  # below the lower finger, just before its tip
+    turn, pad = torch.eye(3).repeat(2, 1, 1), torch.tensor([[0.032, 0.0125, 1.0], [0.032, 0.0125, -1.0]])
+    new = between_pads(hanging, turn, torch.tensor([[0.0, 0.0, -0.0015], [0.0, 0.0, 0.0015]]), pad, 0.0025)
+    over_the_pad = (new[:, 0].abs() < 0.032) & (new[:, 1].abs() < 0.0125)
+    assert over_the_pad.sum() > 10 and new[over_the_pad, 2].abs().max() < 0.0015

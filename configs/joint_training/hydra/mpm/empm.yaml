@@ -17,7 +17,17 @@ config:
   # Parts thinner than thin_below_m get closer particles. Their volume shrinks to match.
   thin_fill_spacing_m: null
   thin_below_m: 0.025
-  start_in_equilibrium: true
+  start_in_equilibrium: false
+  # Compute on the grid of the first frame: what is stretched stays connected and what lay apart does not merge,
+  # but it cannot tear. Off: the grid moves along, and materials/measured.yaml belongs to it.
+  total_lagrangian: true
+  # With total_lagrangian, parts that were apart in the first frame and meet later push each other. Without it, the
+  # grid already does so, and this changes nothing.
+  self_contact: true
+  # What touches a gripper or hand moves with it ("follow"), or, only with total_lagrangian, is pushed out of it and
+  # held by friction ("push"). Push needs fingers that really press.
+  body_contact: follow
+  body_friction: 1.0
   material_parameterization: empm_E_nu
   E_mpa_bias: 0.2
   E_mpa_min: 0.001

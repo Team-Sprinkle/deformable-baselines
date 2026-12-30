@@ -269,3 +269,49 @@ def fill_particles(points, active, scene: Mapping[str, torch.Tensor], spacing: f
     mask = torch.zeros(out.shape[:2], dtype=torch.bool, device=points.device)
     out[owner[order], slot], mask[owner[order], slot] = extra[order, :3], True
     return out, mask
+
+
+GRIP_NEAR_M, GRIP_DEPTH_M = 0.012, 0.008  # how near the pads the object has to be seen, and how far between them it is continued
+GRIP_EMPTY = 10  # fewer particles than this between two pads count as none
+
+
+def seen_between(points: torch.Tensor, turn: torch.Tensor, face: torch.Tensor, pad: torch.Tensor) -> bool:
+    """Whether any of the object ``points`` (N, 3) lie between two pads."""
+    local, room = (points - face.mean(0)) @ turn[0], (face[1] - face[0]).norm()
+    return int(((local[:, :2].abs() <= pad[0, :2]).all(1) & (local[:, 2].abs() <= room / 2)).sum()) >= GRIP_EMPTY
+
+
+@torch.no_grad()
+def between_pads(points: torch.Tensor, turn: torch.Tensor, face: torch.Tensor, pad: torch.Tensor, spacing: float) -> torch.Tensor:
+    """Particles (K, 3) that continue the object ``points`` (N, 3) to between two pads that hold it.
+
+    ``turn`` (2, 3, 3), ``face`` (2, 3) and ``pad`` (2, 3) are poses and half sizes of the pads, of which the first counts. What
+    fingers hold is hidden by them, so that a thin object ends in front of them in the recording. Every particle near
+    the pads is joined by a row of new ones to the nearest place between them: beside the fingers to the height of the
+    gap, then into it, never through a finger. Nothing is added where something is seen between the pads.
+    """
+    half = (pad[0, :2]).float()
+    middle, room = face.mean(0), (face[1] - face[0]).norm()
+    local = (points - middle) @ turn[0]
+    inner = (room / 2 - spacing / 2).clamp_min(0)
+    beyond = (local[:, :2].abs() - half).clamp_min(0).norm(dim=1)
+    if seen_between(points, turn, face, pad):
+        return points[:0]
+    start = local[(beyond > 0) & (beyond < GRIP_NEAR_M) & (local[:, 2].abs() < room / 2 + GRIP_NEAR_M)]
+    if not len(start):
+        return points[:0]
+    end = torch.cat((start[:, :2].clamp(-(half - GRIP_DEPTH_M).clamp_min(0), (half - GRIP_DEPTH_M).clamp_min(0)), start[:, 2:].clamp(-inner, inner)), 1)
+    # Beside the fingers: at least a particle away from the edge of the pad that is nearest.
+    over = start[:, :2].abs() - half
+    side = over.argmax(1, keepdim=True)
+    edge = start[:, :2].scatter(1, side, (half + spacing)[side[:, 0]][:, None] * start.gather(1, side).sign())
+    corner = torch.cat((torch.where(over.amax(1, keepdim=True) < spacing, edge, start[:, :2]), end[:, 2:]), 1)
+    new = []
+    for one, other in ((start, corner), (corner, end)):
+        steps = int(torch.ceil((other - one).norm(dim=1).max() / (0.5 * spacing)))
+        row = torch.linspace(0, 1, steps + 1, device=points.device)[1:, None, None]
+        new.append((one + row * (other - one)).flatten(0, 1))
+    new = torch.cat(new)
+    new = new[_one_per_cell(new, spacing)]
+    free = torch.cat([torch.cdist(part, local).amin(1) for part in new.split(4096)]) > 0.7 * spacing
+    return new[free] @ turn[0].T + middle

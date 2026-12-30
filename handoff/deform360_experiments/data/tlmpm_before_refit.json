@@ -1,0 +1,191 @@
+{
+ "081-stripe-rope/episode_8": {
+  "E_mpa": 0.007,
+  "nu": 0.01,
+  "density_kg_m3": 700.0,
+  "yield_stress_pa": null,
+  "viscosity_pa_s": null,
+  "table_friction": 0.1,
+  "kept_bend": 0.5
+ },
+ "140-rubber-glove-cloth/episode_6": {
+  "E_mpa": 0.095,
+  "nu": 0.4,
+  "density_kg_m3": 950.0,
+  "yield_stress_pa": null,
+  "viscosity_pa_s": null,
+  "table_friction": 2.0,
+  "kept_bend": 1.0
+ },
+ "124-tulle-fabric-cloth/episode_4": {
+  "E_mpa": 0.001,
+  "nu": 0.45,
+  "density_kg_m3": 100.0,
+  "yield_stress_pa": null,
+  "viscosity_pa_s": null,
+  "table_friction": 2.0,
+  "kept_bend": 0.0
+ },
+ "068-nylon-rope/episode_5": {
+  "E_mpa": 40.0,
+  "nu": 0.3,
+  "density_kg_m3": 900.0,
+  "yield_stress_pa": null,
+  "viscosity_pa_s": null,
+  "table_friction": 0.1,
+  "kept_bend": 1.0
+ },
+ "096-octopus/episode_8": {
+  "E_mpa": 0.45,
+  "nu": 0.01,
+  "density_kg_m3": 150.0,
+  "yield_stress_pa": null,
+  "viscosity_pa_s": null,
+  "table_friction": 1.0,
+  "kept_bend": 0.0
+ },
+ "006-fur/episode_3": {
+  "E_mpa": 0.015,
+  "nu": 0.01,
+  "density_kg_m3": 150.0,
+  "yield_stress_pa": null,
+  "viscosity_pa_s": null,
+  "table_friction": 1.0,
+  "kept_bend": 1.0
+ },
+ "009-yellow-cloth/episode_4": {
+  "E_mpa": 0.0075,
+  "nu": 0.01,
+  "density_kg_m3": 300.0,
+  "yield_stress_pa": null,
+  "viscosity_pa_s": null,
+  "table_friction": 0.3,
+  "kept_bend": 1.0
+ },
+ "071-climbing-rope/episode_8": {
+  "E_mpa": 0.27,
+  "nu": 0.01,
+  "density_kg_m3": 900.0,
+  "yield_stress_pa": null,
+  "viscosity_pa_s": null,
+  "table_friction": 0.5,
+  "kept_bend": 0.5
+ },
+ "163-bear/episode_5": {
+  "E_mpa": 0.0025,
+  "nu": 0.15,
+  "density_kg_m3": 100.0,
+  "yield_stress_pa": null,
+  "viscosity_pa_s": null,
+  "table_friction": 0.3,
+  "kept_bend": 1.0
+ },
+ "002-rope-silk/episode_1": {
+  "E_mpa": 0.001,
+  "nu": 0.45,
+  "density_kg_m3": 500.0,
+  "yield_stress_pa": null,
+  "viscosity_pa_s": null,
+  "table_friction": 2.0,
+  "kept_bend": 0.5
+ },
+ "103-ice-pack-cloth/episode_9": {
+  "E_mpa": 0.004,
+  "nu": 0.4,
+  "density_kg_m3": 400.0,
+  "yield_stress_pa": null,
+  "viscosity_pa_s": null,
+  "table_friction": 0.5,
+  "kept_bend": 0.0
+ },
+ "001-rope/episode_4": {
+  "E_mpa": 0.1155,
+  "nu": 0.3,
+  "density_kg_m3": 700.0,
+  "yield_stress_pa": null,
+  "viscosity_pa_s": null,
+  "table_friction": 1.0,
+  "kept_bend": 1.0
+ },
+ "042-necktie-cloth/episode_4": {
+  "E_mpa": 0.0022,
+  "nu": 0.45,
+  "density_kg_m3": 400.0,
+  "yield_stress_pa": null,
+  "viscosity_pa_s": null,
+  "table_friction": 2.0,
+  "kept_bend": 0.0
+ },
+ "166-glove-green-cloth/episode_2": {
+  "E_mpa": 0.03,
+  "nu": 0.01,
+  "density_kg_m3": 300.0,
+  "yield_stress_pa": null,
+  "viscosity_pa_s": null,
+  "table_friction": 2.0,
+  "kept_bend": 0.5
+ },
+ "041-wrap-paper-cloth/episode_5": {
+  "E_mpa": 3.78,
+  "nu": 0.45,
+  "density_kg_m3": 700.0,
+  "yield_stress_pa": null,
+  "viscosity_pa_s": null,
+  "table_friction": 2.0,
+  "kept_bend": 1.0
+ },
+ "044-doll/episode_1": {
+  "E_mpa": 0.0015,
+  "nu": 0.45,
+  "density_kg_m3": 150.0,
+  "yield_stress_pa": null,
+  "viscosity_pa_s": null,
+  "table_friction": 2.0,
+  "kept_bend": 1.0
+ },
+ "170-spider/episode_7": {
+  "E_mpa": 0.81,
+  "nu": 0.45,
+  "density_kg_m3": 150.0,
+  "yield_stress_pa": null,
+  "viscosity_pa_s": null,
+  "table_friction": 2.0,
+  "kept_bend": 1.0
+ },
+ "003-cable/episode_2": {
+  "E_mpa": 40.0,
+  "nu": 0.15,
+  "density_kg_m3": 1500.0,
+  "yield_stress_pa": null,
+  "viscosity_pa_s": null,
+  "table_friction": 0.1,
+  "kept_bend": 1.0
+ },
+ "097-pillow/episode_2": {
+  "E_mpa": 0.003,
+  "nu": 0.3,
+  "density_kg_m3": 60.0,
+  "yield_stress_pa": null,
+  "viscosity_pa_s": null,
+  "table_friction": 1.0,
+  "kept_bend": 0.0
+ },
+ "078-fishing-line/episode_1": {
+  "E_mpa": 0.099,
+  "nu": 0.3,
+  "density_kg_m3": 1100.0,
+  "yield_stress_pa": null,
+  "viscosity_pa_s": null,
+  "table_friction": 1.0,
+  "kept_bend": 1.0
+ },
+ "181-belt/episode_9": {
+  "E_mpa": 0.495,
+  "nu": 0.45,
+  "density_kg_m3": 900.0,
+  "yield_stress_pa": null,
+  "viscosity_pa_s": null,
+  "table_friction": 0.1,
+  "kept_bend": 1.0
+ }
+}

@@ -1,7 +1,7 @@
 # Overfit five Deform360 objects with the material of each one given instead of predicted.
 defaults:
   - overfit5_density_matched
-  - materials@mpm.known_materials: measured
+  - materials@mpm.known_materials: measured_total_lagrangian
   - _self_
 
 rollout_frames: 20

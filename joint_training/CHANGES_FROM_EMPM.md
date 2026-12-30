@@ -126,7 +126,7 @@ gripper stretch so much is open.
 `E_per_point` and `nu_per_point` in `mpm/empm.yaml` are switched on their own, both off by default. A small network
 reads them from PhysGM's features of the pixel that shows the point. The values go to a 10 mm grid with the solver's
 splines and back, so that neighbours depend on each other. Added particles take the mean of the 8 nearest points.
-The stiffest particle sets the time step.
+The stiffest particle of each object sets its time step.
 
 A clip cut out of the middle of a motion starts with the velocity between the frame before it and its first frame.
 
@@ -174,8 +174,36 @@ heart from any photo. The runs with given materials use no photos.
 The size weight hardly matters between 0.002 and 0.01; without it the 001-rope came out worse. The trajectory loss
 stays far from the target of 0.01. None of this was tried on objects that were not trained on.
 
+## 9. The grid of the first frame
+
+`total_lagrangian`, now the default (`reference_mpm.py`): particles keep the grid nodes of the first frame, however far
+they move. What is pulled apart no longer tears, and what meets later no longer becomes one piece; in return parts that
+meet have to push each other (`self_contact`), and nothing can tear. Off, the solver of the sections above.
+
+Changed with it, 2026-12-30:
+
+- **Every object in a batch has its own time step.** Until then the stiffest one set the step of all. How often particles
+  and grid exchange their motion also damps it, so that a necktie moved up to 20 mm differently next to a stiffer object,
+  and the gradient of E of a cloth changed its sign. Every training and every choice of materials with batches before this
+  was affected. Now 21 clips move the same alone and in batches, to 0.04 mm in the mean.
+- **The first frame no longer carries its weight** (`start_in_equilibrium`). For thin objects the balance has no definite
+  answer: for 10 of 21 clips it was cut short, and the same clip moved differently in every run.
+- **The Deform360 pads come from the markers on the fingers.** The released poses are off by about 1 cm, some by 15 cm.
+- **What a pad feels is completed between the fingers** where they hide it (`touch_from`), a label like `hidden_hand`.
+
+Mean error of the second half of each clip, in mm, with the materials chosen by the first half:
+
+| | moving grid | grid of the first frame |
+|---|---|---|
+| 21 Deform360 clips | 19.6 | 20.1 |
+| 6 EMPM clips | 25.7 | 24.4 |
+| 94 random Deform360 clips, one material, median | 21.5 | 20.4 |
+| of those, blown up | 5 | 1 |
+
+`handoff/deform360_experiments/README.md` tells how each number was made, and what was tried without success.
+
 ## Does not generalize yet
 
 - Fingers that no camera sees are **marked by hand** in five of the six EMPM clips (`hidden_hand` in
   `configs/joint_training/hydra/scene/empm.yaml`). A new recording would need new marks.
-- E, friction and `kept_bend` are chosen per clip (`materials/measured.yaml`). Only E is to be predicted by PhysGM.
+- E, friction and `kept_bend` are chosen per clip (`materials/measured_total_lagrangian.yaml`). Only E is to be predicted by PhysGM.

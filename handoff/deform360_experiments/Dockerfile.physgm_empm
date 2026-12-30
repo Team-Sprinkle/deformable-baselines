@@ -1,0 +1,3 @@
+# The image of the experiments, on top of docker/physgm/Dockerfile.a10. See README, section 2.3.
+FROM deformable-physgm:a10
+RUN python3 -m pip install warp-lang==1.8.1 jaxtyping==0.3.2 hydra-core==1.3.2 pytest==8.3.5 h5py==3.10.0 && python3 -m pip check

@@ -11,6 +11,7 @@ import numpy as np
 import torch
 
 from .deform360_grippers import load_deform360_grippers
+from .deform360_hands import finger_markers, felt, pads_from_markers, touch
 from .depth_noise import without_depth_noise
 from .scene import UNUSED_PLANE, make_bodies, make_scene
 
@@ -37,6 +38,17 @@ class Deform360SceneConfig:
     underside_hidden: bool = False
     starts_bent: bool = True
     table_friction: float = 1.0  # with the object, not measured
+    # Where the pads are: "recorded" as released, off by about 1 cm, or by the "markers" on the fingers (deform360_hands.py).
+    pads_from: str = "markers"
+    # When a hand feels the object: "none" leaves it open, "tactile" takes it from the pads. A label, never an input of a
+    # prediction: new motions have no touch. A clip without a recording of touch feels nothing.
+    touch_from: str = "tactile"
+    # More roots with OBJECT/episode_N, for camera and tactile videos that are not in the episode itself.
+    video_roots: tuple[str, ...] = ()
+
+    def __post_init__(self):
+        if self.pads_from not in {"recorded", "markers"} or self.touch_from not in {"none", "tactile"}:
+            raise ValueError("pads_from must be 'recorded' or 'markers', and touch_from 'none' or 'tactile'")
 
 
 def recorded_times_s(episode: Path, frames: int) -> torch.Tensor:
@@ -137,7 +149,7 @@ def deform360_scene(
     grippers = load_deform360_grippers(episode, range(total_frames), gripper_count=gripper_count, expected_num_frames=total_frames)
     corners, gap = pads_from_grippers(grippers, config.closed_opening_m)
     valid = grippers["valid_grippers"]
-    first, half_u, half_v = corners[index, :, 0], *(0.5 * (corners[index, :, k] - corners[index, :, 0]) for k in (1, 2))
+    first, half_u, half_v = corners[:, :, 0], *(0.5 * (corners[:, :, k] - corners[:, :, 0]) for k in (1, 2))
     face = first + half_u + half_v
     # The finger lies behind the face of its pad, away from the opposite one.
     normal = torch.nn.functional.normalize(torch.linalg.cross(half_u, half_v, dim=-1), dim=-1)
@@ -149,12 +161,17 @@ def deform360_scene(
     rotation = torch.stack((long, wide, third), -1)
     facing = (third * normal).sum(-1)[0].sign()
     planes = finger_planes(half_u[0].norm(dim=-1), half_v[0].norm(dim=-1), facing)
+    if config.pads_from == "markers":
+        rotation, face = pads_from_markers(finger_markers(episode, total_frames, config.video_roots), rotation, face, facing, valid)
     planes[~valid.repeat_interleave(2)] = torch.tensor(UNUSED_PLANE)
     rotation[:, ~valid.repeat_interleave(2)] = torch.eye(3)
     scene = make_scene(
         times.diff(), config.gravity, plane=((0.0, config.floor_y_m, 0.0), (0.0, 1.0, 0.0)),
-        bodies=make_bodies(rotation, face, planes),
+        bodies=make_bodies(rotation[index], face[index], planes),
         underside_hidden=config.underside_hidden, plane_friction=config.table_friction,
         starts_bent=config.starts_bent,
     )
+    if config.touch_from == "tactile":
+        scene["body_felt"] = felt(*touch(episode, int(valid.sum()), config.video_roots), total_frames, len(valid))[index]
+        scene["body_pad"] = torch.stack((half_u[0].norm(dim=-1), half_v[0].norm(dim=-1), facing), -1)
     return scene, times - times[0]

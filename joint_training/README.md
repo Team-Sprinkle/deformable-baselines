@@ -74,7 +74,8 @@ python -m joint_training.main config_name=empm_deform360 backend=physgm mpm=empm
 python -m joint_training.main config_name=empm_deform360 backend=physgm mpm=empm_native
 ```
 
-`mpm=empm` is the default. It simulates batches in metres and seconds and knows
+`mpm=empm` is the default, on the grid of the first frame (`mpm.config.total_lagrangian=false` for a
+grid that moves along). It simulates batches in metres and seconds and knows
 no dataset names: gravity, recorded frame intervals, the support plane and the
 moving bodies (fingers, hands) arrive in `batch["scene"]`, which each dataset builds
 (`data/scene.py`, `data/deform360_scene.py`, `data/empm.py`). What touches a
@@ -175,7 +176,7 @@ Deform360 objects at once, with the losses of `CHANGES_FROM_EMPM.md`, section 8.
 and in those that follow, and draws the learned E over the photos:
 
 ```bash
-bash scripts/joint_training/run_hydra_train.sh config_name=overfit5_learned_material
+CUBLAS_WORKSPACE_CONFIG=:4096:8 bash scripts/joint_training/run_hydra_train.sh config_name=overfit5_learned_material
 ```
 
 ```bash

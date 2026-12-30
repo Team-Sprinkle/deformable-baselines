@@ -12,16 +12,17 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from joint_training.data.deform360_scene import deform360_scene, lift_to_table, smooth_first_frame
+from joint_training.data.deform360_scene import Deform360SceneConfig, deform360_scene, lift_to_table, smooth_first_frame
 from joint_training.empm_simulator import EMPMSimulatorConfig
 
 
-def load(episode: Path):
+def load(episode: Path, **rig):
+    """``rig`` are settings of ``Deform360SceneConfig``."""
     with np.load(episode / "rollout.npz", allow_pickle=False) as data:
         points = lift_to_table(torch.from_numpy(data["object_points"]).float())
         valid = torch.from_numpy(data["object_visibilities"] & data["object_motions_valid"])
     frames = len(points)
-    scene, _ = deform360_scene(episode, range(frames), frames)
+    scene, _ = deform360_scene(episode, range(frames), frames, config=Deform360SceneConfig(**rig))
     points = smooth_first_frame(points.cuda(), torch.ones_like(valid))
     return points[None], valid[None].cuda(), {key: value[None].cuda() for key, value in scene.items()}
 
