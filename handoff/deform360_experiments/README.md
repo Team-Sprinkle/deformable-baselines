@@ -226,9 +226,73 @@ docker build -t deformable-physgm-empm:a10 -f handoff/deform360_experiments/Dock
 
 두 번째 파일은 서버에 있는 이미지의 기록을 보고 옮겨 적은 것입니다. 이 파일로 새로 만들어 보지는 않았습니다.
 
-**3) 데이터.** 4.6의 1단계로 121개를 받고 2단계로 준비합니다. 카메라 영상까지 다 받으면 받는 양이 120 GB쯤, 남는 양이 30 GB쯤입니다. 영상 이름은 `selection/` 의 `passed9.json`, `fresh12.json`, `random100.json` 에 있습니다. 준비한 곳은 4.7의 표와 같아야 합니다.
+**3) Deform360 데이터, 한 번에 전부.** 쓸 수 있는 117개(21개 + 100개 중 96개)를 받고 준비합니다. 받는 양은 119 GB이고, 풀고 나면 약 32 GB가 남습니다. **받기 전에 사용자에게 크기를 말하고 허락을 받으세요.** 아래 세 `prepare.py` 명령은 이미 준비된 서버에서 돌려 보았고(모두 "is there already"), 119 GB를 처음부터 새로 받아 보지는 않았습니다.
 
-**4) EMPM 데이터.** 서버의 `DATA/empm/native-work.aKZSny` 는 EMPM 전처리의 결과입니다. 새로 받을 곳을 이 문서로 안내할 수 없으니, 지금 서버에서 복사하세요.
+먼저 새 서버에서 폴더를 만듭니다.
+
+```bash
+mkdir -p /home/ubuntu/data/deformable-baselines/deform360_index /home/ubuntu/gitrepo/deformable-baselines/outputs
+```
+
+내 컴퓨터에서 `run.sh` 를 아무거나 한 번 돌려 스크립트를 보냅니다(데이터가 없으니 오류로 끝나는 것이 정상). 그다음 **서버에서** 받습니다. 끊기면 같은 명령을 다시 돌리면 됩니다. 다 받은 것은 건너뜁니다.
+
+```bash
+cd /home/ubuntu/gitrepo/deformable-baselines/outputs/deform360_experiments_scripts && python3 download.py --root /home/ubuntu/data/deformable-baselines/deform360_index --clips $(python3 -c "import json;print(*[c['clip'] for c in json.load(open('data/clips.json')) if c['usable']])")
+```
+
+**내 컴퓨터에서** 묶음마다 준비합니다. 마커와 촉각까지 뽑습니다. 한 편에 1~5분이라 전부 2~10시간입니다. 끊기면 다시 돌리면 이어서 합니다.
+
+```bash
+bash handoff/deform360_experiments/run.sh prepare.py --clips $(python3 -c "import json;print(*[c['clip'] for c in json.load(open('handoff/deform360_experiments/data/clips.json')) if c['usable'] and c['prepared_in']=='selected9'])") --to /home/ubuntu/data/deformable-baselines/deform360_prepared_select/processed --measure
+```
+
+```bash
+bash handoff/deform360_experiments/run.sh prepare.py --clips $(python3 -c "import json;print(*[c['clip'] for c in json.load(open('handoff/deform360_experiments/data/clips.json')) if c['usable'] and c['prepared_in']=='fresh12'])") --to outputs/deform360_fresh12/processed --measure
+```
+
+```bash
+bash handoff/deform360_experiments/run.sh prepare.py --clips $(python3 -c "import json;print(*[c['clip'] for c in json.load(open('handoff/deform360_experiments/data/clips.json')) if c['usable'] and c['prepared_in']=='random100'])") --to outputs/deform360_random100/processed --measure
+```
+
+지금 서버에서는 받기 명령을 돌릴 필요가 없습니다. `selected9` 9개의 카메라 영상은 다른 폴더(`deform360_processed_1pct`)에 있어서, 돌리면 그 9개를 다시 받습니다.
+
+**4) EMPM 데이터.** 두 가지 방법이 있습니다.
+
+**방법 가. 지금 서버에서 복사 (권장).** 전처리가 끝난 파일이라 바로 쓸 수 있습니다. 전체는 45 GB인데, 채점에 필요한 것만 고르면 5.7 GB입니다. 이 5.7 GB만으로 6개를 돌려 9.2의 표와 같은 값(평균 24.41 mm)이 나오는 것을 확인했습니다. 내 컴퓨터에서:
+
+```bash
+source handoff/deform360_experiments/node.env && mkdir -p ~/empm_backup && rsync -a --info=progress2 -e "ssh -i $KEY" --exclude=single_poke_bluey_test --include='pcd/0.npz' --exclude='pcd/*' "$NODE:$DATA/empm/native-work.aKZSny/ours" ~/empm_backup/
+```
+
+새 서버에 넣을 때는 `node.env` 를 새 서버 주소로 바꾼 뒤:
+
+```bash
+source handoff/deform360_experiments/node.env && ssh -i "$KEY" "$NODE" "mkdir -p $DATA/empm/native-work.aKZSny" && rsync -a --info=progress2 -e "ssh -i $KEY" ~/empm_backup/ours "$NODE:$DATA/empm/native-work.aKZSny/"
+```
+
+빠지는 것은 `pcd/` 의 1번 프레임부터입니다. 첫 프레임이 아닌 곳에서 시작하는 학습을 하려면 `--include` 와 `--exclude='pcd/*'` 를 빼고 전부 복사하세요.
+
+**방법 나. 원본을 받아 전처리부터.** 지금 서버가 없어졌을 때의 방법입니다. **이 문서를 쓰면서 다시 돌려 보지는 않았고**, 서버에 남은 기록을 옮긴 것입니다.
+
+1. 원본 zip(6개와 `single_poke_bluey_test`, 합쳐 1.8 GB)은 EMPM 저장소 README가 안내하는 [Google Drive 폴더](https://drive.google.com/drive/folders/10EOVsKBWY9qg-HEMjGhjU9K7HFQ5Qpyi)에 있습니다. 서버의 `DATA/empm/download/raw_data/` 에 받아 둔 것이 있습니다. 그것이 이 폴더에서 온 것이라는 기록은 없고, 파일 이름이 EMPM의 영상 이름과 같습니다.
+2. 압축을 풀어 `DATA/empm/native-work.aKZSny/ours/data/different_types/영상이름/` 에 둡니다. 전처리 전에는 `color/`, `depth/`, `calibrate.pkl`, `metadata.json` 만 있습니다.
+3. 전처리는 EMPM의 `scripts/data_process/process_data.py` 입니다(Grounded-SAM-2로 물체와 손을 나누고, CoTracker로 추적). 전용 Docker 이미지 `deformable-empm:preprocess-complete-a10` 이 필요합니다. 이미지를 만든 Dockerfile 4개, 실행 스크립트, 모델 파일(`checkpoints/`, 1.5 GB)은 서버의 `native-work.aKZSny/` 에만 있습니다. **서버를 지우기 전에 함께 복사하세요.**
+
+```bash
+source handoff/deform360_experiments/node.env && mkdir -p ~/empm_backup/tools && rsync -a --info=progress2 -e "ssh -i $KEY" --include='/Preprocess*' --include='/preprocess*' --include='/run-preprocessing.sh' --include='/x-session.sh' --include='/checkpoints/***' --include='/source/***' --exclude='*' "$NODE:$DATA/empm/native-work.aKZSny/" ~/empm_backup/tools/
+```
+
+서버에서 이미지 만들기 (`native-work.aKZSny` 폴더에서, 순서대로):
+
+```bash
+for step in "preprocess-a10 Preprocess" "preprocess-sam2-a10 Preprocess.SAM2" "preprocess-ready-a10 Preprocess.Ready" "preprocess-complete-a10 Preprocess.Complete"; do set -- $step; docker build -t deformable-empm:$1 -f $2.Dockerfile . || break; done
+```
+
+영상 하나 전처리 (같은 폴더에서). 물체 종류는 `preprocess-영상이름.yaml` 의 `category` 에 있습니다. `double_compress_playdoh_test` 만 파일 이름이 `preprocess-first.yaml` 입니다. 모델 일부(CoTracker 등)는 처음에 인터넷에서 받습니다. 결과가 `final_data.pkl` 입니다.
+
+```bash
+bash run-preprocessing.sh $PWD $PWD/preprocess-double_tear_pita_test.yaml $PWD/gpu-prep-done-double_tear_pita_test
+```
 
 ---
 
@@ -550,7 +614,7 @@ bash handoff/deform360_experiments/run.sh evaluate.py --set mine --materials sha
 
 ## 5. EMPM 데이터
 
-사람의 두 손으로 물체를 다루는 6개입니다. 카메라 3대(640×480, 30 fps, 깊이 포함)입니다. 위치는 `DATA/empm/native-work.aKZSny/ours/data/different_types/` 이고, EMPM의 전처리(분할, 추적, 점 만들기)를 거친 결과인 `final_data.pkl` 을 읽습니다. 이 전처리는 이번 작업에서 다시 돌리지 않았습니다.
+사람의 두 손으로 물체를 다루는 6개입니다. 카메라 3대(640×480, 30 fps, 깊이 포함)입니다. 위치는 `DATA/empm/native-work.aKZSny/ours/data/different_types/` 이고, EMPM의 전처리(분할, 추적, 점 만들기)를 거친 결과인 `final_data.pkl` 을 읽습니다. 이 전처리는 이번 작업에서 다시 돌리지 않았습니다. 데이터를 복사하거나 새로 만드는 법은 2.3의 4)에 있습니다.
 
 - 좌표는 z가 위쪽입니다. 장면을 만드는 코드가 중력 방향을 넣어 주므로 시뮬레이터는 구분하지 않습니다.
 - 마커도 촉각도 없습니다. 새 손 위치와 손가락 사이 채우기는 적용되지 않습니다.
