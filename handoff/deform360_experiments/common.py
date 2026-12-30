@@ -25,7 +25,10 @@ def select(what):
     """Clips by the name of their set (``21``, ``100``, or your own), or by the start of OBJECT/episode_N, separated by commas."""
     if what in {c["set"] for c in CLIPS}:
         return [c for c in CLIPS if c["set"] == what and c["usable"]]
-    return [c for c in CLIPS if c["usable"] and any(c["clip"].startswith(w) for w in what.split(","))]
+    found = [c for c in CLIPS if c["usable"] and any(c["clip"].startswith(w) for w in what.split(","))]
+    if not found:
+        raise SystemExit(f"no usable clip or set in data/clips.json is called {what}")
+    return found
 
 
 def folder(clip):

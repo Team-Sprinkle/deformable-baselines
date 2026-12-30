@@ -66,7 +66,7 @@ bash handoff/deform360_experiments/run.sh evaluate.py --set 006-fur/episode_3,07
 | 저장소 | `https://github.com/Team-Sprinkle/deformable-baselines` (공개) |
 | **작업 브랜치** | **`codex/physgm-empm-4-1`** |
 | 이 작업 직전의 커밋 | `371cd1a` "Fill objects without a second underside and without closing folds" |
-| 이 작업의 커밋 | 그 다음 커밋 (TLMPM을 기본으로 바꾼 것) |
+| TLMPM을 기본으로 바꾼 커밋 | `35d5e33` |
 | 기본 브랜치 | `main` (이 작업은 들어 있지 않음) |
 
 ### 1.2 받는 법
@@ -201,7 +201,7 @@ docker run --rm --name my-run --gpus device=0 --network none \
 서버의 저장소 폴더는 `run.sh` 가 파일을 덮어쓰는 **작업용 사본**입니다. 거기서 `git status` 를 보면 바뀐 파일이 많은 것이 정상이고, 거기서 커밋하거나 `git pull` 하지 마세요. 코드는 항상 내 컴퓨터의 저장소가 기준입니다.
 
 - 처음 한 번은 Warp가 GPU 코드를 컴파일하느라 1분쯤 더 걸립니다. 그다음부터는 `cache/warp` 에 저장된 것을 씁니다.
-- GPU가 한 장이라 두 개를 동시에 돌리면 둘 다 느려집니다. 메모리가 모자라면 `common.simulate` 가 한 번에 돌리는 수를 절반으로 줄여 다시 합니다.
+- **한 번에 하나만 돌리세요.** 하나가 GPU 메모리를 21 GB까지 잡아서, 두 번째 것은 `CUDA out of memory` 로 멈춥니다. 먼저 서버에서 `docker ps` 와 `nvidia-smi` 로 비어 있는지 보세요. 메모리가 모자라면 `common.simulate` 가 한 번에 돌리는 수를 절반으로 줄여 다시 합니다.
 - 서버는 여러 작업이 함께 씁니다. **자기가 띄운 컨테이너만 멈추세요.** 서버를 끄지 마세요.
 
 ### 2.3 서버를 새로 만들 때
@@ -234,7 +234,7 @@ docker build -t deformable-physgm-empm:a10 -f handoff/deform360_experiments/Dock
 
 ## 3. 명령 모음
 
-모두 **내 컴퓨터의 저장소 최상위 폴더**에서 돌립니다. 결과 파일은 `handoff/deform360_experiments/results/` 에 생깁니다.
+모두 **내 컴퓨터의 저장소 최상위 폴더**에서 돌립니다. 결과 파일은 `handoff/deform360_experiments/results/` 에 생깁니다. 이 문서의 표를 만든 파일도 거기 있어서, 같은 이름으로 다시 돌리면 덮어씁니다(`git diff` 로 비교하고 `git checkout` 으로 되돌릴 수 있습니다). 이 문서의 표는 자동으로 바뀌지 않습니다.
 
 ### 3.1 21개 채점
 
@@ -507,7 +507,7 @@ bash handoff/deform360_experiments/run.sh check_truth.py --clips 170-spider/epis
 bash handoff/deform360_experiments/run.sh evaluate.py --set mine --materials shared --out mine.json
 ```
 
-이미 있는 영상으로 2단계를 다시 해 보니 점과 로봇 데이터가 원래 것과 완전히 같았고, 3단계의 판정도 기존과 같았습니다.
+이미 있는 영상으로 2단계를 다시 해 보니 점과 로봇 데이터가 원래 것과 완전히 같았고, 3단계의 판정도 기존과 같았습니다. 2026-12-30에 저장소를 새로 받아 `170-spider/episode_2` 로 2~5단계를 그대로 따라 했고, 부록 A와 같은 84.9 mm가 나왔습니다(1단계는 이미 받은 영상이라 건너뜀). 이 영상은 가만히 둔 것(10.4 mm)보다 훨씬 나쁜 실패 사례이고, 원인은 보지 않았습니다.
 
 ### 4.7 준비된 영상의 구조
 
@@ -771,7 +771,13 @@ points = simulator(material, batch)["object_points_m"]     # (B, T, N, 3), 미�
 
 한 영상에 후보가 77개(케이블과 나일론 로프는 89개)입니다.
 
+EMPM은 1번이 다릅니다. 반죽 두 개는 E/밀도 15, 50, 150 × ν 0.3, 0.45 × 항복 150, 500, 2000 Pa × 점성 3천, 1만, 6만 Pa·s 이고(마찰 1, 모양 유지 1), 3번을 건너뜁니다. 나머지 넷은 마찰을 0.3과 1만 봅니다.
+
+**고른 값을 학습에도 쓰려면** `configs/joint_training/hydra/materials/measured_total_lagrangian.yaml` 에도 같은 값을 적어야 합니다. `data/*.json` 은 이 폴더의 스크립트만 읽습니다. `tests/test_hydra_wiring.py` 가 이 파일의 값을 확인하니 함께 고치세요.
+
 **이 방법의 약점.** 앞 절반에서 비슷한 후보가 여럿이고, 그 후보들이 뒤 절반에서 크게 갈립니다. 밧줄은 앞 절반 7.4 mm인 후보가 뒤 절반 26 mm이고, 앞 절반 9.3 mm인 후보가 뒤 절반 14 mm입니다.
+
+**다시 골라 보면.** `choose_materials.py --set empm` 을 새로 돌리니 6개 중 5개는 7.4와 같은 값이 나왔고, `double_hand_rope_test` 만 다른 값(E 0.08, ν 0.45, 마찰 0.3, 모양 유지 0, 뒤 절반 33.5 mm, 7.4의 값은 32.7 mm)이 나왔습니다. 이유는 확인하지 않았습니다. 7.4의 값은 바꾸지 않았습니다.
 
 ### 7.3 최신 TLMPM 물성치 (`data/tlmpm_final.json`)
 
