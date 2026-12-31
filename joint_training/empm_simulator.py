@@ -62,6 +62,8 @@ class EMPMSimulatorConfig:
     total_lagrangian: bool = True
     # With it, parts of the object that were apart in the first frame and meet later push each other. No effect without it.
     self_contact: bool = True
+    # With total_lagrangian, take steps as long as the shape of each frame allows, instead of those of cfl.
+    measured_step: bool = True
     # What touches a gripper or hand moves with it ("follow"), or, only with total_lagrangian, is pushed out and held by friction ("push").
     body_contact: str = "follow"
     body_friction: float = 1.0
@@ -97,7 +99,7 @@ class EMPMSimulatorConfig:
     def scene_mpm(self) -> SceneMPMConfig:
         return SceneMPMConfig(
             dx=self.dx_m, density=self.density, particle_volume_m3=(self.fill_spacing_m or 0.0025) ** 3, cfl=self.cfl, margin_m=self.domain_margin_m, segment_substeps=self.segment_substeps,
-            start_in_equilibrium=self.start_in_equilibrium, total_lagrangian=self.total_lagrangian, self_contact=self.self_contact,
+            start_in_equilibrium=self.start_in_equilibrium, total_lagrangian=self.total_lagrangian, self_contact=self.self_contact, measured_step=self.measured_step,
             body_contact=self.body_contact, body_friction=self.body_friction,
         )
 

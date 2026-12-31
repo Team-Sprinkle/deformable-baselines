@@ -75,6 +75,7 @@ class SceneMPMConfig:
     max_grid_nodes: int = 20_000_000
     start_in_equilibrium: bool = False  # the first frame already carries its weight
     total_lagrangian: bool = False  # particles keep the grid nodes of the first frame (reference_mpm.py)
+    measured_step: bool = False  # with total_lagrangian, a step as long as the shape of each frame allows, instead of cfl
     self_contact: bool = True  # with total_lagrangian, parts of the object that meet push each other; the moving grid does so by itself
     body_contact: str = "follow"  # what touches a body moves with it, or "push": it is only pushed out and held by friction
     body_friction: float = 1.0  # of the bodies, with "push"
@@ -1194,6 +1195,8 @@ class _SceneRollout(torch.autograd.Function):
         states, substeps, windows = [state], [], []
         positions, deformations = [placed(state[0], back)], [placed(state[3], back)] if deform else []
         for frame in range(scene.intervals_s.shape[1]):
+            if config.measured_step and config.total_lagrangian:
+                limits = run.steady_steps(state, mu, lam, limits)
             needs = [config.substeps_per_frame or int(math.ceil(interval / limit)) for interval, limit in zip(scene.intervals_s[:, frame].tolist(), limits)]
             step, steps = run.pace(needs, scene.intervals_s[:, frame])
             bodies, window = run.bodies(frame, state[0]), run.around(frame, state[0], state[1])

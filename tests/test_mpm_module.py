@@ -334,3 +334,17 @@ def test_E_and_nu_for_every_point_are_switched_on_their_own(E_each, nu_each) -> 
         assert torch.allclose(out["empm_nu_per_gaussian"], torch.full((2, 50), config.nu_bias))
         with pytest.raises(ValueError):
             EMPMMaterialHead(config, fixed_nu=0.3)
+
+
+def test_points_that_nothing_is_near_are_left_out():
+    from joint_training.postprocess import strays
+
+    line = torch.stack((torch.arange(20) * 0.01, torch.zeros(20), torch.full((20,), 0.1)), -1)
+    points = torch.cat((line, torch.tensor([[0.1, 0.0, 0.4], [0.1, 0.029, 0.1]])))[None]  # one far away, one just in reach
+    active = torch.ones(1, 22, dtype=torch.bool)
+    expected = torch.zeros(1, 22, dtype=torch.bool)
+    expected[0, 20] = True
+    assert torch.equal(strays(points, active, 0.01), expected)
+    assert not strays(points[:, 20:21], active[:, :1], 0.01).any()  # all there is
+    padded = torch.cat((points, points[:, :1].repeat(1, 3, 1)), 1)
+    assert torch.equal(strays(padded, torch.cat((active, active.new_zeros(1, 3)), 1), 0.01)[:, :22], expected)

@@ -21,7 +21,7 @@ PREPARED, NEAREST = Reuse(), Reuse()
 
 @dataclass(frozen=True)
 class CompleteObject:
-    """Particles of B objects. The first of them are the given points, in their order."""
+    """Particles of B objects. The first of them are the given points, in their order. Stray ones are not ``active``."""
 
     position: torch.Tensor  # (B, N, 3)
     active: torch.Tensor  # (B, N), False for padding
@@ -58,9 +58,10 @@ class Postprocess:
         active = torch.cat((active, torch.zeros(len(active), added, dtype=torch.bool, device=active.device)), 1)
         volume = None if parts[0][1] is None else first.new_zeros(active.shape)
         bend = None if parts[0][2] is None else torch.eye(3, device=first.device).repeat(*active.shape, 1, 1)
-        for index, (inside, share, bent) in enumerate(parts):
+        for index, (inside, share, bent, stray) in enumerate(parts):
             size = given + len(inside)
             points[index, given:size], active[index, given:size] = inside, True
+            active[index, :given] &= ~stray
             if volume is not None:
                 volume[index, :size] = share
             if bend is not None:
@@ -88,8 +89,10 @@ class Postprocess:
         return points, active
 
     def _prepare(self, points, active, scene, kept_bend):
-        """What each scene needs besides its points: the added ones, all volumes and all bends."""
+        """What each scene needs besides its points: the added ones, all volumes, all bends, and which of its points are stray."""
         given = points.shape[1]
+        stray = strays(points, active, self.cell_m)
+        active = active & ~stray
         volume = bend = None
         if self.spacing_m is not None:
             inside, inside_active = fill_particles(
@@ -103,8 +106,18 @@ class Postprocess:
         straight = torch.eye(3, device=bend.device)
         bend = straight + (1 - kept_bend)[:, None, None, None] * (bend - straight)
         sizes = (given + active[:, given:].sum(1)).tolist()  # the added ones stand first
-        return [(points[index, given:size].clone(), None if volume is None else volume[index, :size].clone(), bend[index, :size].clone())
+        return [(points[index, given:size].clone(), None if volume is None else volume[index, :size].clone(), bend[index, :size].clone(), stray[index].clone())
                 for index, size in enumerate(sizes)]
+
+
+def strays(points: torch.Tensor, active: torch.Tensor, cell_m: float) -> torch.Tensor:
+    """Which of the ``points`` (B, N, 3) are tracked by mistake: those that no other point is near enough to share a grid node with.
+
+    Nothing could hold such a point, whatever the object is made of. A spline reaches 3 cells in each direction.
+    """
+    place = points.masked_fill(~active[..., None], torch.inf)
+    alone = torch.cat([((part[:, :, None] - place[:, None]).abs().amax(-1) < 3 * cell_m).sum(-1) <= 1 for part in place.split(1024, 1)], 1) & active
+    return alone & (active & ~alone).any(1, keepdim=True)
 
 
 def first_touches(scene: Mapping[str, torch.Tensor]) -> dict[str, torch.Tensor]:

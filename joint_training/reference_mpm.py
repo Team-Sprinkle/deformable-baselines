@@ -31,6 +31,8 @@ from .scene_mpm import (
 
 NEIGHBOURS = 2.0  # cells; what was closer in the first frame shares nodes and is held apart by its stiffness
 FARTHEST_M = 0.012  # looking farther for particles that may meet soon would cost too much
+SEARCH, FOLLOW = 40, 4  # rounds in which the fastest vibration is found at first, and followed in each frame
+CALM = 0.75  # share of the longest steady step that is used
 SPARE_M = 0.002  # least room in the lists of particles that may meet
 CELLS = 64  # in each direction of the table in which particles look for others; farther ones start over at 0
 PUSH_OUT = 0.5  # m/s
@@ -151,9 +153,29 @@ def find_meeting(
         wp.atomic_max(most, 0, found)
 
 
+@wp.kernel(enable_backward=False)
+def count_meeting(
+    others: wp.array3d(dtype=int), count_of: wp.array2d(dtype=int),
+    x: wp.array2d(dtype=wp.vec3), v: wp.array2d(dtype=wp.vec3), volume: wp.array2d(dtype=float),
+    step: wp.array(dtype=float), particle_volume: float,
+    met: wp.array2d(dtype=int),
+):
+    """How many others each particle overlaps now or will in this substep."""
+    b, p = wp.tid()
+    many = int(0)
+    for n in range(count_of[b, p]):
+        q = others[b, p, n]
+        apart = x[b, p] - x[b, q]
+        distance = wp.length(apart)
+        along = wp.dot(v[b, p] - v[b, q], apart) / wp.max(distance, 1.0e-9)
+        if distance + wp.min(step[b] * along, 0.0) < ball(volume[b, p], particle_volume) + ball(volume[b, q], particle_volume):
+            many += 1
+    met[b, p] = many
+
+
 @wp.kernel
 def push_apart(
-    others: wp.array3d(dtype=int), count_of: wp.array2d(dtype=int),
+    others: wp.array3d(dtype=int), count_of: wp.array2d(dtype=int), met: wp.array2d(dtype=int),
     x: wp.array2d(dtype=wp.vec3), v: wp.array2d(dtype=wp.vec3), volume: wp.array2d(dtype=float),
     friction: wp.array(dtype=float), step: wp.array(dtype=float), particle_volume: float,
     v_out: wp.array2d(dtype=wp.vec3),
@@ -163,9 +185,10 @@ def push_apart(
     change = wp.vec3(0.0)
     for n in range(count_of[b, p]):
         q = others[b, p, n]
+        # Each push alone would undo its overlap. Together they must not undo it many times over.
         change += pushed_apart(
             x[b, p] - x[b, q], v[b, p] - v[b, q], ball(volume[b, p], particle_volume) + ball(volume[b, q], particle_volume),
-            volume[b, q] / (volume[b, p] + volume[b, q]), friction[b], step[b])
+            volume[b, q] / (volume[b, p] + volume[b, q]), friction[b], step[b]) / float(wp.max(wp.max(met[b, p], met[b, q]), 1))
     v_out[b, p] = v[b, p] + change
 
 
@@ -561,6 +584,104 @@ def gather_and_move(
     F_out[b, p] = F[b, p] + step[b] * new_C * natural[b, p]
 
 
+@wp.func
+def cofactors(F: wp.mat33, G: wp.mat33):
+    """The cofactor matrix of ``F``, made of products of two entries, with one of the two from ``G``."""
+    a, b, c = F[0], F[1], F[2]
+    p, q, r = G[0], G[1], G[2]
+    return 0.5 * wp.matrix_from_rows(wp.cross(b, r) + wp.cross(q, c), wp.cross(c, p) + wp.cross(r, a), wp.cross(a, q) + wp.cross(p, b))
+
+
+@wp.kernel(enable_backward=False)
+def take_shape(F: wp.array2d(dtype=wp.mat33), active: wp.array2d(dtype=int), turn: wp.array2d(dtype=wp.mat33), spin: wp.array2d(dtype=wp.mat33)):
+    """The rotation of each particle, and what turns the skew part of a change of ``F`` into a change of that rotation."""
+    b, p = wp.tid()
+    if active[b, p] == 0:
+        return
+    R = closest_rotation(F[b, p])
+    S = wp.transpose(R) * F[b, p]
+    sums = wp.trace(S) * wp.identity(n=3, dtype=float) - 0.5 * (S + wp.transpose(S))
+    turn[b, p] = R
+    spin[b, p] = cofactors(sums, sums) / wp.max(wp.abs(wp.determinant(sums)), 0.01)
+
+
+@wp.kernel(enable_backward=False)
+def answer_of_teams(
+    teams: wp.array3d(dtype=int), reference: wp.array2d(dtype=wp.vec3), F: wp.array2d(dtype=wp.mat33), natural: wp.array2d(dtype=wp.mat33),
+    turn: wp.array2d(dtype=wp.mat33), spin: wp.array2d(dtype=wp.mat33), volume: wp.array2d(dtype=float), mu: wp.array2d(dtype=float), lam: wp.array2d(dtype=float),
+    dx: float, corner: wp.array(dtype=wp.vec3i), u: wp.array4d(dtype=wp.vec3), force: wp.array4d(dtype=wp.vec3),
+):
+    """Forces with which the material answers when the nodes are moved by ``u``, for teams as in ``teams_to_places``."""
+    b, team, lane = wp.tid()
+    leader = teams[b, team, 0]
+    if leader < 0:
+        return
+    inv_dx = 1.0 / dx
+    place = base_node(reference[b, leader], inv_dx)
+    base = place - corner[b]
+    if not fits(base, u.shape[1], u.shape[2], u.shape[3]):
+        return
+    p = teams[b, team, lane]
+    fx = wp.vec3(0.0)
+    answer = wp.mat33(0.0)
+    if p >= 0:
+        fx = reference[b, p] * inv_dx - wp.vec3(float(place[0]), float(place[1]), float(place[2]))
+    w = spline(fx)
+    if p >= 0:
+        slope = wp.mat33(0.0)
+        for i in range(3):
+            for j in range(3):
+                for k in range(3):
+                    slope += wp.outer(w[i, 0] * w[j, 1] * w[k, 2] * u[b, base[0] + i, base[1] + j, base[2] + k], wp.vec3(float(i), float(j), float(k)) - fx)
+        f = F[b, p]
+        R = turn[b, p]
+        change = (4.0 * inv_dx) * slope * natural[b, p]
+        twist = wp.transpose(R) * change
+        axis = spin[b, p] * wp.vec3(twist[2, 1] - twist[1, 2], twist[0, 2] - twist[2, 0], twist[1, 0] - twist[0, 1])
+        cofactor = cofactors(f, f)
+        stress = 2.0 * mu[b, p] * (change - R * wp.skew(axis)) + (lam[b, p] * wp.ddot(cofactor, change)) * cofactor \
+            + (2.0 * lam[b, p] * (wp.determinant(f) - 1.0)) * cofactors(f, change)
+        answer = (volume[b, p] * 4.0 * inv_dx) * stress * wp.transpose(natural[b, p])
+    for i in range(3):
+        for j in range(3):
+            for k in range(3):
+                total = sum_of_three(w[i, 0] * w[j, 1] * w[k, 2] * (answer * (wp.vec3(float(i), float(j), float(k)) - fx)))
+                if lane == 0:
+                    wp.atomic_add(force, b, base[0] + i, base[1] + j, base[2] + k, total)
+
+
+@wp.kernel(enable_backward=False)
+def shake_places(
+    used: wp.array2d(dtype=wp.vec3i), mass: wp.array4d(dtype=float), shrink: wp.array(dtype=float), force: wp.array4d(dtype=wp.vec3), u: wp.array4d(dtype=wp.vec3),
+    above: wp.array(dtype=float), below: wp.array(dtype=float),
+):
+    """The accelerations by those forces are the next motion."""
+    b, n = wp.tid()
+    at = used[b, n]
+    if at[0] < 0:
+        return
+    m = mass[b, at[0], at[1], at[2]]
+    now = u[b, at[0], at[1], at[2]]
+    f = force[b, at[0], at[1], at[2]]
+    force[b, at[0], at[1], at[2]] = wp.vec3(0.0)
+    if m <= 0.0:
+        u[b, at[0], at[1], at[2]] = wp.vec3(0.0)
+        return
+    wp.atomic_add(above, b, wp.dot(now, f))
+    wp.atomic_add(below, b, m * wp.dot(now, now))
+    u[b, at[0], at[1], at[2]] = f * (shrink[b] / m)
+
+
+@wp.kernel(enable_backward=False)
+def compare_shaking(above: wp.array(dtype=float), below: wp.array(dtype=float), shrink: wp.array(dtype=float)):
+    """One over the square of the frequency found, which also keeps the motion at its size."""
+    b = wp.tid()
+    if above[b] > 0.0:
+        shrink[b] = below[b] / above[b]
+    above[b] = 0.0
+    below[b] = 0.0
+
+
 class _ReferenceState(_State):
     SHAPES = (*_State.SHAPES, ("natural", wp.mat33))
 
@@ -573,6 +694,7 @@ class ReferenceRollout(_Rollout):
     State = _ReferenceState
     modules = (*_Rollout.modules, __name__)
     variant = None  # room in the lists of particles that may meet now
+    shaking = None  # fastest vibration of the nodes found so far
     others = None
     spare = 0.0  # metres by which two particles may come closer before the lists are made anew
 
@@ -606,6 +728,48 @@ class ReferenceRollout(_Rollout):
     def around(self, frame, x, v):
         return self.fixed_window
 
+    def steady_steps(self, state, mu, lam, usual):
+        """The step (B list, seconds) with which each scene stays calm, from how stiff its shape is now.
+
+        A step may be no longer than 2 over the fastest vibration of the nodes. That vibration is what remains when the
+        stiffness is applied to any motion again and again. It is followed from frame to frame. Of this step ``CALM`` is
+        used, and never more than of that of the shape without stress: what is pressed softens, but may spring back within
+        the frame.
+        What flows is not covered by this, and keeps its ``usual`` step, as does everything on the CPU.
+        """
+        flows = (wp.to_torch(self.yield_stress) < ELASTIC).tolist()
+        if all(flows) or not wp.get_device(self.device).is_cuda:
+            return usual
+        dx, device = self.config.dx, self.device
+        if self.shaking is None:
+            self.look(self.fixed_window)
+            make = lambda dtype, shape: wp.zeros(shape, dtype=dtype, device=device)
+            torch_device = self.reference.device
+            u = torch.randn(self.batch, *self.window, 3, device=torch_device, generator=torch.Generator(torch_device).manual_seed(0))
+            heavy = make(wp.float32, (self.batch, *self.window))
+            reference = wp.from_torch(self.reference, dtype=wp.vec3)
+            wp.launch(weigh_places, dim=(self.batch, self.writers), device=device, inputs=[reference, self.active, self.volume, self.density, dx, self.corner], outputs=[heavy])
+            used = used_places(wp.to_torch(self.teams), self.reference, self.fixed_window[0].long(), dx)
+            self.shaking = (wp.clone(wp.from_torch(u.contiguous(), dtype=wp.vec3)), make(wp.vec3, heavy.shape), heavy, reference, wp.from_torch(used.contiguous(), dtype=wp.vec3i),
+                            make(wp.mat33, (self.batch, self.count)), make(wp.mat33, (self.batch, self.count)), make(wp.float32, self.batch), make(wp.float32, self.batch), wp.full(self.batch, 1.0, dtype=wp.float32, device=device))
+            self.longest = self.shake(torch.eye(3, device=torch_device).expand_as(state[3]), state[4], mu, lam, SEARCH)
+        calm = self.shake(state[3], state[4], mu, lam, FOLLOW).minimum(self.longest)
+        return [old if flow or not math.isfinite(new) else new for new, old, flow in zip(calm.tolist(), usual, flows)]
+
+    def shake(self, F, natural, mu, lam, rounds):
+        """``CALM`` of the longest steady step (B,) of the shape ``F``, after so many ``rounds`` of looking for its fastest vibration."""
+        dx, device = self.config.dx, self.device
+        u, force, heavy, reference, used, turn, spin, above, below, shrink = self.shaking
+        F, natural = (wp.from_torch(value.contiguous(), dtype=wp.mat33) for value in (F, natural))
+        mu, lam = (wp.from_torch(value.contiguous(), dtype=wp.float32) for value in (mu, lam))
+        wp.launch(take_shape, dim=(self.batch, self.writers), device=device, inputs=[F, self.active], outputs=[turn, spin])
+        for _ in range(rounds):
+            wp.launch_tiled(answer_of_teams, dim=self.teams.shape[:2], block_dim=TEAM, device=device,
+                            inputs=[self.teams, reference, F, natural, turn, spin, self.volume, mu, lam, dx, self.corner, u], outputs=[force])
+            wp.launch(shake_places, dim=used.shape, device=device, inputs=[used, heavy, shrink, force, u, above, below])
+            wp.launch(compare_shaking, dim=self.batch, device=device, inputs=[above, below, shrink])
+        return CALM * 2.0 * wp.to_torch(shrink).clamp_min(1e-20).sqrt()
+
     def meet(self, x, v, step):
         """List the particles that may touch each other in the next substeps, for ``push_apart``.
 
@@ -621,6 +785,7 @@ class ReferenceRollout(_Rollout):
             self.widest = 1.2 * float((volume * self.there).max() * c.particle_volume_m3) ** (1 / 3)
             self.others = wp.zeros((self.batch, self.count, LISTED), dtype=wp.int32, device=self.device)
             self.count_of = wp.zeros((self.batch, self.count), dtype=wp.int32, device=self.device)
+            self.met = wp.zeros((self.batch, self.count), dtype=wp.int32, device=self.device)
             self.most = wp.zeros(1, dtype=wp.int32, device=self.device)
             self.neighbourhood = wp.from_torch(self.reference, dtype=wp.vec3)
             # Scenes lie far from each other.
@@ -689,8 +854,13 @@ class ReferenceRollout(_Rollout):
         flying = before.v
         if self.variant is not None:
             flying = pushed
+            count = lambda: wp.launch(count_meeting, dim=(self.batch, self.writers), device=self.device, record_tape=False, inputs=[
+                self.others, self.count_of, before.x, before.v, self.volume, step, c.particle_volume_m3], outputs=[self.met])
+            count()
             wp.launch(push_apart, dim=(self.batch, self.writers), device=self.device, inputs=[
-                self.others, self.count_of, before.x, before.v, self.volume, self.plane_friction, step, c.particle_volume_m3], outputs=[pushed])
+                self.others, self.count_of, self.met, before.x, before.v, self.volume, self.plane_friction, step, c.particle_volume_m3], outputs=[pushed])
+            if tape is not None:
+                tape.record_func(count, [before.x, before.v, pushed])  # on the way back, the counts of this substep are needed again
         if c.body_contact == "push":
             wp.launch(push_off_bodies, dim=(self.batch, self.count), device=self.device, inputs=[
                 before.x, before.v, flying, before.one, before.other, self.active, self.volume, c.particle_volume_m3, bodies, step, substep, self.clock, c.body_friction],

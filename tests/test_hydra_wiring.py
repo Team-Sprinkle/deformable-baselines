@@ -254,4 +254,5 @@ def test_the_total_lagrangian_solver_is_the_default() -> None:
 
     mpm = compose_cfg(overrides=["device=cpu"]).mpm.config
     assert mpm.total_lagrangian is EMPMSimulatorConfig.total_lagrangian is True
-    assert (mpm.self_contact, mpm.start_in_equilibrium, mpm.body_contact, mpm.cfl) == (True, False, "follow", 0.45)
+    assert (mpm.self_contact, mpm.start_in_equilibrium, mpm.body_contact, mpm.cfl, mpm.measured_step) == (True, False, "follow", 0.45, True)
+    assert EMPMSimulatorConfig.measured_step

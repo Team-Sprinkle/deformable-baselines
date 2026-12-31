@@ -238,3 +238,48 @@ def test_a_scene_moves_the_same_whatever_it_is_batched_with(config):
         alone, of_alone = run(stiffness[index:index + 1], one)
         assert (together[index] - alone[0]).norm(dim=-1).max() < 2e-5
         assert slope[index].item() == pytest.approx(of_alone.item(), rel=0.02)
+
+
+MEASURED = replace(HERE, measured_step=True)
+
+
+def test_measured_steps_are_fewer_and_change_little():
+    x, s = block()[None], gripped(6, lift=0.002)
+    usual = simulate(x, values(1e5), values(0.3), s, replace(HERE, cfl=0.45))
+    here = simulate(x, values(1e5), values(0.3), s, MEASURED)
+    assert here["substeps"].max() < 0.7 * usual["substeps"].max()
+    assert (here["positions"] - usual["positions"]).norm(dim=-1).max() < 3e-4
+
+
+@pytest.mark.parametrize("nu", [0.0, 0.3, 0.45])
+def test_measured_steps_are_close_to_the_longest_that_stay_calm(nu):
+    x, s = block()[None], gripped(20, lift=0.004)
+    here = simulate(x, values(1e5), values(nu), s, MEASURED)
+    size = lambda at: float((at - at.mean(0)).norm(dim=-1).max())
+    whole = lambda out: 0.7 < size(out["positions"][0, -1]) / size(x[0]) < 1.3
+    assert whole(here)
+    longer = replace(HERE, substeps_per_frame=int(here["substeps"].min() * 0.53))  # 1.4 times the step at which it should blow up
+    assert not whole(simulate(x, values(1e5), values(nu), s, longer))
+
+
+def test_what_flows_keeps_its_usual_steps():
+    x, s = block()[None], gripped(3)
+    flows = {"yield_stress_pa": values(150.0), "viscosity_pa_s": values(5.0)}
+    assert torch.equal(simulate(x, values(4e4), values(0.3), s, MEASURED, **flows)["substeps"], simulate(x, values(4e4), values(0.3), s, HERE, **flows)["substeps"])
+
+
+def test_the_gradient_holds_with_measured_steps():
+    x, s = block()[None], gripped(4)
+
+    def last(E, config):
+        out = simulate(x, E, values(0.3), s, config)
+        return ((out["positions"][0, -1] - x[0]) * 1e3).square().sum(-1).mean(), int(out["substeps"].max())
+
+    E = values(4e4).requires_grad_()
+    result, count = last(E, MEASURED)
+    result.backward()
+    # E also changes how many steps are taken, by jumps that no gradient knows. The difference is taken at one number of them.
+    same = replace(HERE, substeps_per_frame=count)
+    with torch.no_grad():
+        slope = float(last(values(4.08e4), same)[0] - last(values(3.92e4), same)[0]) / 1.6e3
+    assert E.grad.item() == pytest.approx(slope, rel=0.05)

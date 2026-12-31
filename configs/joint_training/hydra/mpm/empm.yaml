@@ -24,6 +24,9 @@ config:
   # With total_lagrangian, parts that were apart in the first frame and meet later push each other. Without it, the
   # grid already does so, and this changes nothing.
   self_contact: true
+  # With total_lagrangian, elastic objects take steps as long as the shape of each frame allows: 0.75 of the longest that
+  # stay calm, measured once at the start of every frame. cfl is then for what flows, for the CPU, and for the grid that moves along.
+  measured_step: true
   # What touches a gripper or hand moves with it ("follow"), or, only with total_lagrangian, is pushed out of it and
   # held by friction ("push"). Push needs fingers that really press.
   body_contact: follow
