@@ -348,3 +348,25 @@ def test_points_that_nothing_is_near_are_left_out():
     assert not strays(points[:, 20:21], active[:, :1], 0.01).any()  # all there is
     padded = torch.cat((points, points[:, :1].repeat(1, 3, 1)), 1)
     assert torch.equal(strays(padded, torch.cat((active, active.new_zeros(1, 3)), 1), 0.01)[:, :22], expected)
+
+
+def test_the_hand_may_first_touch_after_the_simulated_frames() -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("Scene MPM tests need CUDA")
+    from joint_training.data.common import empty_rollout
+    from joint_training.data.scene import make_bodies, make_scene
+
+    points = torch.cartesian_prod(*[torch.arange(4) * 0.005] * 3) + torch.tensor([0.0, 0.4, 0.0])
+    planes = torch.cat((torch.eye(3), -torch.eye(3))).repeat(2, 1, 1)
+    planes = torch.cat((planes, torch.full((2, 6, 1), 0.01)), -1)
+    face = torch.tensor([[-0.2, 0.4, 0.0], [0.2, 0.4, 0.0]]).expand(12, 2, 3)
+    scene = make_scene(torch.full((11,), 1 / 30), (0.0, -9.8, 0.0), bodies=make_bodies(torch.eye(3).expand(12, 2, 3, 3), face, planes))
+    scene["body_felt"] = torch.zeros(12, 2, dtype=torch.bool)
+    scene["body_felt"][9:] = True
+    scene["body_pad"] = torch.tensor([[0.01, 0.01, 1.0], [0.01, 0.01, 1.0]])
+    count = len(points)
+    batch = {"scene": {key: value[None].cuda() for key, value in scene.items()}, "rollout": empty_rollout()}
+    one = torch.ones(1, device="cuda")
+    simulator = EMPMSimulatorConfig(max_frames=3, max_particles=count).build().cuda()
+    positions, _, _ = simulator._rollout(points[None].cuda(), None, 5e4 * one, 0.3 * one, 3, batch, needs_deformation=False)
+    assert positions.shape == (1, 3, count, 3) and torch.isfinite(positions).all()

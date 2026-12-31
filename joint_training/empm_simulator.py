@@ -552,7 +552,8 @@ class EMPMDifferentiableSimulator(nn.Module):
         active = torch.ones(initial.shape[:2], dtype=torch.bool, device=initial.device) if point_mask is None else point_mask.bool()
         postprocess = Postprocess(self.config.fill_spacing_m, self.config.thin_fill_spacing_m, self.config.thin_below_m, self.config.dx_m)
         with torch.autocast(device_type=initial.device.type, enabled=False):
-            whole = postprocess(initial.float(), active, values, kept_bend)
+            # The object is completed from the whole recording: the hand may first touch it after the simulated frames.
+            whole = postprocess(initial.float(), active, batch["scene"], kept_bend)
             if e_pa.ndim == 2:
                 e_pa = spread(e_pa.log()[..., None], active, whole.position, whole.active)[..., 0].exp()
             if nu.ndim == 2:
