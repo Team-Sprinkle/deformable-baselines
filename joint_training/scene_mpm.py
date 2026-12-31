@@ -942,6 +942,10 @@ class _Rollout:
         for sums in (momentum, mass, touched):
             sums.zero_()
 
+    def refresh(self, grids):
+        """``clear`` for a forward run."""
+        self.clear(grids)
+
     def step(self, before, after, grids, material, step, bodies, substep, grouped=False, tape=None):
         """One substep. ``grouped`` adds up particles by teams, whose way back ``tape`` learns from the plain kernel."""
         c, momentum, mass, velocity, touched = self.config, *grids
@@ -982,6 +986,8 @@ class _Rollout:
             return self.step(before, after, grids, material, step, bodies, substep, **how)
         self.step(before, moved, grids, material, step, bodies, substep, **how)
         for name, _ in self.State.SHAPES:
+            if getattr(before, name).ptr == getattr(after, name).ptr:
+                continue  # does not change
             wp.launch(wait_when_done, dim=(self.batch, self.count), device=self.device, inputs=[
                 getattr(before, name), getattr(moved, name), self.needs, substep, self.clock], outputs=[getattr(after, name)])
 
@@ -1017,7 +1023,7 @@ class _Rollout:
             grids = self.grids[self.window]
             with wp.ScopedCapture(device=self.device, force_module_load=False) as capture:
                 for index in range(GRAPH_SUBSTEPS):
-                    self.clear(grids)
+                    self.refresh(grids)
                     self.advance_one(now, following, moved, grids, material, own_step, own, index, grouped=True)
                     now, following = following, now
                 wp.launch(tick, dim=1, inputs=[self.clock, GRAPH_SUBSTEPS], device=self.device, record_tape=False)
@@ -1029,10 +1035,13 @@ class _Rollout:
                 wp.copy(getattr(own, name), getattr(bodies, name))
         return graph
 
+    def room(self):
+        return tuple(self.State(self.batch, self.count, self.device, False) for _ in range(3))
+
     def advance(self, values, material, step, bodies, start, stop, keep_every=None):
         """Forward only. Returns the final state, or the states before every ``keep_every`` substeps."""
         if self.scratch is None:
-            self.scratch = tuple(self.State(self.batch, self.count, self.device, False) for _ in range(3))
+            self.scratch = self.room()
         if self.window not in self.grids:
             self.grids[self.window] = self._grids(False)
         now, following, moved = self.scratch
@@ -1058,7 +1067,7 @@ class _Rollout:
                 kept.append((substep, now.read()))
             if substep % MEET_SUBSTEPS == 0:
                 self.meet(wp.to_torch(now.x), wp.to_torch(now.v), step)
-            self.clear(grids)
+            self.refresh(grids)
             self.advance_one(now, following, moved, grids, material, step, bodies, substep, grouped=True)
             now, following = following, now
         return kept if keep_every else now.read()

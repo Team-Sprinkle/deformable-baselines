@@ -24,13 +24,14 @@ import torch
 import warp as wp
 
 from .scene_mpm import (
-    ELASTIC, MEET_SUBSTEPS, NOWHERE, TEAM, WINDOW_STEP, Bodies, _Rollout, _State, base_node, bearable, body_velocity,
-    closest_rotation, contact_velocity, distance_to, fits, gather_velocity, lowest_of_team, nearest_part, normal_of, pulled,
-    spline, sum_of_team, touches_any, yielded,
+    ELASTIC, MEET_SUBSTEPS, TEAM, WINDOW_STEP, Bodies, _Rollout, _State, base_node, bearable, body_velocity,
+    closest_rotation, contact_velocity, distance_to, fits, gather_velocity, nearest_part, normal_of, pulled,
+    spline, touches_any, yielded,
 )
 
 NEIGHBOURS = 2.0  # cells; what was closer in the first frame shares nodes and is held apart by its stiffness
 FARTHEST_M = 0.012  # looking farther for particles that may meet soon would cost too much
+SPARE_M = 0.002  # least room in the lists of particles that may meet
 CELLS = 64  # in each direction of the table in which particles look for others; farther ones start over at 0
 PUSH_OUT = 0.5  # m/s
 STICK, DAMP = 0.5, 0.5  # stiffness and damping of the friction spring, over the most that one substep can take
@@ -112,11 +113,12 @@ def cell_of(at: wp.vec3):
 
 @wp.kernel(enable_backward=False)
 def find_meeting(
-    starts: wp.array(dtype=int), sorted_ids: wp.array(dtype=int), width: float, points: wp.array(dtype=wp.vec3), v: wp.array2d(dtype=wp.vec3), drift: wp.array(dtype=wp.vec3), reference: wp.array2d(dtype=wp.vec3), volume: wp.array2d(dtype=float),
-    active: wp.array2d(dtype=int), widest: float, fastest: float, ahead: float, neighbours: float,
+    starts: wp.array(dtype=int), sorted_ids: wp.array(dtype=int), width: float, points: wp.array(dtype=wp.vec3), sorted_points: wp.array(dtype=wp.vec3), v: wp.array2d(dtype=wp.vec3), drift: wp.array(dtype=wp.vec3), reference: wp.array2d(dtype=wp.vec3), volume: wp.array2d(dtype=float),
+    active: wp.array2d(dtype=int), widest: float, fastest: float, ahead: float, spare: float, neighbours: float,
     others: wp.array3d(dtype=int), count_of: wp.array2d(dtype=int), most: wp.array(dtype=int),
 ):
-    """List for each particle those that were no neighbours and could touch it within the time ``ahead``."""
+    """List for each particle those that were no neighbours and could touch it within the time ``ahead``, or, with
+    ``spare`` room, before the two have come closer by that."""
     b, p = wp.tid()
     count = reference.shape[1]
     count_of[b, p] = 0
@@ -124,16 +126,22 @@ def find_meeting(
         return
     at = points[b * count + p]
     reach = wp.min(widest + (wp.length(v[b, p] - drift[b]) + fastest) * ahead, FARTHEST_M)
+    if spare > 0.0:
+        reach = widest + spare
     found = int(0)
     for near_cell in range(27):
         cell = cell_of(at / width + wp.vec3(float(near_cell // 9 - 1), float(near_cell // 3 % 3 - 1), float(near_cell % 3 - 1)))
         for place in range(starts[cell], starts[cell + 1]):
-            other = sorted_ids[place]
-            apart = wp.length_sq(points[other] - at)
-            if apart < reach * reach and other // count == b:
+            apart = wp.length_sq(sorted_points[place] - at)
+            if apart < reach * reach:
+                other = sorted_ids[place]
+                if other // count != b:
+                    continue
                 q = other % count
                 if wp.length_sq(reference[b, q] - reference[b, p]) > neighbours * neighbours:
                     near = widest + wp.length(v[b, q] - v[b, p]) * ahead
+                    if spare > 0.0:
+                        near = reach
                     if apart < near * near:
                         if found < others.shape[2]:
                             others[b, p, found] = q
@@ -297,79 +305,130 @@ def particles_to_places(
                 wp.atomic_add(moment, b, base[0] + i, base[1] + j, base[2] + k, weight * (x[b, p] + moved * offset))
 
 
+@wp.func_native("""
+#if defined(__CUDA_ARCH__)
+    for (int far = 16; far > 0; far >>= 1)
+        for (int a = 0; a < 3; ++a) value[a] += __shfl_xor_sync(0xffffffffu, value[a], far);
+#endif
+    return value;
+""")
+def sum_of_three(value: wp.vec3) -> wp.vec3:
+    """``sum_of_team`` for three numbers."""
+    ...
+
+
 @wp.kernel(enable_backward=False)
 def teams_to_places(
+    teams: wp.array3d(dtype=int), weigh: int,
     reference: wp.array2d(dtype=wp.vec3), x: wp.array2d(dtype=wp.vec3), v: wp.array2d(dtype=wp.vec3), C: wp.array2d(dtype=wp.mat33), F: wp.array2d(dtype=wp.mat33), natural: wp.array2d(dtype=wp.mat33),
     active: wp.array2d(dtype=int), volume: wp.array2d(dtype=float), initial: wp.array2d(dtype=wp.mat33), mu: wp.array2d(dtype=float), lam: wp.array2d(dtype=float),
     step: wp.array(dtype=float), density: wp.array(dtype=float), dx: float, corner: wp.array(dtype=wp.vec3i), lost: wp.array(dtype=int),
     momentum: wp.array4d(dtype=wp.vec3), mass: wp.array4d(dtype=float), moment: wp.array4d(dtype=wp.vec3),
 ):
-    """``particles_to_places`` for teams of 32 threads, as in ``teams_to_grid``."""
+    """``particles_to_places`` for teams of 32 threads. All particles of a team write to the same 27 nodes, see ``by_cell``.
+
+    The mass of the nodes is the same in every substep, and is only added up to ``weigh`` them.
+    """
     b, team, lane = wp.tid()
-    p = team * TEAM + lane
+    leader = teams[b, team, 0]
+    if leader < 0:
+        return
     inv_dx = 1.0 / dx
-    here = p < reference.shape[1]
-    if here:
-        here = active[b, p] != 0
-    base = wp.vec3i(NOWHERE, NOWHERE, NOWHERE)
+    place = base_node(reference[b, leader], inv_dx)
+    base = place - corner[b]
+    if not fits(base, mass.shape[1], mass.shape[2], mass.shape[3]):
+        lost[0] = 1
+        return
+    p = teams[b, team, lane]
     fx = wp.vec3(0.0)
     heavy = float(0.0)
     velocity = wp.vec3(0.0)
     at = wp.vec3(0.0)
     turn = wp.mat33(0.0)
     moved = wp.mat33(0.0)
-    if here:
-        place = base_node(reference[b, p], inv_dx)
-        here = fits(place - corner[b], mass.shape[1], mass.shape[2], mass.shape[3])
-        if here:
-            base = place - corner[b]
-            fx = reference[b, p] * inv_dx - wp.vec3(float(place[0]), float(place[1]), float(place[2]))
-            heavy = volume[b, p] * density[b]
-            velocity = v[b, p]
-            at = x[b, p]
-            turn = C[b, p] - nominal_stress(F[b, p], closest_rotation(F[b, p]), natural[b, p], initial[b, p], mu[b, p], lam[b, p]) * (4.0 * inv_dx * inv_dx * step[b] / density[b])
-            moved = F[b, p] * wp.inverse(natural[b, p])
-        else:
-            lost[0] = 1
+    if p >= 0:
+        fx = reference[b, p] * inv_dx - wp.vec3(float(place[0]), float(place[1]), float(place[2]))
+        heavy = volume[b, p] * density[b]
+        velocity = v[b, p]
+        at = x[b, p]
+        turn = C[b, p] - nominal_stress(F[b, p], closest_rotation(F[b, p]), natural[b, p], initial[b, p], mu[b, p], lam[b, p]) * (4.0 * inv_dx * inv_dx * step[b] / density[b])
+        moved = F[b, p] * wp.inverse(natural[b, p])
     w = spline(fx)
-    low = lowest_of_team(base)
-    first = base - low
-    near = here and first[0] <= 3 and first[1] <= 3 and first[2] <= 3
-    most = wp.vec3i(0, 0, 0)
-    if near:
-        most = wp.vec3i(-first[0], -first[1], -first[2])
-    most = lowest_of_team(most)
-    if low[0] < NOWHERE:
-        for i in range(3 - most[0]):
-            for j in range(3 - most[1]):
-                for k in range(3 - most[2]):
-                    a = i - first[0]
-                    c = j - first[1]
-                    d = k - first[2]
-                    add = wp.vec4(0.0, 0.0, 0.0, 0.0)
-                    add_at = wp.vec4(0.0, 0.0, 0.0, 0.0)
-                    if near and a >= 0 and a < 3 and c >= 0 and c < 3 and d >= 0 and d < 3:
-                        weight = heavy * w[a, 0] * w[c, 1] * w[d, 2]
-                        offset = (wp.vec3(float(a), float(c), float(d)) - fx) * dx
-                        push = weight * (velocity + turn * offset)
-                        spot = weight * (at + moved * offset)
-                        add = wp.vec4(push[0], push[1], push[2], weight)
-                        add_at = wp.vec4(spot[0], spot[1], spot[2], 0.0)
-                    total = sum_of_team(add)
-                    total_at = sum_of_team(add_at)
-                    if lane == 0 and total[3] > 0.0:
-                        wp.atomic_add(momentum, b, low[0] + i, low[1] + j, low[2] + k, wp.vec3(total[0], total[1], total[2]))
-                        wp.atomic_add(mass, b, low[0] + i, low[1] + j, low[2] + k, total[3])
-                        wp.atomic_add(moment, b, low[0] + i, low[1] + j, low[2] + k, wp.vec3(total_at[0], total_at[1], total_at[2]))
-    if here and not near:
-        for i in range(3):
-            for j in range(3):
-                for k in range(3):
-                    weight = heavy * w[i, 0] * w[j, 1] * w[k, 2]
-                    offset = (wp.vec3(float(i), float(j), float(k)) - fx) * dx
-                    wp.atomic_add(momentum, b, base[0] + i, base[1] + j, base[2] + k, weight * (velocity + turn * offset))
-                    wp.atomic_add(mass, b, base[0] + i, base[1] + j, base[2] + k, weight)
-                    wp.atomic_add(moment, b, base[0] + i, base[1] + j, base[2] + k, weight * (at + moved * offset))
+    for i in range(3):
+        for j in range(3):
+            for k in range(3):
+                weight = heavy * w[i, 0] * w[j, 1] * w[k, 2]
+                offset = (wp.vec3(float(i), float(j), float(k)) - fx) * dx
+                push = weight * (velocity + turn * offset)
+                spot = weight * (at + moved * offset)
+                total = sum_of_three(push)
+                total_at = sum_of_three(spot)
+                if weigh != 0:
+                    all_of_it = sum_of_three(wp.vec3(weight, 0.0, 0.0))
+                    if lane == 0:
+                        wp.atomic_add(mass, b, base[0] + i, base[1] + j, base[2] + k, all_of_it[0])
+                if lane == 0:
+                    wp.atomic_add(momentum, b, base[0] + i, base[1] + j, base[2] + k, total)
+                    wp.atomic_add(moment, b, base[0] + i, base[1] + j, base[2] + k, total_at)
+
+
+@wp.kernel(enable_backward=False)
+def weigh_places(
+    reference: wp.array2d(dtype=wp.vec3), active: wp.array2d(dtype=int), volume: wp.array2d(dtype=float), density: wp.array(dtype=float), dx: float, corner: wp.array(dtype=wp.vec3i),
+    mass: wp.array4d(dtype=float),
+):
+    """Mass of the nodes, which is the same in every substep."""
+    b, p = wp.tid()
+    if active[b, p] == 0 or volume[b, p] == 0.0:
+        return
+    inv_dx = 1.0 / dx  # rounded as in ``teams_to_places``, for nodes of which particles hold next to nothing
+    place = base_node(reference[b, p], inv_dx)
+    base = place - corner[b]
+    if not fits(base, mass.shape[1], mass.shape[2], mass.shape[3]):
+        return
+    heavy = volume[b, p] * density[b]
+    w = spline(reference[b, p] * inv_dx - wp.vec3(float(place[0]), float(place[1]), float(place[2])))
+    for i in range(3):
+        for j in range(3):
+            for k in range(3):
+                wp.atomic_add(mass, b, base[0] + i, base[1] + j, base[2] + k, heavy * w[i, 0] * w[j, 1] * w[k, 2])
+
+
+def used_places(teams: torch.Tensor, reference: torch.Tensor, corner: torch.Tensor, dx: float) -> torch.Tensor:
+    """Nodes (B, K, 3) of the window that the ``teams`` write to; -1 where a scene has fewer."""
+    scene, team = (teams[..., 0] >= 0).nonzero(as_tuple=True)
+    base = (reference[scene, teams[scene, team, 0].long()] * (1.0 / dx) - 0.5).long() - corner[scene]
+    three = torch.arange(3, device=base.device)
+    nodes = (base[:, None] + torch.cartesian_prod(three, three, three)).flatten(0, 1)
+    nodes = torch.cat((scene.repeat_interleave(27)[:, None], nodes), 1).unique(dim=0)
+    many = nodes[:, 0].bincount(minlength=len(teams))
+    place = torch.arange(len(nodes), device=base.device) - (many.cumsum(0) - many)[nodes[:, 0]]
+    used = torch.full((len(teams), int(many.max()), 3), -1, dtype=torch.int32, device=base.device)
+    used[nodes[:, 0], place] = nodes[:, 1:].int()
+    return used
+
+
+def by_cell(reference: torch.Tensor, there: torch.Tensor, dx: float) -> torch.Tensor:
+    """Teams (B, K, 32) of particles that write to the same nodes for the whole rollout; -1 where a team has room left."""
+    batch, count = there.shape
+    cell = (reference.nan_to_num(nan=0.0) * (1.0 / dx) - 0.5).long()  # as in ``base_node``
+    cell = cell - torch.where(there[..., None], cell, 2**20).flatten(0, 1).amin(0)
+    size = (torch.where(there[..., None], cell, 0).flatten(0, 1).amax(0) + 1).tolist()
+    scene = torch.arange(batch, device=there.device)[:, None]
+    key = (((scene * size[0] + cell[..., 0]) * size[1] + cell[..., 1]) * size[2] + cell[..., 2])[there]
+    particle = torch.arange(count, device=there.device).expand(batch, count)[there]
+    order = key.argsort(stable=True)
+    _, number, many = torch.unique_consecutive(key[order], return_inverse=True, return_counts=True)
+    first = many.cumsum(0) - many
+    inside = torch.arange(len(order), device=there.device) - first[number]
+    needed = (many + TEAM - 1) // TEAM
+    team = (needed.cumsum(0) - needed)[number] + inside // TEAM
+    owner = scene.expand(batch, count)[there][order]
+    begin = torch.full((batch,), 2**62, device=there.device).scatter_reduce(0, owner, team, "amin")
+    team = team - begin[owner]
+    teams = torch.full((batch, int(team.max()) + 1, TEAM), -1, dtype=torch.int32, device=there.device)
+    teams[owner, team, inside % TEAM] = particle[order].int()
+    return teams
 
 
 @wp.kernel
@@ -402,6 +461,45 @@ def update_places(
         velocity[b, i, j, k] = free
 
 
+@wp.kernel(enable_backward=False)
+def update_used_places(
+    used: wp.array2d(dtype=wp.vec3i),
+    momentum: wp.array4d(dtype=wp.vec3), mass: wp.array4d(dtype=float), moment: wp.array4d(dtype=wp.vec3),
+    gravity: wp.array(dtype=wp.vec3), plane_point: wp.array(dtype=wp.vec3), plane_normal: wp.array(dtype=wp.vec3),
+    s: Bodies, step: wp.array(dtype=float), substep: int, clock: wp.array(dtype=int), dx: float, density: wp.array(dtype=float),
+    plane_friction: wp.array(dtype=float), touched: wp.array4d(dtype=float),
+    yield_stress: wp.array(dtype=float), viscosity: wp.array(dtype=float), particle_volume: float,
+    velocity: wp.array4d(dtype=wp.vec3),
+):
+    """``update_places`` for the nodes that the object uses. It leaves the sums empty for the next substep."""
+    b, n = wp.tid()
+    at = used[b, n]
+    if at[0] < 0:
+        return
+    i = at[0]
+    j = at[1]
+    k = at[2]
+    m = mass[b, i, j, k]
+    if m <= 1.0e-12 * density[b]:
+        velocity[b, i, j, k] = wp.vec3(0.0)
+    else:
+        node = moment[b, i, j, k] / m
+        free = momentum[b, i, j, k] / m + step[b] * gravity[b]
+        if touched[b, i, j, k] > 0.0:
+            now = float(clock[0] + substep) * step[b]
+            q = nearest_part(s, b, node, now)
+            velocity[b, i, j, k] = pulled(
+                free, body_velocity(s, b, q, node, now), normal_of(s, b, q, node, now), m * particle_volume, touched[b, i, j, k] / m,
+                yield_stress[b], viscosity[b], dx, step[b])
+        elif wp.length_sq(plane_normal[b]) > 0.5 and wp.dot(node - plane_point[b], plane_normal[b]) <= ROUNDING * dx:
+            velocity[b, i, j, k] = contact_velocity(free, plane_normal[b], plane_friction[b])
+        else:
+            velocity[b, i, j, k] = free
+    momentum[b, i, j, k] = wp.vec3(0.0)
+    moment[b, i, j, k] = wp.vec3(0.0)
+    touched[b, i, j, k] = 0.0
+
+
 @wp.kernel
 def move_with_reference(
     x: wp.array2d(dtype=wp.vec3), F: wp.array2d(dtype=wp.mat33), natural: wp.array2d(dtype=wp.mat33), active: wp.array2d(dtype=int),
@@ -428,6 +526,41 @@ def move_with_reference(
         natural_out[b, p] = natural[b, p]
 
 
+@wp.kernel(enable_backward=False)
+def gather_and_move(
+    reference: wp.array2d(dtype=wp.vec3), x: wp.array2d(dtype=wp.vec3), F: wp.array2d(dtype=wp.mat33), natural: wp.array2d(dtype=wp.mat33), active: wp.array2d(dtype=int),
+    velocity: wp.array4d(dtype=wp.vec3), corner: wp.array(dtype=wp.vec3i), step: wp.array(dtype=float), dx: float, upper: wp.vec3,
+    x_out: wp.array2d(dtype=wp.vec3), v_out: wp.array2d(dtype=wp.vec3), C_out: wp.array2d(dtype=wp.mat33), F_out: wp.array2d(dtype=wp.mat33),
+):
+    """``gather_velocity`` and ``move_with_reference`` for elastic objects, whose natural shape does not change."""
+    b, p = wp.tid()
+    if active[b, p] == 0:
+        x_out[b, p] = x[b, p]
+        F_out[b, p] = F[b, p]
+        return
+    inv_dx = 1.0 / dx
+    place = base_node(reference[b, p], inv_dx)
+    base = place - corner[b]
+    new_v = wp.vec3(0.0)
+    new_C = wp.mat33(0.0)
+    if fits(base, velocity.shape[1], velocity.shape[2], velocity.shape[3]):
+        fx = reference[b, p] * inv_dx - wp.vec3(float(place[0]), float(place[1]), float(place[2]))
+        w = spline(fx)
+        for i in range(3):
+            for j in range(3):
+                for k in range(3):
+                    g = w[i, 0] * w[j, 1] * w[k, 2] * velocity[b, base[0] + i, base[1] + j, base[2] + k]
+                    new_v += g
+                    new_C += wp.outer(g, wp.vec3(float(i), float(j), float(k)) - fx)
+        new_C = new_C * (4.0 * inv_dx)
+    v_out[b, p] = new_v
+    C_out[b, p] = new_C
+    moved = x[b, p] + step[b] * new_v
+    x_out[b, p] = wp.vec3(
+        wp.clamp(moved[0], 2.0 * dx, upper[0]), wp.clamp(moved[1], 2.0 * dx, upper[1]), wp.clamp(moved[2], 2.0 * dx, upper[2]))
+    F_out[b, p] = F[b, p] + step[b] * new_C * natural[b, p]
+
+
 class _ReferenceState(_State):
     SHAPES = (*_State.SHAPES, ("natural", wp.mat33))
 
@@ -441,9 +574,11 @@ class ReferenceRollout(_Rollout):
     modules = (*_Rollout.modules, __name__)
     variant = None  # room in the lists of particles that may meet now
     others = None
+    spare = 0.0  # metres by which two particles may come closer before the lists are made anew
 
     def begin(self, x0, moving, start):
         self.reference = (x0 - self.origin[:, None]).contiguous()
+        self.teams = wp.from_torch(by_cell(self.reference, self.active_mask & (wp.to_torch(self.volume) > 0), self.config.dx).contiguous(), dtype=wp.int32)
         mask, dx = self.active_mask[..., None], self.config.dx
         big = torch.tensor(torch.inf, device=x0.device)
         first = torch.floor(torch.where(mask, self.reference, big).amin(1) / dx) - 1
@@ -459,6 +594,14 @@ class ReferenceRollout(_Rollout):
 
     def parts(self, mu, lam):
         return *super().parts(mu, lam), (self.reference, wp.vec3)
+
+    def room(self):
+        """States for a forward run. They share the natural shape where nothing flows."""
+        states = super().room()
+        if bool((wp.to_torch(self.yield_stress) >= ELASTIC).all()):
+            for state in states[1:]:
+                state.natural = states[0].natural
+        return states
 
     def around(self, frame, x, v):
         return self.fixed_window
@@ -486,7 +629,18 @@ class ReferenceRollout(_Rollout):
         drift = (v * mask).sum(1) / mask.sum(1).clamp_min(1)
         fastest = float(((v - drift[:, None]) * mask).norm(dim=-1).max())
         ahead = 1.5 * MEET_SUBSTEPS * float(wp.to_torch(step).max())
-        reach = min(self.widest + 2 * fastest * ahead, FARTHEST_M) if math.isfinite(fastest) else FARTHEST_M
+        # The lists hold while no two particles can have come closer by the room they were made with. Fast scenes would
+        # need too much room, and are searched every time, for the pairs that are quick enough to meet.
+        closer = 2 * fastest * ahead
+        if self.spare:
+            gone = (x - self.listed_at) * mask
+            gone = gone - (gone.sum(1) / mask.sum(1).clamp_min(1))[:, None]
+            if closer + 2 * float((gone * mask).norm(dim=-1).max()) <= self.spare:
+                return
+        room = max(2 * closer, SPARE_M)
+        self.spare = room if self.widest + room <= FARTHEST_M else 0.0
+        self.listed_at = x.clone()
+        reach = self.widest + self.spare if self.spare else min(self.widest + closer, FARTHEST_M) if math.isfinite(fastest) else FARTHEST_M
         # Particles in the order of their cells, and where each cell starts. Those that cannot touch come last. Not
         # Warp's own HashGrid: in version 1.8.1 a run after one that built it fails with an illegal memory access.
         points = (x + self.shift).flatten(0, 1).contiguous()
@@ -494,12 +648,12 @@ class ReferenceRollout(_Rollout):
         cell = ((x_cell * CELLS + y_cell) * CELLS + z_cell).masked_fill(~self.there.flatten(), CELLS**3)
         order = cell.argsort()
         starts = torch.cat((cell.new_zeros(1), torch.bincount(cell, minlength=CELLS**3 + 1).cumsum(0)))
-        table = wp.from_torch(starts.int(), dtype=wp.int32), wp.from_torch(order.int(), dtype=wp.int32), reach, wp.from_torch(points, dtype=wp.vec3)
+        table = wp.from_torch(starts.int(), dtype=wp.int32), wp.from_torch(order.int(), dtype=wp.int32), reach, wp.from_torch(points, dtype=wp.vec3), wp.from_torch(points[order].contiguous(), dtype=wp.vec3)
         while True:
             self.most.zero_()
             wp.launch(find_meeting, dim=(self.batch, self.writers), device=self.device, record_tape=False, inputs=[
                 *table, wp.from_torch(v.contiguous(), dtype=wp.vec3), wp.from_torch(drift.contiguous(), dtype=wp.vec3), self.neighbourhood,
-                self.volume, self.active, self.widest, fastest, ahead, NEIGHBOURS * c.dx, self.others, self.count_of, self.most])
+                self.volume, self.active, self.widest, fastest, ahead, self.spare, NEIGHBOURS * c.dx, self.others, self.count_of, self.most])
             most, room = int(self.most.numpy()[0]), self.others.shape[2]
             if most <= room:
                 break
@@ -508,6 +662,10 @@ class ReferenceRollout(_Rollout):
 
     def _grids(self, grad):
         momentum, mass, velocity, touched = super()._grids(grad)
+        if not grad and wp.get_device(self.device).is_cuda:
+            wp.launch(weigh_places, dim=(self.batch, self.writers), device=self.device, record_tape=False, inputs=[
+                wp.from_torch(self.reference, dtype=wp.vec3), self.active, self.volume, self.density, self.config.dx, self.corner], outputs=[mass])
+            self.used = wp.from_torch(used_places(wp.to_torch(self.teams), self.reference, self.fixed_window[0].long(), self.config.dx).contiguous(), dtype=wp.vec3i)
         pushed = wp.zeros((self.batch, self.count), dtype=wp.vec3, device=self.device, requires_grad=grad)
         return momentum, mass, velocity, wp.zeros_like(momentum, requires_grad=grad), pushed, wp.zeros_like(pushed, requires_grad=grad), touched
 
@@ -516,6 +674,11 @@ class ReferenceRollout(_Rollout):
         momentum, mass, _, moment, _, _, touched = grids
         for sums in (momentum, mass, moment, touched):
             sums.zero_()
+
+    def refresh(self, grids):
+        """``clear`` for a forward run. On the GPU ``update_used_places`` has done it, and the mass stays as ``_grids`` weighed it."""
+        if not wp.get_device(self.device).is_cuda:
+            self.clear(grids)
 
     def step(self, before, after, grids, material, step, bodies, substep, grouped=False, tape=None):
         c, (momentum, mass, velocity, moment, pushed, held, touched), (mu, lam, reference) = self.config, grids, material
@@ -535,15 +698,22 @@ class ReferenceRollout(_Rollout):
             flying = held
         values = [reference, before.x, flying, before.C, before.F, before.natural, self.active, self.volume, self.initial, mu, lam, step, self.density, c.dx, self.corner, self.lost]
         if teams:
-            wp.launch_tiled(teams_to_places, dim=(self.batch, math.ceil(self.writers / TEAM)), block_dim=TEAM, device=self.device,
-                            inputs=values, outputs=[momentum, mass, moment], record_tape=False)
+            wp.launch_tiled(teams_to_places, dim=self.teams.shape[:2], block_dim=TEAM, device=self.device,
+                            inputs=[self.teams, int(tape is not None), *values], outputs=[momentum, mass, moment], record_tape=False)
             if tape is not None:
                 tape.record_launch(particles_to_places, (self.batch, self.writers), 0, values, [momentum, mass, moment], self.device, block_dim=256)
         else:
             wp.launch(particles_to_places, dim=(self.batch, self.writers), device=self.device, inputs=values, outputs=[momentum, mass, moment])
-        wp.launch(update_places, dim=(self.batch, *self.window), device=self.device, inputs=[
-            momentum, mass, moment, self.gravity, self.plane_point, self.plane_normal, bodies, step, substep, self.clock, c.dx, self.density,
-            self.plane_friction, touched, self.yield_stress, self.viscosity, c.particle_volume_m3], outputs=[velocity])
+        sums = [momentum, mass, moment, self.gravity, self.plane_point, self.plane_normal, bodies, step, substep, self.clock, c.dx, self.density,
+                self.plane_friction, touched, self.yield_stress, self.viscosity, c.particle_volume_m3]
+        if teams and tape is None:
+            wp.launch(update_used_places, dim=self.used.shape, device=self.device, inputs=[self.used, *sums], outputs=[velocity])
+        else:
+            wp.launch(update_places, dim=(self.batch, *self.window), device=self.device, inputs=sums, outputs=[velocity])
+        if before.natural.ptr == after.natural.ptr:
+            wp.launch(gather_and_move, dim=(self.batch, self.count), device=self.device, inputs=[
+                reference, before.x, before.F, before.natural, self.active, velocity, self.corner, step, c.dx, self.upper], outputs=[after.x, after.v, after.C, after.F])
+            return
         by_teams = tape is not None and teams
         wp.launch(gather_velocity, dim=(self.batch, self.count), device=self.device, record_tape=not by_teams,
                   inputs=[reference, self.active, velocity, c.dx, self.corner], outputs=[after.v, after.C])
