@@ -651,9 +651,17 @@ class DifferentiableMPM(nn.Module):
         fixed_nu: float | None = None,
         material_sequences: Sequence[Sequence[str]] | None = None,
         known_materials: Mapping[str, Mapping[str, Mapping[str, float]]] | None = None,
+        known_density: Mapping[str, Mapping[str, float]] | None = None,
         gaussian_rollout: bool = True,
     ):
+        """``known_density[dataset][sequence]`` in kg/m3 goes with a predicted material, as motion only tells E over density."""
         super().__init__()
+        if known_density is not None and known_materials is not None:
+            raise ValueError("known_materials already name the density")
+        self.known_density = None if known_density is None else {
+            (source, name): float(value) for source, entries in known_density.items() for name, value in entries.items()}
+        if self.known_density is not None and not all(0 < value < math.inf for value in self.known_density.values()):
+            raise ValueError("Every known density must be positive")
         base = config or EMPMSimulatorConfig()
         if (base.E_per_point or base.nu_per_point) and (base.gaussian_initialization != "observed_surface" or not gaussian_rollout):
             raise ValueError("A material for every point needs gaussian_initialization 'observed_surface', where recorded points have pixels")
@@ -669,10 +677,20 @@ class DifferentiableMPM(nn.Module):
             if gaussian_rollout and not self.fit_material_directly else None
         )
 
+    def material(self, backend_output: Mapping[str, Any], batch: Mapping[str, Any]) -> dict[str, torch.Tensor]:
+        """What the simulator has to know about the material of each object."""
+        material = self.material_head(batch if self.material_from_batch else backend_output)
+        if self.known_density is not None:
+            keys = list(zip(batch["dataset_name"], batch["sequence_id"], strict=True))
+            if missing := [key for key in keys if key not in self.known_density]:
+                raise KeyError(f"No known density for {missing}")
+            material["empm_density"] = material["empm_E_mpa"].new_tensor([self.known_density[key] for key in keys], dtype=torch.float32)
+        return material
+
     def forward(
         self, backend_output: Mapping[str, Any], batch: Mapping[str, Any]
     ) -> dict[str, torch.Tensor]:
-        material = self.material_head(batch if self.material_from_batch else backend_output)
+        material = self.material(backend_output, batch)
         material_backend = dict(backend_output)
         material_backend.update(material)
         recorded = batch["rollout"]["object_points_m"] is not None

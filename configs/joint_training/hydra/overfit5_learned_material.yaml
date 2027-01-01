@@ -19,6 +19,14 @@ dataloader:
     deform360: 5
 mpm:
   fixed_nu: 0.3
+  # kg/m3, typical and not weighed. Motion tells E only over density, so that a wrong one makes E wrong by as much.
+  known_density:
+    deform360:
+      001-rope/episode_4: 700.0
+      006-fur/episode_3: 150.0
+      042-necktie-cloth/episode_4: 400.0
+      071-climbing-rope/episode_8: 900.0
+      163-bear/episode_5: 100.0
 optimizer:
   parameter_groups:
     youngs_modulus:

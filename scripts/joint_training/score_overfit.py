@@ -149,7 +149,7 @@ def main() -> None:
             for trained, _ in clips:
                 with torch.autocast("cuda", dtype=torch.bfloat16):
                     out = model.backend(trained)
-                    simulator({**out, **model.mpm.material_head(out)}, trained)
+                    simulator({**out, **model.mpm.material(out, trained)}, trained)
         unknown = model.load_state_dict(saved["model"], strict=False).unexpected_keys
         if unknown:
             raise ValueError(f"{path} does not fit its own settings: {unknown[:3]}")
@@ -158,11 +158,11 @@ def main() -> None:
             sequence = clip["sequence_id"][0]
             with torch.autocast("cuda", dtype=torch.bfloat16):
                 out = model.backend(clip)
-                material = model.mpm.material_head(out)
+                material = model.mpm.material(out, clip)
                 result = simulator({**out, **material}, clip)
                 if sequence not in scores.setdefault("one E", {}):
                     start = torch.full_like(material["empm_E_mpa"].float(), simulator.config.E_mpa_bias)
-                    plain = simulator({**out, "empm_E_mpa": start, "empm_nu": material["empm_nu"]}, clip)
+                    plain = simulator({**out, **{key: value for key, value in material.items() if not key.endswith("_per_gaussian")}, "empm_E_mpa": start}, clip)
                     trained_mm, after_mm = errors_mm(plain, clip, frames)
                     scores["one E"][sequence] = {"trained_mm": trained_mm, "after_mm": after_mm}
             used = surface(clip)

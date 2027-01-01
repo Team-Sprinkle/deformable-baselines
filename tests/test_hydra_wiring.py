@@ -256,3 +256,16 @@ def test_the_total_lagrangian_solver_is_the_default() -> None:
     assert mpm.total_lagrangian is EMPMSimulatorConfig.total_lagrangian is True
     assert (mpm.self_contact, mpm.start_in_equilibrium, mpm.body_contact, mpm.cfl, mpm.measured_step) == (True, False, "follow", 0.45, True)
     assert EMPMSimulatorConfig.measured_step
+
+
+def test_the_density_of_every_overfitted_object_comes_from_the_config() -> None:
+    import torch
+
+    cfg = compose_cfg(config_name="overfit5_learned_material", overrides=["device=cpu"])
+    mpm = ModuleFactory(cfg)._instantiate(cfg.mpm)
+    backend = {"E_mu": torch.zeros(2, 1), "nu_mu": torch.zeros(2, 1), "phys_logits": torch.zeros(2, 14), "pixel_features": torch.zeros(2, 3, mpm.material_head.config.pixel_feature_dim)}
+    batch = {"dataset_name": ["deform360"] * 2, "sequence_id": ["006-fur/episode_3", "163-bear/episode_5"]}
+    torch.testing.assert_close(mpm.material(backend, batch)["empm_density"], torch.tensor([150.0, 100.0]))
+    batch["sequence_id"][0] = "unknown"
+    with pytest.raises(KeyError, match="No known density"):
+        mpm.material(backend, batch)
