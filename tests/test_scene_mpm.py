@@ -593,3 +593,67 @@ def test_what_lies_on_another_object_neither_sinks_nor_creeps(total_lagrangian) 
         y = simulate(x[None], values(1e5), values(0.3), s, config, objects=objects[None])["positions"][0]
         moved = (y[-1] - y[0])[objects == 1].mean(0) - (y[-1] - y[0])[objects == 0].mean(0)
         assert moved.abs().max() < most
+
+
+def stuck(pascal):
+    """The strength of the bond between the objects 0 and 1."""
+    return torch.as_tensor(pascal, device=CUDA).float() * (1 - torch.eye(2, device=CUDA))[None]
+
+
+def torn(frames, lift):
+    """Fingers hold the lower end of one block and the upper end of another on top of it, which they pull up."""
+    s = scene(frames, boxes=[(0.012, 0.005, FINGER)] * 4, gravity=(0.0, 0.0, 0.0), interval=1 / 30)
+    for index, (y, z, n) in enumerate(((0.005, 0.00125, 1.0), (0.005, 0.01875, -1.0), (0.055, 0.00125, 1.0), (0.055, 0.01875, -1.0))):
+        s.body_position[:, :, index] = torch.tensor([0.01, y, z - n * FINGER], device=CUDA)
+        if index > 1:
+            s.body_position[:, :, index, 1] += torch.linspace(0, lift, frames, device=CUDA)
+    return s
+
+
+@pytest.mark.parametrize("total_lagrangian", [False, True])
+def test_a_bond_holds_up_to_its_strength_and_then_lets_go_for_good(total_lagrangian) -> None:
+    config = SceneMPMConfig(dx=0.01, density=500.0, cfl=0.45, total_lagrangian=total_lagrangian, measured_step=total_lagrangian)
+    x = torch.cat((block((0.02, 0.03, 0.02)), block((0.02, 0.03, 0.02), low=(0.0, 0.03, 0.0))))
+    objects = (x[:, 1] > 0.03).long()
+    run = lambda s, **told: simulate(x[None], values(1e5), values(0.3), s, config, **told)["positions"][0]
+    whole = run(torn(7, 0.006))
+    torch.testing.assert_close(run(torn(7, 0.006), objects=objects[None], bond_pa=stuck(1e6)), whole, atol=3e-4, rtol=0)
+    # It is pulled apart beyond its 10 kPa, pushed together again, and does not stick any more.
+    s = torn(19, 0.0)
+    way = torch.cat((torch.linspace(0, 0.008, 7), torch.linspace(0.008, 0, 7)[1:], torch.linspace(0, 0.008, 7)[1:])).to(CUDA)
+    s.body_position[:, :, 2:, 1] += way[None, :, None]
+    y = run(s, objects=objects[None], bond_pa=stuck(1e4))
+    gap = y[:, objects == 1, 1].amin(1) - y[:, objects == 0, 1].amax(1)
+    assert gap[6] > 0.009 and gap[12] < 0.004 and gap[18] > 0.009
+
+
+@pytest.mark.parametrize("total_lagrangian", [False, True])
+def test_a_bond_carries_the_weight_that_hangs_from_it(total_lagrangian) -> None:
+    config = SceneMPMConfig(dx=0.01, density=500.0, cfl=0.45, total_lagrangian=total_lagrangian, measured_step=total_lagrangian)
+    x, objects = stacked()  # the lower block weighs 147 Pa on the 4 cm2 between the two
+    rise = lambda pascal: (lambda y: float((y[-1] - y[0])[objects == 0, 1].mean()))(
+        simulate(x[None], values(1e5), values(0.3), pinched(7, 0.012), config, objects=objects[None], bond_pa=stuck(pascal))["positions"][0])
+    assert rise(2e3) > 0.0118 and abs(rise(100.0)) < 0.001
+
+
+@pytest.mark.parametrize("total_lagrangian", [False, True])
+def test_the_gradient_passes_through_a_bond(total_lagrangian) -> None:
+    config = SceneMPMConfig(dx=0.01, density=500.0, substeps_per_frame=90, segment_substeps=30, total_lagrangian=total_lagrangian)
+    x = torch.cat((block((0.02, 0.03, 0.02)), block((0.02, 0.03, 0.02), low=(0.0, 0.03, 0.0))))
+    objects = (x[:, 1] > 0.03).long()
+
+    def loss(E, pascal):  # E of the upper block
+        y = simulate(x[None], torch.where(objects == 1, E, 1e5)[None], values(0.3), torn(3, 0.002), config, objects=objects[None], bond_pa=stuck(1.0) * pascal)["positions"][0]
+        return (y[1:, objects == 1, 1].mean() + 2 * y[1:, objects == 0, 1].mean()) * 1e3
+
+    def slopes(pascal):
+        E, pascal = torch.tensor(8e4, device=CUDA, requires_grad=True), torch.tensor(pascal, device=CUDA, requires_grad=True)
+        loss(E, pascal).backward()
+        with torch.no_grad():
+            return float(E.grad), float((loss(E * 1.02, pascal) - loss(E * 0.98, pascal)) / (0.04 * E)), float(pascal.grad), float((loss(E, pascal * 1.005) - loss(E, pascal * 0.995)) / (0.01 * pascal))
+
+    of_E, difference, of_bond, _ = slopes(2e5)
+    assert of_E == pytest.approx(difference, rel=0.03) and of_bond == 0  # what holds does not depend on how well
+    if total_lagrangian:  # it breaks; the other solver is too rough there for a difference
+        *_, of_bond, difference = slopes(1e4)
+        assert of_bond == pytest.approx(difference, rel=0.1)
