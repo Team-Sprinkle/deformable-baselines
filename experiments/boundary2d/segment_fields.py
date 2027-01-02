@@ -20,6 +20,8 @@ from scenes import FRAMES, TOP, h
 given = sys.argv if sys.argv[0].endswith("segment_fields.py") else []
 K = int(given[5]) if len(given) > 5 else 20
 KEEP, DECIDE, UNLIKE = 0.1, 0.01, 0.3
+ALIKE = 0.3  # what it costs, in the units of the fit to positions, if no point belongs with its neighbours; without it objects fall to pieces
+TOGETHER = 0.0  # metres within which points learn their group together, 0 for each alone; 0.01 mends cloth, but blurs some borders
 SHARP = math.log(37.0 * (K - 1))  # a point starts with 97% in the group of its cue, however many there are
 MOVE = 0.1 * SHARP / math.log(37.0 * 4)  # learning rate of the groups: a point changes its group in as many steps for any K
 CUES = tuple(given[6].split(";")) if len(given) > 6 else ("truth", "wrong", "wrong, free", "motion", "motion, free", "wrong+motion")
@@ -98,6 +100,12 @@ if __name__ == "__main__":
     for name in ("E", "hold", "inside"): w[name] = math.log(START[name]) + draw(K)
     w["between"] = math.log(START["between"]) + draw(K, K)
     begin = {k: v.clone() for k, v in w.items()}; w = {k: v.float().clone().requires_grad_() for k, v in w.items()}
+    first = w["who"].detach().clone()
+    if TOGETHER:
+        spread = torch.exp(-(torch.cdist(X, X) / TOGETHER) ** 2) * real[:, None] * real[..., None]; spread = spread / spread.sum(-1, keepdim=True).clamp_min(1e-9)
+        w["who"] = torch.zeros_like(first).requires_grad_()
+    def seen(w): return {**w, "who": first + spread @ w["who"]} if TOGETHER else w
+    raw = w
     opt = torch.optim.Adam([{"params": [w[n]], "lr": lr} for n, lr in (("who", MOVE), ("more_E", 0.02), ("E", 0.05), ("hold", 0.25), ("inside", 0.25), ("between", 0.25))])
     learn = together(runs, [lambda s, i=i: s.train[i] for i in range(M)]); many = lambda v: v.repeat(M, *[1] * (v.ndim - 1))
     grip, way, truth = learn[0], f(learn[1]), f(learn[2]); goal = picture(truth, many(real)) if what == "image" else None
@@ -105,14 +113,17 @@ if __name__ == "__main__":
         E, hold, inside, share, between = (v.repeat(count, *[1] * (v.ndim - 1)) for v in values(w))
         return simulate(X.repeat(count, 1, 1), real.repeat(count, 1), E, hold, inside, share, between, grip, way)
     keep = torch.tensor([0.0 if "free" in cue else KEEP for _, cue, _ in runs.items], device=dev); count = real.sum(1)
+    near = (torch.cdist(X, X) < NEAR) & real[:, None] & real[..., None] & ~torch.eye(N, dtype=torch.bool, device=dev)
     best, t0, kept = torch.full((S,), torch.inf, device=dev), time.time(), None
     for i in range(steps + 1):
+        w = seen(raw)
         x = play(w, grip, way)
         fit = ((x - truth).mul(1e3).square().sum(-1) * many(real)[:, None]).sum((1, 2)) / (2 * FRAMES * many(count)) if what == "motion" else (picture(x, many(real)) - goal).square().mean((1, 2)) * 1e3
         fit = fit.view(M, S).mean(0); p = w["who"].softmax(-1)
         mean = lambda v: (v * real).sum(1) / count
         stay = mean(torch.nn.functional.cross_entropy(w["who"].flatten(0, 1), who.flatten(), reduction="none").view(S, N))
-        loss = fit + keep * stay + DECIDE * mean(-(p * (p + 1e-9).log()).sum(-1)) + 0.1 * mean(w["more_E"].square())
+        unit = p / p.norm(dim=-1, keepdim=True); torn = ((1 - unit @ unit.mT) * near).sum((1, 2)) / near.sum((1, 2))
+        loss = fit + keep * stay + ALIKE * torn + DECIDE * mean(-(p * (p + 1e-9).log()).sum(-1)) + 0.1 * mean(w["more_E"].square())
         better = fit.detach() < best; best = torch.where(better, fit.detach(), best)
         kept = {k: torch.where(better.view(-1, *[1] * (v.ndim - 1)), v.detach(), v.detach() if kept is None else kept[k]) for k, v in w.items()}
         if i % 10 == 0 or i == steps:
@@ -120,7 +131,7 @@ if __name__ == "__main__":
             torch.save({"kept": kept, "begin": begin, "cue": who, "best": best, "step": i, "what": what, "items": [(s.name, cue) for s, cue, _ in runs.items]}, out)
         if i == steps: break
         opt.zero_grad(); loss.sum().backward()
-        for name, q in w.items():
+        for name, q in raw.items():
             flat = q.grad.view(S, -1); bad = ~torch.isfinite(flat).all(1)
             if bad.any(): print("BAD gradient", i, name, bad.nonzero()[:, 0].tolist(), flush=True); flat[bad] = 0
             flat *= (5.0 / flat.norm(dim=1, keepdim=True).clamp_min(1e-12)).clamp(max=1.0)
