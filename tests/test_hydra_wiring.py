@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 
 import pytest
+import torch
 import yaml
 from torch import nn
 from omegaconf import OmegaConf
@@ -269,3 +270,19 @@ def test_the_density_of_every_overfitted_object_comes_from_the_config() -> None:
     batch["sequence_id"][0] = "unknown"
     with pytest.raises(KeyError, match="No known density"):
         mpm.material(backend, batch)
+
+
+def test_every_material_value_can_come_from_the_dataset_or_be_predicted_for_every_point() -> None:
+    from joint_training.data.material import MaterialTable
+
+    off = [f"mpm.config.{name}_per_point=false" for name in ("E", "nu", "density", "yield")]
+    for overrides, heads in (([], 4), (off[1:], 1), (off, 0), (["mpm.config.total_lagrangian=false"], 4)):
+        cfg = compose_cfg(config_name="overfit5_per_particle_material", overrides=["device=cpu", *overrides])
+        mpm = ModuleFactory(cfg)._instantiate(cfg.mpm)
+        assert mpm.dataset_material and len({name.split(".")[0] for name, _ in mpm.material_head.named_parameters()}) == heads
+        assert mpm.gaussian.config.total_lagrangian is (not overrides or "total_lagrangian" not in overrides[0])
+    table = MaterialTable(OmegaConf.to_container(cfg.datasets.deform360.materials, resolve=True))
+    learned = compose_cfg(config_name="overfit5_learned_material").mpm.known_density.deform360
+    assert {name: float(table[name]["density_kg_m3"]) for name in table.values} == dict(learned)
+    groups = ModuleFactory(cfg).create_optimizer(torch.nn.ModuleDict({"mpm": mpm})).param_groups
+    assert {group["group_name"]: group["lr"] for group in groups} == {"youngs_modulus": 0.001, "poisson_ratio": 0.001, "density": 0.001, "yield_stress": 0.001}

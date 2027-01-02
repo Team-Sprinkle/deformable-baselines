@@ -357,7 +357,7 @@ class MaterialRegularityLossConfig:
 class MaterialRegularityLoss(nn.Module):
     """What it costs a predicted material to vary within an object and to be unusual.
 
-    ``material_neighbour_loss`` is the mean of |d ln E| + |d nu| / ``nu_unit`` between near points, over ``per_m``. The
+    ``material_neighbour_loss`` is the mean of |d ln E| + |d nu| / ``nu_unit``, and the same as E for density and yield stress, between near points, over ``per_m``. The
     absolute value asks no more for one clear border than for a slow change of the same size.
     ``material_size_loss`` is the mean square of the decades of E and the units of nu away from the usual values.
     Both are zero for what is not predicted point by point. All objects weigh the same.
@@ -385,10 +385,12 @@ class MaterialRegularityLoss(nn.Module):
         config, zero = self.config, _zero(backend_output, mpm_output)
         output = mpm_output or {}
         # In units in which a difference of one counts the same for both.
+        # The usual values are those of the dataset, where it gives any.
         fields = [
-            (output["material_log_E"], 1.0, math.log(config.E_mpa * 1e6), math.log(10.0))] if "material_log_E" in output else []
+            (output[f"material_log_{name}"], 1.0, output.get(f"usual_log_{name}", math.log(config.E_mpa * 1e6)), math.log(10.0))
+            for name in ("E", "density", "yield") if f"material_log_{name}" in output]
         if "material_nu" in output:
-            fields.append((output["material_nu"], config.nu_unit, config.nu, config.nu_unit))
+            fields.append((output["material_nu"], config.nu_unit, output.get("usual_nu", config.nu), config.nu_unit))
         if not fields:
             return {"material_neighbour_loss": zero, "material_size_loss": zero}
         points, mask = output["material_points_m"], output["material_point_mask"]
@@ -399,6 +401,7 @@ class MaterialRegularityLoss(nn.Module):
                     other, real = self._pairs(points[index], mask[index])
                     distance = torch.linalg.vector_norm(points[index][:, None] - points[index][other], dim=-1).clamp_min(1e-3)
                 for value, unit, usual, wide in fields:
+                    usual = usual[index] if isinstance(usual, torch.Tensor) else usual
                     value = value[index].float()
                     change = (value[:, None] - value[other]) / unit
                     change = (change.square() + config.softness**2).sqrt() - config.softness

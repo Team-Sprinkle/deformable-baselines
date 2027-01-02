@@ -161,7 +161,8 @@ def main() -> None:
                 material = model.mpm.material(out, clip)
                 result = simulator({**out, **material}, clip)
                 if sequence not in scores.setdefault("one E", {}):
-                    start = torch.full_like(material["empm_E_mpa"].float(), simulator.config.E_mpa_bias)
+                    E = material["empm_E_mpa"].float()
+                    start = E if model.mpm.dataset_material else torch.full_like(E, simulator.config.E_mpa_bias)
                     plain = simulator({**out, **{key: value for key, value in material.items() if not key.endswith("_per_gaussian")}, "empm_E_mpa": start}, clip)
                     trained_mm, after_mm = errors_mm(plain, clip, frames)
                     scores["one E"][sequence] = {"trained_mm": trained_mm, "after_mm": after_mm}

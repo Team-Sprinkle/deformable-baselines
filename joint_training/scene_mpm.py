@@ -240,7 +240,7 @@ def fits(base: wp.vec3i, x_nodes: int, y_nodes: int, z_nodes: int):
 def particles_to_grid(
     x: wp.array2d(dtype=wp.vec3), v: wp.array2d(dtype=wp.vec3), C: wp.array2d(dtype=wp.mat33), F: wp.array2d(dtype=wp.mat33),
     active: wp.array2d(dtype=int), volume: wp.array2d(dtype=float), initial: wp.array2d(dtype=wp.mat33), mu: wp.array2d(dtype=float), lam: wp.array2d(dtype=float),
-    step: wp.array(dtype=float), density: wp.array(dtype=float), dx: float, corner: wp.array(dtype=wp.vec3i), lost: wp.array(dtype=int),
+    step: wp.array(dtype=float), density: wp.array2d(dtype=float), dx: float, corner: wp.array(dtype=wp.vec3i), lost: wp.array(dtype=int),
     momentum: wp.array4d(dtype=wp.vec3), mass: wp.array4d(dtype=float),
 ):
     b, p = wp.tid()
@@ -257,15 +257,15 @@ def particles_to_grid(
     w = spline(fx)
     # Only volumes relative to each other matter: they scale mass and stress alike.
     share = volume[b, p]
-    turn = C[b, p] - tau * (4.0 * inv_dx * inv_dx * step[b] / density[b])  # the stress acts like one more velocity gradient
+    turn = C[b, p] - tau * (4.0 * inv_dx * inv_dx * step[b] / density[b, p])  # the stress acts like one more velocity gradient
     for i in range(3):
         for j in range(3):
             for k in range(3):
                 offset = (wp.vec3(float(i), float(j), float(k)) - fx) * dx
                 weight = share * w[i, 0] * w[j, 1] * w[k, 2]
                 wp.atomic_add(momentum, b, base[0] + i, base[1] + j, base[2] + k,
-                              weight * density[b] * (v[b, p] + turn * offset))
-                wp.atomic_add(mass, b, base[0] + i, base[1] + j, base[2] + k, weight * density[b])
+                              weight * density[b, p] * (v[b, p] + turn * offset))
+                wp.atomic_add(mass, b, base[0] + i, base[1] + j, base[2] + k, weight * density[b, p])
 
 
 @wp.func_native("""
@@ -299,7 +299,7 @@ def sum_of_team(value: wp.vec4) -> wp.vec4:
 def teams_to_grid(
     x: wp.array2d(dtype=wp.vec3), v: wp.array2d(dtype=wp.vec3), C: wp.array2d(dtype=wp.mat33), F: wp.array2d(dtype=wp.mat33),
     active: wp.array2d(dtype=int), volume: wp.array2d(dtype=float), initial: wp.array2d(dtype=wp.mat33), mu: wp.array2d(dtype=float), lam: wp.array2d(dtype=float),
-    step: wp.array(dtype=float), density: wp.array(dtype=float), dx: float, corner: wp.array(dtype=wp.vec3i), lost: wp.array(dtype=int),
+    step: wp.array(dtype=float), density: wp.array2d(dtype=float), dx: float, corner: wp.array(dtype=wp.vec3i), lost: wp.array(dtype=int),
     momentum: wp.array4d(dtype=wp.vec3), mass: wp.array4d(dtype=float),
 ):
     """``particles_to_grid`` for teams of 32 threads, whose neighbouring particles share most nodes.
@@ -327,7 +327,7 @@ def teams_to_grid(
     if here:
         base = place - corner[b]
         share = volume[b, p]
-        push = internal_stress(F[b, p], closest_rotation(F[b, p]), initial[b, p], mu[b, p], lam[b, p]) * (4.0 * inv_dx * inv_dx * step[b] / density[b])
+        push = internal_stress(F[b, p], closest_rotation(F[b, p]), initial[b, p], mu[b, p], lam[b, p]) * (4.0 * inv_dx * inv_dx * step[b] / density[b, p])
         fx = x[b, p] * inv_dx - wp.vec3(float(place[0]), float(place[1]), float(place[2]))
     w = spline(fx)
     low = lowest_of_team(base)
@@ -342,7 +342,9 @@ def teams_to_grid(
     if here:
         velocity = v[b, p]
         turn = C[b, p] - push
-    heavy = share * density[b]
+    heavy = float(0.0)
+    if here:
+        heavy = share * density[b, p]
     if low[0] < NOWHERE:
         for i in range(3 - most[0]):
             for j in range(3 - most[1]):
@@ -446,10 +448,10 @@ for _kind in (wp.vec3, wp.mat33, wp.vec4):  # known before anything is recorded
 @wp.kernel
 def mark_touched(
     x: wp.array2d(dtype=wp.vec3), active: wp.array2d(dtype=int), s: Bodies, step: wp.array(dtype=float), substep: int, clock: wp.array(dtype=int), dx: float,
-    volume: wp.array2d(dtype=float), density: wp.array(dtype=float), corner: wp.array(dtype=wp.vec3i),
-    touched: wp.array4d(dtype=float),
+    volume: wp.array2d(dtype=float), density: wp.array2d(dtype=float), yield_stress: wp.array2d(dtype=float), corner: wp.array(dtype=wp.vec3i),
+    touched: wp.array4d(dtype=wp.vec2),
 ):
-    """Mass that touches a body, on every node that moves it."""
+    """Mass that touches a body, on every node that moves it, and the sum of that mass times its yield stress."""
     b, p = wp.tid()
     if active[b, p] == 0 or volume[b, p] == 0.0:
         return
@@ -463,8 +465,8 @@ def mark_touched(
     for i in range(3):
         for j in range(3):
             for k in range(3):
-                wp.atomic_add(touched, b, base[0] + i, base[1] + j, base[2] + k,
-                              volume[b, p] * density[b] * w[i, 0] * w[j, 1] * w[k, 2])
+                weight = volume[b, p] * density[b, p] * w[i, 0] * w[j, 1] * w[k, 2]
+                wp.atomic_add(touched, b, base[0] + i, base[1] + j, base[2] + k, wp.vec2(weight, weight * yield_stress[b, p]))
 
 
 @wp.func
@@ -526,24 +528,25 @@ def pulled(free: wp.vec3, body: wp.vec3, n: wp.vec3, mass: float, share: float, 
 def update_grid(
     momentum: wp.array4d(dtype=wp.vec3), mass: wp.array4d(dtype=float),
     gravity: wp.array(dtype=wp.vec3), plane_point: wp.array(dtype=wp.vec3), plane_normal: wp.array(dtype=wp.vec3),
-    s: Bodies, step: wp.array(dtype=float), substep: int, clock: wp.array(dtype=int), dx: float, density: wp.array(dtype=float),
-    plane_friction: wp.array(dtype=float), touched: wp.array4d(dtype=float),
-    yield_stress: wp.array(dtype=float), viscosity: wp.array(dtype=float), particle_volume: float, corner: wp.array(dtype=wp.vec3i),
+    s: Bodies, step: wp.array(dtype=float), substep: int, clock: wp.array(dtype=int), dx: float, heaviest: wp.array(dtype=float),
+    plane_friction: wp.array(dtype=float), touched: wp.array4d(dtype=wp.vec2),
+    viscosity: wp.array(dtype=float), particle_volume: float, corner: wp.array(dtype=wp.vec3i),
     velocity: wp.array4d(dtype=wp.vec3),
 ):
     b, i, j, k = wp.tid()
     m = mass[b, i, j, k]
-    if m <= 1.0e-12 * density[b]:
+    if m <= 1.0e-12 * heaviest[b]:
         velocity[b, i, j, k] = wp.vec3(0.0)
         return
     node = wp.vec3(float(corner[b][0] + i), float(corner[b][1] + j), float(corner[b][2] + k)) * dx
     free = momentum[b, i, j, k] / m + step[b] * gravity[b]
-    if touched[b, i, j, k] > 0.0:
+    holding = touched[b, i, j, k]
+    if holding[0] > 0.0:
         now = float(clock[0] + substep) * step[b]
         q = nearest_part(s, b, node, now)
         velocity[b, i, j, k] = pulled(
-            free, body_velocity(s, b, q, node, now), normal_of(s, b, q, node, now), m * particle_volume, touched[b, i, j, k] / m,
-            yield_stress[b], viscosity[b], dx, step[b])
+            free, body_velocity(s, b, q, node, now), normal_of(s, b, q, node, now), m * particle_volume, holding[0] / m,
+            holding[1] / holding[0], viscosity[b], dx, step[b])
         return
     if wp.length_sq(plane_normal[b]) > 0.5 and wp.dot(node - plane_point[b], plane_normal[b]) <= 0.0:
         velocity[b, i, j, k] = contact_velocity(free, plane_normal[b], plane_friction[b])
@@ -553,7 +556,7 @@ def update_grid(
 @wp.kernel
 def grid_to_particles(
     x: wp.array2d(dtype=wp.vec3), F: wp.array2d(dtype=wp.mat33), active: wp.array2d(dtype=int),
-    velocity: wp.array4d(dtype=wp.vec3), step: wp.array(dtype=float), mu: wp.array2d(dtype=float), yield_stress: wp.array(dtype=float), viscosity: wp.array(dtype=float), dx: float, upper: wp.vec3, corner: wp.array(dtype=wp.vec3i),
+    velocity: wp.array4d(dtype=wp.vec3), step: wp.array(dtype=float), mu: wp.array2d(dtype=float), yield_stress: wp.array2d(dtype=float), viscosity: wp.array(dtype=float), dx: float, upper: wp.vec3, corner: wp.array(dtype=wp.vec3i),
     x_out: wp.array2d(dtype=wp.vec3), v_out: wp.array2d(dtype=wp.vec3),
     C_out: wp.array2d(dtype=wp.mat33), F_out: wp.array2d(dtype=wp.mat33),
 ):
@@ -586,8 +589,8 @@ def grid_to_particles(
     v_out[b, p] = new_v
     C_out[b, p] = new_C
     stretched = (wp.identity(n=3, dtype=float) + step[b] * new_C) * F[b, p]
-    if yield_stress[b] < ELASTIC:
-        F_out[b, p] = yielded(stretched, closest_rotation(stretched), mu[b, p], yield_stress[b], viscosity[b], step[b])
+    if yield_stress[b, p] < ELASTIC:
+        F_out[b, p] = yielded(stretched, closest_rotation(stretched), mu[b, p], yield_stress[b, p], viscosity[b], step[b])
     else:
         F_out[b, p] = stretched
 
@@ -627,7 +630,7 @@ def gather_velocity(
 def move_particles(
     x: wp.array2d(dtype=wp.vec3), F: wp.array2d(dtype=wp.mat33), active: wp.array2d(dtype=int),
     v: wp.array2d(dtype=wp.vec3), C: wp.array2d(dtype=wp.mat33), window: wp.vec3i,
-    step: wp.array(dtype=float), mu: wp.array2d(dtype=float), yield_stress: wp.array(dtype=float), viscosity: wp.array(dtype=float), dx: float, upper: wp.vec3, corner: wp.array(dtype=wp.vec3i),
+    step: wp.array(dtype=float), mu: wp.array2d(dtype=float), yield_stress: wp.array2d(dtype=float), viscosity: wp.array(dtype=float), dx: float, upper: wp.vec3, corner: wp.array(dtype=wp.vec3i),
     x_out: wp.array2d(dtype=wp.vec3), F_out: wp.array2d(dtype=wp.mat33),
 ):
     b, p = wp.tid()
@@ -639,8 +642,8 @@ def move_particles(
     x_out[b, p] = wp.vec3(
         wp.clamp(moved[0], 2.0 * dx, upper[0]), wp.clamp(moved[1], 2.0 * dx, upper[1]), wp.clamp(moved[2], 2.0 * dx, upper[2]))
     stretched = (wp.identity(n=3, dtype=float) + step[b] * C[b, p]) * F[b, p]
-    if yield_stress[b] < ELASTIC:
-        F_out[b, p] = yielded(stretched, closest_rotation(stretched), mu[b, p], yield_stress[b], viscosity[b], step[b])
+    if yield_stress[b, p] < ELASTIC:
+        F_out[b, p] = yielded(stretched, closest_rotation(stretched), mu[b, p], yield_stress[b, p], viscosity[b], step[b])
     else:
         F_out[b, p] = stretched
 
@@ -737,6 +740,11 @@ def wave_speed(mu: torch.Tensor, lam: torch.Tensor, density: torch.Tensor) -> to
     return ((lam + 2 * mu) / density).sqrt()
 
 
+def constant(array: wp.array) -> wp.array:
+    """The same memory, through which no gradient passes."""
+    return wp.array(ptr=array.ptr, dtype=array.dtype, shape=array.shape, strides=array.strides, device=array.device, copy=False)
+
+
 class _State:
     SHAPES = (("x", wp.vec3), ("v", wp.vec3), ("C", wp.mat33), ("F", wp.mat33))
 
@@ -797,11 +805,12 @@ class _Rollout:
         self.volume = wp.from_torch(volume.float().contiguous(), dtype=wp.float32)
         self.initial = wp.zeros((self.batch, self.count), dtype=wp.mat33, device=self.device)
         self.gravity = vec(scene.gravity)
-        self.yield_stress = wp.from_torch(yield_stress.float().clamp(max=ELASTIC).contiguous(), dtype=wp.float32)
+        self.yield_values, self.yield_stress = yield_stress, wp.from_torch(yield_stress.contiguous(), dtype=wp.float32)
         self.viscosity = wp.from_torch(viscosity.float().contiguous(), dtype=wp.float32)
         self.plane_friction = wp.from_torch(scene.plane_friction.float().contiguous(), dtype=wp.float32)
         self.writers = max(int(((volume > 0) & active).sum(1).max()), 1)  # particles with volume, which stand first
-        self.density_values, self.density = density, wp.from_torch(density.float().contiguous(), dtype=wp.float32)
+        self.density_values, self.density = density, wp.from_torch(density.contiguous(), dtype=wp.float32)
+        self.heaviest = wp.from_torch((density * active).amax(1).contiguous(), dtype=wp.float32)  # density of each scene, to tell empty nodes
         self.plane_point, self.plane_normal = vec(scene.plane_point - self.origin), vec(scene.plane_normal)
         self.reach = part_reach(scene.body_planes)
         self.needs = wp.zeros(self.batch, dtype=wp.int32, device=self.device)  # substeps of each scene in this frame
@@ -820,7 +829,7 @@ class _Rollout:
 
     def parts(self, mu, lam):
         """What stays the same through the motion and has a gradient, with its Warp type."""
-        return (mu, wp.float32), (lam, wp.float32)
+        return (mu, wp.float32), (lam, wp.float32), (self.density_values, wp.float32), (self.yield_values, wp.float32)
 
     def material(self, mu, lam):
         return tuple(wp.from_torch(value.contiguous(), dtype=dtype) for value, dtype in self.parts(mu, lam))
@@ -877,7 +886,7 @@ class _Rollout:
         stress = torch.zeros(*active.shape, 3, 3, device=x.device)
         for index, part in enumerate(parts):
             stress[index, :len(part)] = part
-        self.initial = wp.from_torch((stress * self.density_values[:, None, None, None]).contiguous(), dtype=wp.mat33)
+        self.initial = wp.from_torch((stress * self.density_values[..., None, None]).contiguous(), dtype=wp.mat33)
 
     def _balancing(self, x, volume, chosen):
         """That stress at unit density for the ``chosen`` scenes."""
@@ -934,7 +943,7 @@ class _Rollout:
 
     def _grids(self, grad):
         make = lambda dtype: wp.zeros((self.batch, *self.window), dtype=dtype, device=self.device, requires_grad=grad)
-        return make(wp.vec3), make(wp.float32), make(wp.vec3), wp.zeros((self.batch, *self.window), dtype=wp.float32, device=self.device)
+        return make(wp.vec3), make(wp.float32), make(wp.vec3), make(wp.vec2)
 
     @staticmethod
     def clear(grids):
@@ -950,10 +959,11 @@ class _Rollout:
     def step(self, before, after, grids, material, step, bodies, substep, grouped=False, tape=None):
         """One substep. ``grouped`` adds up particles by teams, whose way back ``tape`` learns from the plain kernel."""
         c, momentum, mass, velocity, touched = self.config, *grids
+        mu, lam, density, yield_stress = material
         if bodies.count:
-            wp.launch(mark_touched, dim=(self.batch, self.writers), device=self.device, record_tape=False,
-                      inputs=[before.x, self.active, bodies, step, substep, self.clock, c.dx, self.volume, self.density, self.corner], outputs=[touched])
-        values = [before.x, before.v, before.C, before.F, self.active, self.volume, self.initial, *material, step, self.density, c.dx, self.corner, self.lost]
+            wp.launch(mark_touched, dim=(self.batch, self.writers), device=self.device,
+                      inputs=[constant(before.x), self.active, bodies, step, substep, self.clock, c.dx, self.volume, density, yield_stress, self.corner], outputs=[touched])
+        values = [before.x, before.v, before.C, before.F, self.active, self.volume, self.initial, mu, lam, step, density, c.dx, self.corner, self.lost]
         if grouped and wp.get_device(self.device).is_cuda:
             wp.launch_tiled(teams_to_grid, dim=(self.batch, math.ceil(self.writers / TEAM)), block_dim=TEAM, device=self.device,
                             inputs=values, outputs=[momentum, mass], record_tape=False)
@@ -962,15 +972,15 @@ class _Rollout:
         else:
             wp.launch(particles_to_grid, dim=(self.batch, self.writers), device=self.device, inputs=values, outputs=[momentum, mass])
         wp.launch(update_grid, dim=(self.batch, *self.window), device=self.device, inputs=[
-            momentum, mass, self.gravity, self.plane_point, self.plane_normal, bodies, step, substep, self.clock, c.dx, self.density,
-            self.plane_friction, touched, self.yield_stress, self.viscosity, c.particle_volume_m3, self.corner], outputs=[velocity])
+            momentum, mass, self.gravity, self.plane_point, self.plane_normal, bodies, step, substep, self.clock, c.dx, self.heaviest,
+            self.plane_friction, touched, self.viscosity, c.particle_volume_m3, self.corner], outputs=[velocity])
         by_teams = tape is not None and grouped and wp.get_device(self.device).is_cuda
         wp.launch(grid_to_particles, dim=(self.batch, self.count), device=self.device, record_tape=not by_teams, inputs=[
-            before.x, before.F, self.active, velocity, step, material[0], self.yield_stress, self.viscosity, c.dx, self.upper, self.corner], outputs=[after.x, after.v, after.C, after.F])
+            before.x, before.F, self.active, velocity, step, mu, yield_stress, self.viscosity, c.dx, self.upper, self.corner], outputs=[after.x, after.v, after.C, after.F])
         if by_teams:
             tape.record_func(lambda: self._gather_back(before.x, after, velocity), [before.x, velocity, after.v, after.C])
             tape.record_launch(move_particles, (self.batch, self.count), 0, [
-                before.x, before.F, self.active, after.v, after.C, wp.vec3i(*self.window), step, material[0], self.yield_stress, self.viscosity, c.dx, self.upper, self.corner],
+                before.x, before.F, self.active, after.v, after.C, wp.vec3i(*self.window), step, mu, yield_stress, self.viscosity, c.dx, self.upper, self.corner],
                 [after.x, after.F], self.device, block_dim=256)
 
     def pace(self, needs: list[int], interval: torch.Tensor):
@@ -998,9 +1008,8 @@ class _Rollout:
         wp.launch_tiled(teams_to_velocity_gradient, dim=(self.batch, math.ceil(self.count / TEAM)), block_dim=TEAM, device=self.device, record_tape=False,
                         inputs=[place, self.active, dx, self.corner, after.v.grad, after.C.grad], outputs=[velocity.grad])
         # Warp adds to the gradient that belongs to an array by itself, so this one must have none.
-        plain = wp.array(ptr=velocity.ptr, dtype=wp.vec3, shape=velocity.shape, strides=velocity.strides, device=velocity.device, copy=False)
         wp.launch(gather_velocity, dim=(self.batch, self.count), device=self.device, record_tape=False, adjoint=True,
-                  inputs=[place, self.active, plain, dx, self.corner], outputs=[after.v, after.C],
+                  inputs=[place, self.active, constant(velocity), dx, self.corner], outputs=[after.v, after.C],
                   adj_inputs=[place.grad, None, None, None, None], adj_outputs=[after.v.grad, after.C.grad])
 
     def _load_kernels(self):
@@ -1108,7 +1117,7 @@ class _Rollout:
                     getattr(state, name).grad.zero_()
             for grid in grids[:length]:
                 self.clear(grid)
-                for array in grid[:-1]:  # all but what is touched
+                for array in grid:
                     array.grad.zero_()
             for value in learned:
                 value.grad.zero_()
@@ -1172,7 +1181,7 @@ class _SceneRollout(torch.autograd.Function):
         order = together(x0 - torch.where(active[..., None], x0, torch.inf).amin(1, keepdim=True), active, volume, config.dx)
         back = order.argsort(1)
         x0, active, volume = placed(x0, order), active.gather(1, order), volume.gather(1, order)
-        mu, lam = placed(mu, order), placed(lam, order)
+        mu, lam, density, yield_stress = (placed(value, order) for value in (mu, lam, density, yield_stress))
         moving = torch.zeros_like(x0) if moving is None else (placed(moving, order) * active[..., None]).contiguous()
         bent = None if bent is None else placed(bent, order)
         if config.total_lagrangian:
@@ -1187,7 +1196,7 @@ class _SceneRollout(torch.autograd.Function):
         material = run.material(mu, lam)
         # Each scene by its own stiffest particle: how often particles and grid exchange their motion also damps it, so that
         # a scene would otherwise move differently next to a stiffer one.
-        limits = [config.cfl * config.dx / speed for speed in (wave_speed(mu, lam, density[:, None]) * active).amax(1).tolist()]
+        limits = [config.cfl * config.dx / speed for speed in (wave_speed(mu, lam, density) * active).amax(1).tolist()]
         if config.start_in_equilibrium:
             run.balance(state[0], x0, volume)
         # Without gradients only the positions of every frame are kept, and the deformation where it is asked for.
@@ -1246,28 +1255,30 @@ class _SceneRollout(torch.autograd.Function):
                 for grad, part in zip(grads, more):
                     grad += part
         adjoint = add_output(adjoint, 0)
-        grad_mu, grad_lam, *of_reference = grads
+        grad_mu, grad_lam, grad_density, grad_yield, *of_reference = grads
         grad_x0 = sum(of_reference, adjoint[0])  # the first frame is also where the nodes of each particle are
         run.scratch = run.taped = None
         run.graphs, run.grids, run.tapes, run.tape_grids = {}, {}, {}, {}
         ctx.states = None
-        if not all(torch.isfinite(v).all() for v in (grad_mu, grad_lam, grad_x0)):
+        if not all(torch.isfinite(v).all() for v in (grad_mu, grad_lam, grad_density, grad_yield, grad_x0)):
             raise FloatingPointError("Simulator gradient is not finite")
-        return placed(grad_x0, ctx.back), placed(grad_mu, ctx.back), placed(grad_lam, ctx.back), *[None] * 10
+        of_x0, of_mu, of_lam, of_density, of_yield = (placed(value, ctx.back) for value in (grad_x0, grad_mu, grad_lam, grad_density, grad_yield))
+        return of_x0, of_mu, of_lam, None, None, of_yield, None, of_density, *[None] * 5
 
 
 def simulate(x0, E_pa, nu, scene: Scene, config: SceneMPMConfig = SceneMPMConfig(), active=None, volume=None, yield_stress_pa=None, viscosity_pa_s=None, density=None, bent=None, deform=True, velocity=None):
     """Roll B scenes of N particles forward.
 
     Returns positions (B, T, N, 3) and deformation gradients (B, T, N, 3, 3), both
-    differentiable in ``x0``, ``E_pa`` and ``nu``. ``E_pa`` and ``nu`` are (B,) each, or (B, N) for a
-    material that varies in the object.
+    differentiable in ``x0``, ``E_pa``, ``nu``, ``density`` and ``yield_stress_pa``. Each of these four is (B,), or
+    (B, N) for a material that varies in the object.
     The stiffest particle of each scene sets its time step, so that a scene moves the same whatever it is batched with.
     ``velocity`` (B, N, 3) is that of the first frame in m/s, at rest by default.
     ``volume`` (B, N) is the relative volume of each particle, equal by default.
-    ``yield_stress_pa`` (B,) is where the material stops springing back, as in dough; infinite, the default, is elastic.
+    ``yield_stress_pa`` is where the material stops springing back, as in dough; infinite, the default, is elastic. Only
+    particles that flow, or slip in the grip of a body, pass a gradient to it.
     ``viscosity_pa_s`` (B,) resists the flow beyond it, 0 by default.
-    ``density`` (B,) in kg/m3 is ``config.density`` by default.
+    ``density`` in kg/m3 is ``config.density`` by default.
     ``deform`` False leaves the deformation out, which saves much memory.
     ``bent`` (B, N, 3, 3) is the deformation from the natural shape to the first frame, none by default.
     The returned deformation starts from the first frame and is the elastic part only.
@@ -1283,20 +1294,23 @@ def simulate(x0, E_pa, nu, scene: Scene, config: SceneMPMConfig = SceneMPMConfig
     volume = torch.ones(x0.shape[:2], device=x0.device) if volume is None else volume.detach()
     if volume.shape != x0.shape[:2] or not (volume >= 0).all():
         raise ValueError("Expected one relative volume per particle, 0 for those that only move along")
-    yield_stress = torch.full_like(scenes, torch.inf) if yield_stress_pa is None else yield_stress_pa.detach()
-    if yield_stress.shape != scenes.shape or not (yield_stress >= 0).all():
-        raise ValueError("Expected one non-negative yield stress per scene")
+    every = lambda value: value if value.ndim == 2 else value[:, None].expand(x0.shape[:2])
+    yield_stress = scenes * torch.inf if yield_stress_pa is None else yield_stress_pa.float()
+    if yield_stress.shape not in (scenes.shape, x0.shape[:2]) or not (yield_stress >= 0).all():
+        raise ValueError("Expected one non-negative yield stress per scene or particle")
     viscosity = torch.zeros_like(scenes) if viscosity_pa_s is None else viscosity_pa_s.detach()
     if viscosity.shape != scenes.shape or not (viscosity >= 0).all():
         raise ValueError("Expected one non-negative viscosity per scene")
     E_pa, nu = E_pa.float(), nu.float()
-    E_each, nu_each = (value if value.ndim == 2 else value[:, None].expand(x0.shape[:2]) for value in (E_pa, nu))
+    E_each, nu_each = every(E_pa), every(nu)
     mu = E_each / (2 * (1 + nu_each))
     lam = E_each * nu_each / ((1 + nu_each) * (1 - 2 * nu_each))
-    density = torch.full_like(scenes, config.density) if density is None else density.detach().float()
-    if density.shape != scenes.shape or not (density > 0).all():
-        raise ValueError("Expected one positive density per scene")
-    positions, deformation, substeps = _SceneRollout.apply(x0.float(), mu, lam, active, volume, yield_stress, viscosity, density, scene, config, bent, deform, None if velocity is None else velocity.detach().float())
+    density = torch.full_like(scenes, config.density) if density is None else density.float()
+    if density.shape not in (scenes.shape, x0.shape[:2]) or not (density > 0).all():
+        raise ValueError("Expected one positive density per scene or particle")
+    if config.start_in_equilibrium and density.ndim == 2:
+        raise ValueError("start_in_equilibrium needs one density per scene")
+    positions, deformation, substeps = _SceneRollout.apply(x0.float(), mu, lam, active, volume, every(yield_stress).clamp(max=ELASTIC), viscosity, every(density), scene, config, bent, deform, None if velocity is None else velocity.detach().float())
     if not deform:
         deformation = None
     elif bent is not None:

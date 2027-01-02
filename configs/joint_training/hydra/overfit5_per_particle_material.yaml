@@ -1,0 +1,40 @@
+# The five objects of overfit5_learned_material with E, nu, density and yield stress predicted for every point.
+#
+# Each of the four is either taken as the dataset gives it for the object, or predicted point by point from there on:
+#   mpm.config.E_per_point, nu_per_point, density_per_point, yield_per_point = true or false
+# and the solver is TLMPM with mpm.config.total_lagrangian=true or the usual MPM with false.
+defaults:
+  - overfit5_learned_material
+  - _self_
+
+datasets:
+  deform360:
+    # Start values, one for each object. Nothing here was measured: E and nu are where the other trainings start, density
+    # is typical for the material. The yield stress is what 99% of the particles stay below in the trained frames, in an
+    # elastic run from these values: 1% flow and have a gradient. A null one never flows and cannot be predicted from there.
+    materials:
+      001-rope/episode_4: {E_mpa: 0.2, nu: 0.3, density_kg_m3: 700.0, yield_stress_pa: 19000.0}
+      006-fur/episode_3: {E_mpa: 0.2, nu: 0.3, density_kg_m3: 150.0, yield_stress_pa: 37000.0}
+      042-necktie-cloth/episode_4: {E_mpa: 0.2, nu: 0.3, density_kg_m3: 400.0, yield_stress_pa: 23000.0}
+      071-climbing-rope/episode_8: {E_mpa: 0.2, nu: 0.3, density_kg_m3: 900.0, yield_stress_pa: 17000.0}
+      163-bear/episode_5: {E_mpa: 0.2, nu: 0.3, density_kg_m3: 100.0, yield_stress_pa: 117000.0}
+mpm:
+  material_from: dataset
+  fixed_nu: null
+  known_density: null
+  config:
+    E_per_point: true
+    nu_per_point: true
+    density_per_point: true
+    yield_per_point: true
+optimizer:
+  parameter_groups:
+    poisson_ratio:
+      lr: 0.001
+    density:
+      lr: 0.001
+    yield_stress:
+      lr: 0.001
+trainer:
+  config:
+    output_dir: ${repo_root}/outputs/overfit5_per_particle_material

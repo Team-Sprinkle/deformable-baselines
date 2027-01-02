@@ -12,6 +12,12 @@ parameter_groups:
   poisson_ratio:
     tokens: [.nu_token_decoder., .material_head.nu_head., .material_head.nu_point_head.]
     lr: 0.00001
+  density:
+    tokens: [.material_head.density_point_head.]
+    lr: 0.00001
+  yield_stress:
+    tokens: [.material_head.yield_point_head.]
+    lr: 0.00001
   gaussian:
     tokens: [.dpt_head.]
     lr: 0.0001

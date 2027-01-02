@@ -18,9 +18,25 @@ from .data import (
 from .data.common import ImageTransformConfig
 from .data.deform360_scene import Deform360SceneConfig
 from .data.empm import EMPMSceneConfig
+from .data.material import MaterialTable
 
 
-class ReleasedPhysAssetsDataset(PhysAssetsDataset):
+class _WithMaterials:
+    """Adds ``sample["material"]`` from ``materials``, see ``MaterialTable``. Without it the simulator has to know better."""
+
+    materials: MaterialTable | None = None
+
+    def _set_materials(self, materials: Mapping[str, Mapping[str, float | None]] | None) -> None:
+        self.materials = None if materials is None else MaterialTable(materials)
+
+    def __getitem__(self, index: int):
+        sample = super().__getitem__(index)
+        if self.materials is not None:
+            sample["material"] = self.materials[sample["sequence_id"]]
+        return sample
+
+
+class ReleasedPhysAssetsDataset(_WithMaterials, PhysAssetsDataset):
     def __init__(
         self,
         data_list: str | Path,
@@ -31,7 +47,9 @@ class ReleasedPhysAssetsDataset(PhysAssetsDataset):
         square_crop: bool = True,
         patch_size: int = 16,
         seed: int = 0,
+        materials: Mapping[str, Any] | None = None,
     ):
+        self._set_materials(materials)
         super().__init__(
             PhysAssetsDatasetConfig(
                 data_list=data_list,
@@ -49,7 +67,7 @@ class ReleasedPhysAssetsDataset(PhysAssetsDataset):
         )
 
 
-class ReleasedEMPMDataset(EMPMDataset):
+class ReleasedEMPMDataset(_WithMaterials, EMPMDataset):
     def __init__(
         self,
         root: str | Path,
@@ -63,7 +81,9 @@ class ReleasedEMPMDataset(EMPMDataset):
         patch_size: int = 16,
         seed: int = 0,
         scene: Mapping[str, Any] | None = None,
+        materials: Mapping[str, Any] | None = None,
     ):
+        self._set_materials(materials)
         root = Path(root)
         sequence_dirs = sorted(
             path for path in root.iterdir() if (path / "metadata.json").is_file()
@@ -88,7 +108,7 @@ class ReleasedEMPMDataset(EMPMDataset):
         )
 
 
-class PreparedDeform360Dataset(Deform360Dataset):
+class PreparedDeform360Dataset(_WithMaterials, Deform360Dataset):
     def __init__(
         self,
         root: str | Path,
@@ -116,7 +136,9 @@ class PreparedDeform360Dataset(Deform360Dataset):
         initial_surface_capacity: int | None = None,
         include_scene: bool = False,
         scene: Mapping[str, Any] | None = None,
+        materials: Mapping[str, Any] | None = None,
     ):
+        self._set_materials(materials)
         root = Path(root)
         episode_dirs = sorted(path.parent for path in root.rglob(".prepared.json"))
         excluded = set(exclude_sequence_ids)

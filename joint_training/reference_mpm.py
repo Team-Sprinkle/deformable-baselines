@@ -25,7 +25,7 @@ import warp as wp
 
 from .scene_mpm import (
     ELASTIC, MEET_SUBSTEPS, TEAM, WINDOW_STEP, Bodies, _Rollout, _State, base_node, bearable, body_velocity,
-    closest_rotation, contact_velocity, distance_to, fits, gather_velocity, nearest_part, normal_of, pulled,
+    closest_rotation, constant, contact_velocity, distance_to, fits, gather_velocity, nearest_part, normal_of, pulled,
     spline, touches_any, yielded,
 )
 
@@ -62,8 +62,8 @@ def ball(volume: float, particle_volume: float):
 @wp.kernel
 def mark_touched_places(
     x: wp.array2d(dtype=wp.vec3), reference: wp.array2d(dtype=wp.vec3), active: wp.array2d(dtype=int), s: Bodies, step: wp.array(dtype=float), substep: int, clock: wp.array(dtype=int),
-    dx: float, volume: wp.array2d(dtype=float), density: wp.array(dtype=float), corner: wp.array(dtype=wp.vec3i), particle_volume: float,
-    touched: wp.array4d(dtype=float),
+    dx: float, volume: wp.array2d(dtype=float), density: wp.array2d(dtype=float), yield_stress: wp.array2d(dtype=float), corner: wp.array(dtype=wp.vec3i), particle_volume: float,
+    touched: wp.array4d(dtype=wp.vec2),
 ):
     """``mark_touched`` where the particle is now, for the nodes of the first frame.
 
@@ -83,8 +83,8 @@ def mark_touched_places(
     for i in range(3):
         for j in range(3):
             for k in range(3):
-                wp.atomic_add(touched, b, base[0] + i, base[1] + j, base[2] + k,
-                              volume[b, p] * density[b] * w[i, 0] * w[j, 1] * w[k, 2])
+                weight = volume[b, p] * density[b, p] * w[i, 0] * w[j, 1] * w[k, 2]
+                wp.atomic_add(touched, b, base[0] + i, base[1] + j, base[2] + k, wp.vec2(weight, weight * yield_stress[b, p]))
 
 
 @wp.func
@@ -176,7 +176,7 @@ def count_meeting(
 @wp.kernel
 def push_apart(
     others: wp.array3d(dtype=int), count_of: wp.array2d(dtype=int), met: wp.array2d(dtype=int),
-    x: wp.array2d(dtype=wp.vec3), v: wp.array2d(dtype=wp.vec3), volume: wp.array2d(dtype=float),
+    x: wp.array2d(dtype=wp.vec3), v: wp.array2d(dtype=wp.vec3), volume: wp.array2d(dtype=float), density: wp.array2d(dtype=float),
     friction: wp.array(dtype=float), step: wp.array(dtype=float), particle_volume: float,
     v_out: wp.array2d(dtype=wp.vec3),
 ):
@@ -185,10 +185,11 @@ def push_apart(
     change = wp.vec3(0.0)
     for n in range(count_of[b, p]):
         q = others[b, p, n]
+        other = volume[b, q] * (density[b, q] / density[b, p])
         # Each push alone would undo its overlap. Together they must not undo it many times over.
         change += pushed_apart(
             x[b, p] - x[b, q], v[b, p] - v[b, q], ball(volume[b, p], particle_volume) + ball(volume[b, q], particle_volume),
-            volume[b, q] / (volume[b, p] + volume[b, q]), friction[b], step[b]) / float(wp.max(wp.max(met[b, p], met[b, q]), 1))
+            other / (volume[b, p] + other), friction[b], step[b]) / float(wp.max(wp.max(met[b, p], met[b, q]), 1))
     v_out[b, p] = v[b, p] + change
 
 
@@ -301,7 +302,7 @@ def push_off_bodies(
 def particles_to_places(
     reference: wp.array2d(dtype=wp.vec3), x: wp.array2d(dtype=wp.vec3), v: wp.array2d(dtype=wp.vec3), C: wp.array2d(dtype=wp.mat33), F: wp.array2d(dtype=wp.mat33), natural: wp.array2d(dtype=wp.mat33),
     active: wp.array2d(dtype=int), volume: wp.array2d(dtype=float), initial: wp.array2d(dtype=wp.mat33), mu: wp.array2d(dtype=float), lam: wp.array2d(dtype=float),
-    step: wp.array(dtype=float), density: wp.array(dtype=float), dx: float, corner: wp.array(dtype=wp.vec3i), lost: wp.array(dtype=int),
+    step: wp.array(dtype=float), density: wp.array2d(dtype=float), dx: float, corner: wp.array(dtype=wp.vec3i), lost: wp.array(dtype=int),
     momentum: wp.array4d(dtype=wp.vec3), mass: wp.array4d(dtype=float), moment: wp.array4d(dtype=wp.vec3),
 ):
     b, p = wp.tid()
@@ -315,9 +316,9 @@ def particles_to_places(
         return
     fx = reference[b, p] * inv_dx - wp.vec3(float(place[0]), float(place[1]), float(place[2]))
     w = spline(fx)
-    turn = C[b, p] - nominal_stress(F[b, p], closest_rotation(F[b, p]), natural[b, p], initial[b, p], mu[b, p], lam[b, p]) * (4.0 * inv_dx * inv_dx * step[b] / density[b])
+    turn = C[b, p] - nominal_stress(F[b, p], closest_rotation(F[b, p]), natural[b, p], initial[b, p], mu[b, p], lam[b, p]) * (4.0 * inv_dx * inv_dx * step[b] / density[b, p])
     moved = F[b, p] * wp.inverse(natural[b, p])  # deformation since the first frame
-    heavy = volume[b, p] * density[b]
+    heavy = volume[b, p] * density[b, p]
     for i in range(3):
         for j in range(3):
             for k in range(3):
@@ -345,7 +346,7 @@ def teams_to_places(
     teams: wp.array3d(dtype=int), weigh: int,
     reference: wp.array2d(dtype=wp.vec3), x: wp.array2d(dtype=wp.vec3), v: wp.array2d(dtype=wp.vec3), C: wp.array2d(dtype=wp.mat33), F: wp.array2d(dtype=wp.mat33), natural: wp.array2d(dtype=wp.mat33),
     active: wp.array2d(dtype=int), volume: wp.array2d(dtype=float), initial: wp.array2d(dtype=wp.mat33), mu: wp.array2d(dtype=float), lam: wp.array2d(dtype=float),
-    step: wp.array(dtype=float), density: wp.array(dtype=float), dx: float, corner: wp.array(dtype=wp.vec3i), lost: wp.array(dtype=int),
+    step: wp.array(dtype=float), density: wp.array2d(dtype=float), dx: float, corner: wp.array(dtype=wp.vec3i), lost: wp.array(dtype=int),
     momentum: wp.array4d(dtype=wp.vec3), mass: wp.array4d(dtype=float), moment: wp.array4d(dtype=wp.vec3),
 ):
     """``particles_to_places`` for teams of 32 threads. All particles of a team write to the same 27 nodes, see ``by_cell``.
@@ -371,10 +372,10 @@ def teams_to_places(
     moved = wp.mat33(0.0)
     if p >= 0:
         fx = reference[b, p] * inv_dx - wp.vec3(float(place[0]), float(place[1]), float(place[2]))
-        heavy = volume[b, p] * density[b]
+        heavy = volume[b, p] * density[b, p]
         velocity = v[b, p]
         at = x[b, p]
-        turn = C[b, p] - nominal_stress(F[b, p], closest_rotation(F[b, p]), natural[b, p], initial[b, p], mu[b, p], lam[b, p]) * (4.0 * inv_dx * inv_dx * step[b] / density[b])
+        turn = C[b, p] - nominal_stress(F[b, p], closest_rotation(F[b, p]), natural[b, p], initial[b, p], mu[b, p], lam[b, p]) * (4.0 * inv_dx * inv_dx * step[b] / density[b, p])
         moved = F[b, p] * wp.inverse(natural[b, p])
     w = spline(fx)
     for i in range(3):
@@ -397,7 +398,7 @@ def teams_to_places(
 
 @wp.kernel(enable_backward=False)
 def weigh_places(
-    reference: wp.array2d(dtype=wp.vec3), active: wp.array2d(dtype=int), volume: wp.array2d(dtype=float), density: wp.array(dtype=float), dx: float, corner: wp.array(dtype=wp.vec3i),
+    reference: wp.array2d(dtype=wp.vec3), active: wp.array2d(dtype=int), volume: wp.array2d(dtype=float), density: wp.array2d(dtype=float), dx: float, corner: wp.array(dtype=wp.vec3i),
     mass: wp.array4d(dtype=float),
 ):
     """Mass of the nodes, which is the same in every substep."""
@@ -409,7 +410,7 @@ def weigh_places(
     base = place - corner[b]
     if not fits(base, mass.shape[1], mass.shape[2], mass.shape[3]):
         return
-    heavy = volume[b, p] * density[b]
+    heavy = volume[b, p] * density[b, p]
     w = spline(reference[b, p] * inv_dx - wp.vec3(float(place[0]), float(place[1]), float(place[2])))
     for i in range(3):
         for j in range(3):
@@ -458,25 +459,26 @@ def by_cell(reference: torch.Tensor, there: torch.Tensor, dx: float) -> torch.Te
 def update_places(
     momentum: wp.array4d(dtype=wp.vec3), mass: wp.array4d(dtype=float), moment: wp.array4d(dtype=wp.vec3),
     gravity: wp.array(dtype=wp.vec3), plane_point: wp.array(dtype=wp.vec3), plane_normal: wp.array(dtype=wp.vec3),
-    s: Bodies, step: wp.array(dtype=float), substep: int, clock: wp.array(dtype=int), dx: float, density: wp.array(dtype=float),
-    plane_friction: wp.array(dtype=float), touched: wp.array4d(dtype=float),
-    yield_stress: wp.array(dtype=float), viscosity: wp.array(dtype=float), particle_volume: float,
+    s: Bodies, step: wp.array(dtype=float), substep: int, clock: wp.array(dtype=int), dx: float, heaviest: wp.array(dtype=float),
+    plane_friction: wp.array(dtype=float), touched: wp.array4d(dtype=wp.vec2),
+    viscosity: wp.array(dtype=float), particle_volume: float,
     velocity: wp.array4d(dtype=wp.vec3),
 ):
     """``update_grid`` with the contact where each node is now."""
     b, i, j, k = wp.tid()
     m = mass[b, i, j, k]
-    if m <= 1.0e-12 * density[b]:
+    if m <= 1.0e-12 * heaviest[b]:
         velocity[b, i, j, k] = wp.vec3(0.0)
         return
     node = moment[b, i, j, k] / m
     free = momentum[b, i, j, k] / m + step[b] * gravity[b]
-    if touched[b, i, j, k] > 0.0:
+    holding = touched[b, i, j, k]
+    if holding[0] > 0.0:
         now = float(clock[0] + substep) * step[b]
         q = nearest_part(s, b, node, now)
         velocity[b, i, j, k] = pulled(
-            free, body_velocity(s, b, q, node, now), normal_of(s, b, q, node, now), m * particle_volume, touched[b, i, j, k] / m,
-            yield_stress[b], viscosity[b], dx, step[b])
+            free, body_velocity(s, b, q, node, now), normal_of(s, b, q, node, now), m * particle_volume, holding[0] / m,
+            holding[1] / holding[0], viscosity[b], dx, step[b])
         return
     if wp.length_sq(plane_normal[b]) > 0.5 and wp.dot(node - plane_point[b], plane_normal[b]) <= ROUNDING * dx:
         velocity[b, i, j, k] = contact_velocity(free, plane_normal[b], plane_friction[b])
@@ -489,9 +491,9 @@ def update_used_places(
     used: wp.array2d(dtype=wp.vec3i),
     momentum: wp.array4d(dtype=wp.vec3), mass: wp.array4d(dtype=float), moment: wp.array4d(dtype=wp.vec3),
     gravity: wp.array(dtype=wp.vec3), plane_point: wp.array(dtype=wp.vec3), plane_normal: wp.array(dtype=wp.vec3),
-    s: Bodies, step: wp.array(dtype=float), substep: int, clock: wp.array(dtype=int), dx: float, density: wp.array(dtype=float),
-    plane_friction: wp.array(dtype=float), touched: wp.array4d(dtype=float),
-    yield_stress: wp.array(dtype=float), viscosity: wp.array(dtype=float), particle_volume: float,
+    s: Bodies, step: wp.array(dtype=float), substep: int, clock: wp.array(dtype=int), dx: float, heaviest: wp.array(dtype=float),
+    plane_friction: wp.array(dtype=float), touched: wp.array4d(dtype=wp.vec2),
+    viscosity: wp.array(dtype=float), particle_volume: float,
     velocity: wp.array4d(dtype=wp.vec3),
 ):
     """``update_places`` for the nodes that the object uses. It leaves the sums empty for the next substep."""
@@ -503,31 +505,32 @@ def update_used_places(
     j = at[1]
     k = at[2]
     m = mass[b, i, j, k]
-    if m <= 1.0e-12 * density[b]:
+    if m <= 1.0e-12 * heaviest[b]:
         velocity[b, i, j, k] = wp.vec3(0.0)
     else:
         node = moment[b, i, j, k] / m
         free = momentum[b, i, j, k] / m + step[b] * gravity[b]
-        if touched[b, i, j, k] > 0.0:
+        holding = touched[b, i, j, k]
+        if holding[0] > 0.0:
             now = float(clock[0] + substep) * step[b]
             q = nearest_part(s, b, node, now)
             velocity[b, i, j, k] = pulled(
-                free, body_velocity(s, b, q, node, now), normal_of(s, b, q, node, now), m * particle_volume, touched[b, i, j, k] / m,
-                yield_stress[b], viscosity[b], dx, step[b])
+                free, body_velocity(s, b, q, node, now), normal_of(s, b, q, node, now), m * particle_volume, holding[0] / m,
+                holding[1] / holding[0], viscosity[b], dx, step[b])
         elif wp.length_sq(plane_normal[b]) > 0.5 and wp.dot(node - plane_point[b], plane_normal[b]) <= ROUNDING * dx:
             velocity[b, i, j, k] = contact_velocity(free, plane_normal[b], plane_friction[b])
         else:
             velocity[b, i, j, k] = free
     momentum[b, i, j, k] = wp.vec3(0.0)
     moment[b, i, j, k] = wp.vec3(0.0)
-    touched[b, i, j, k] = 0.0
+    touched[b, i, j, k] = wp.vec2(0.0, 0.0)
 
 
 @wp.kernel
 def move_with_reference(
     x: wp.array2d(dtype=wp.vec3), F: wp.array2d(dtype=wp.mat33), natural: wp.array2d(dtype=wp.mat33), active: wp.array2d(dtype=int),
     v: wp.array2d(dtype=wp.vec3), C: wp.array2d(dtype=wp.mat33),
-    step: wp.array(dtype=float), mu: wp.array2d(dtype=float), yield_stress: wp.array(dtype=float), viscosity: wp.array(dtype=float), dx: float, upper: wp.vec3,
+    step: wp.array(dtype=float), mu: wp.array2d(dtype=float), yield_stress: wp.array2d(dtype=float), viscosity: wp.array(dtype=float), dx: float, upper: wp.vec3,
     x_out: wp.array2d(dtype=wp.vec3), F_out: wp.array2d(dtype=wp.mat33), natural_out: wp.array2d(dtype=wp.mat33),
 ):
     b, p = wp.tid()
@@ -540,8 +543,8 @@ def move_with_reference(
     x_out[b, p] = wp.vec3(
         wp.clamp(moved[0], 2.0 * dx, upper[0]), wp.clamp(moved[1], 2.0 * dx, upper[1]), wp.clamp(moved[2], 2.0 * dx, upper[2]))
     stretched = F[b, p] + step[b] * C[b, p] * natural[b, p]
-    if yield_stress[b] < ELASTIC:
-        kept = yielded(stretched, closest_rotation(stretched), mu[b, p], yield_stress[b], viscosity[b], step[b])
+    if yield_stress[b, p] < ELASTIC:
+        kept = yielded(stretched, closest_rotation(stretched), mu[b, p], yield_stress[b, p], viscosity[b], step[b])
         F_out[b, p] = kept
         natural_out[b, p] = natural[b, p] * wp.inverse(stretched) * kept
     else:
@@ -737,7 +740,7 @@ class ReferenceRollout(_Rollout):
         the frame.
         What flows is not covered by this, and keeps its ``usual`` step, as does everything on the CPU.
         """
-        flows = (wp.to_torch(self.yield_stress) < ELASTIC).tolist()
+        flows = ((self.yield_values < ELASTIC) & self.active_mask).any(1).tolist()
         if all(flows) or not wp.get_device(self.device).is_cuda:
             return usual
         dx, device = self.config.dx, self.device
@@ -846,11 +849,11 @@ class ReferenceRollout(_Rollout):
             self.clear(grids)
 
     def step(self, before, after, grids, material, step, bodies, substep, grouped=False, tape=None):
-        c, (momentum, mass, velocity, moment, pushed, held, touched), (mu, lam, reference) = self.config, grids, material
+        c, (momentum, mass, velocity, moment, pushed, held, touched), (mu, lam, density, yield_stress, reference) = self.config, grids, material
         teams = grouped and wp.get_device(self.device).is_cuda
         if bodies.count and c.body_contact != "push":
-            wp.launch(mark_touched_places, dim=(self.batch, self.writers), device=self.device, record_tape=False, inputs=[
-                before.x, reference, self.active, bodies, step, substep, self.clock, c.dx, self.volume, self.density, self.corner, c.particle_volume_m3], outputs=[touched])
+            wp.launch(mark_touched_places, dim=(self.batch, self.writers), device=self.device, inputs=[
+                constant(before.x), constant(reference), self.active, bodies, step, substep, self.clock, c.dx, self.volume, density, yield_stress, self.corner, c.particle_volume_m3], outputs=[touched])
         flying = before.v
         if self.variant is not None:
             flying = pushed
@@ -858,7 +861,7 @@ class ReferenceRollout(_Rollout):
                 self.others, self.count_of, before.x, before.v, self.volume, step, c.particle_volume_m3], outputs=[self.met])
             count()
             wp.launch(push_apart, dim=(self.batch, self.writers), device=self.device, inputs=[
-                self.others, self.count_of, self.met, before.x, before.v, self.volume, self.plane_friction, step, c.particle_volume_m3], outputs=[pushed])
+                self.others, self.count_of, self.met, before.x, before.v, self.volume, density, self.plane_friction, step, c.particle_volume_m3], outputs=[pushed])
             if tape is not None:
                 tape.record_func(count, [before.x, before.v, pushed])  # on the way back, the counts of this substep are needed again
         if c.body_contact == "push":
@@ -866,7 +869,7 @@ class ReferenceRollout(_Rollout):
                 before.x, before.v, flying, before.one, before.other, self.active, self.volume, c.particle_volume_m3, bodies, step, substep, self.clock, c.body_friction],
                 outputs=[held, after.one, after.other])
             flying = held
-        values = [reference, before.x, flying, before.C, before.F, before.natural, self.active, self.volume, self.initial, mu, lam, step, self.density, c.dx, self.corner, self.lost]
+        values = [reference, before.x, flying, before.C, before.F, before.natural, self.active, self.volume, self.initial, mu, lam, step, density, c.dx, self.corner, self.lost]
         if teams:
             wp.launch_tiled(teams_to_places, dim=self.teams.shape[:2], block_dim=TEAM, device=self.device,
                             inputs=[self.teams, int(tape is not None), *values], outputs=[momentum, mass, moment], record_tape=False)
@@ -874,8 +877,8 @@ class ReferenceRollout(_Rollout):
                 tape.record_launch(particles_to_places, (self.batch, self.writers), 0, values, [momentum, mass, moment], self.device, block_dim=256)
         else:
             wp.launch(particles_to_places, dim=(self.batch, self.writers), device=self.device, inputs=values, outputs=[momentum, mass, moment])
-        sums = [momentum, mass, moment, self.gravity, self.plane_point, self.plane_normal, bodies, step, substep, self.clock, c.dx, self.density,
-                self.plane_friction, touched, self.yield_stress, self.viscosity, c.particle_volume_m3]
+        sums = [momentum, mass, moment, self.gravity, self.plane_point, self.plane_normal, bodies, step, substep, self.clock, c.dx, self.heaviest,
+                self.plane_friction, touched, self.viscosity, c.particle_volume_m3]
         if teams and tape is None:
             wp.launch(update_used_places, dim=self.used.shape, device=self.device, inputs=[self.used, *sums], outputs=[velocity])
         else:
@@ -890,5 +893,5 @@ class ReferenceRollout(_Rollout):
         if by_teams:
             tape.record_func(lambda: self._gather_back(reference, after, velocity), [reference, velocity, after.v, after.C])
         wp.launch(move_with_reference, dim=(self.batch, self.count), device=self.device, inputs=[
-            before.x, before.F, before.natural, self.active, after.v, after.C, step, mu, self.yield_stress, self.viscosity, c.dx, self.upper],
+            before.x, before.F, before.natural, self.active, after.v, after.C, step, mu, yield_stress, self.viscosity, c.dx, self.upper],
             outputs=[after.x, after.F, after.natural])

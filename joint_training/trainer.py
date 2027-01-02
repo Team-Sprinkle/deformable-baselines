@@ -23,6 +23,8 @@ class UnifiedTrainerConfig:
     material_grad_clip_norm: float = 1.0
     e_grad_clip_norm: float = 1.0
     nu_grad_clip_norm: float = 1.0
+    density_grad_clip_norm: float = 1.0
+    yield_grad_clip_norm: float = 1.0
     gaussian_grad_clip_norm: float = 5.0
     normalize_material_gradients: bool = True
     gradient_ema_decay: float = 0.95
@@ -36,6 +38,8 @@ class UnifiedTrainerConfig:
     material_parameter_tokens: tuple[str, ...] = (".phys_token_decoder.",)
     e_parameter_tokens: tuple[str, ...] = (".E_token_decoder.",)
     nu_parameter_tokens: tuple[str, ...] = (".nu_token_decoder.",)
+    density_parameter_tokens: tuple[str, ...] = (".material_head.density_point_head.",)
+    yield_parameter_tokens: tuple[str, ...] = (".material_head.yield_point_head.",)
     gaussian_parameter_tokens: tuple[str, ...] = (".dpt_head.",)
     deterministic: bool = False
     deterministic_warn_only: bool = True
@@ -246,6 +250,8 @@ class UnifiedTrainer:
             "material": [],
             "youngs_modulus": [],
             "poisson_ratio": [],
+            "density": [],
+            "yield_stress": [],
             "gaussian": [],
             "other": [],
         }
@@ -253,6 +259,8 @@ class UnifiedTrainer:
             ("material", self.config.material_parameter_tokens),
             ("youngs_modulus", self.config.e_parameter_tokens),
             ("poisson_ratio", self.config.nu_parameter_tokens),
+            ("density", self.config.density_parameter_tokens),
+            ("yield_stress", self.config.yield_parameter_tokens),
             ("gaussian", self.config.gaussian_parameter_tokens),
         )
         for name, parameter in self.model.named_parameters():
@@ -278,11 +286,13 @@ class UnifiedTrainer:
         raw_norms: dict[str, torch.Tensor] = {}
         normalization_scales: dict[str, float] = {}
         preclip_norms: dict[str, torch.Tensor] = {}
-        normalized_groups = {"youngs_modulus", "poisson_ratio"}
+        normalized_groups = {"youngs_modulus", "poisson_ratio", "density", "yield_stress"}
         clip_limits = {
             "material": self.config.material_grad_clip_norm,
             "youngs_modulus": self.config.e_grad_clip_norm,
             "poisson_ratio": self.config.nu_grad_clip_norm,
+            "density": self.config.density_grad_clip_norm,
+            "yield_stress": self.config.yield_grad_clip_norm,
             "gaussian": self.config.gaussian_grad_clip_norm,
             "other": self.config.grad_clip_norm,
         }

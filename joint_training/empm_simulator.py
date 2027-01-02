@@ -78,7 +78,14 @@ class EMPMSimulatorConfig:
     # Predict E or nu for every point of the object from the image at its pixel, not one for the whole object.
     E_per_point: bool = False
     nu_per_point: bool = False
-    # Points about this far apart share the E and nu predicted for them, whatever the loss. The simulation resolves
+    # The same for density and yield stress, which only the material of a dataset can start (``material_from`` of
+    # DifferentiableMPM). Motion tells E only over density, so that the mean density of an object stays as given.
+    density_per_point: bool = False
+    yield_per_point: bool = False
+    density_ratio_max: float = 4.0  # of a point over the mean of its object, either way
+    yield_pa_min: float = 10.0
+    yield_pa_max: float = 1e7
+    # Points about this far apart share the values predicted for them, whatever the loss. The simulation resolves
     # no less than a cell. How much they may differ beyond that is up to MaterialRegularityLoss.
     material_share_m: float = 0.01
     pixel_feature_dim: int = 128  # of PhysGM's dense head
@@ -128,6 +135,8 @@ class EMPMSimulatorConfig:
             raise ValueError("Poisson-ratio bounds must be ordered below 0.5")
         if not 0 < self.E_mpa_min < self.E_mpa_max:
             raise ValueError("EMPM E bounds must be positive and ordered")
+        if self.density_ratio_max <= 1 or not 0 < self.yield_pa_min < self.yield_pa_max:
+            raise ValueError("Density ratio and yield stress bounds must be ordered")
         if self.material_share_m <= 0:
             raise ValueError("material_share_m must be positive")
         if self.material_hidden_dim <= 0:
@@ -140,21 +149,28 @@ class EMPMSimulatorConfig:
         self.scene_mpm()
 
 
-def bounded_E_mpa(raw: torch.Tensor, config) -> torch.Tensor:
-    """E for an unbounded network value; zero gives ``E_mpa_bias``.
+def bounded(raw: torch.Tensor, start, low: float, high: float) -> torch.Tensor:
+    """A value between ``low`` and ``high`` for an unbounded network value; zero gives ``start``, a number or a tensor."""
+    share = (torch.as_tensor(start, dtype=torch.float64, device=raw.device) - low) / (high - low)
+    return low + (high - low) * torch.sigmoid(raw + (share / (1 - share)).log().to(raw.dtype))
 
-    Stiffness spans decades, so equal changes of ``raw`` are about equal ratios of E.
-    The gradient fades near the limits but never vanishes, so E can come back.
+
+def bounded_ratio(raw: torch.Tensor, start, low: float, high: float) -> torch.Tensor:
+    """``bounded`` for what spans decades: equal changes of ``raw`` are about equal ratios.
+
+    The gradient fades near the limits but never vanishes, so the value can come back.
     """
-    low, high = math.log(config.E_mpa_min), math.log(config.E_mpa_max)
-    start = (math.log(config.E_mpa_bias) - low) / (high - low)
-    return (low + (high - low) * torch.sigmoid(raw + math.log(start / (1 - start)))).exp()
+    return bounded(raw, torch.as_tensor(start, dtype=torch.float64, device=raw.device).log(), math.log(low), math.log(high)).exp()
 
 
-def bounded_nu(raw: torch.Tensor, config) -> torch.Tensor:
-    """nu for an unbounded network value; zero gives ``nu_bias``. The gradient never vanishes, as with E."""
-    start = (config.nu_bias - config.nu_min) / (config.nu_max - config.nu_min)
-    return config.nu_min + (config.nu_max - config.nu_min) * torch.sigmoid(raw + math.log(start / (1 - start)))
+def bounded_E_mpa(raw: torch.Tensor, config, start=None) -> torch.Tensor:
+    """E for an unbounded network value; zero gives ``start``, by default ``E_mpa_bias``."""
+    return bounded_ratio(raw, config.E_mpa_bias if start is None else start, config.E_mpa_min, config.E_mpa_max)
+
+
+def bounded_nu(raw: torch.Tensor, config, start=None) -> torch.Tensor:
+    """nu for an unbounded network value; zero gives ``start``, by default ``nu_bias``."""
+    return bounded(raw, config.nu_bias if start is None else start, config.nu_min, config.nu_max)
 
 
 class EMPMMaterialHead(nn.Module):
@@ -233,6 +249,51 @@ class EMPMMaterialHead(nn.Module):
             "nu_delta": nu_delta,
             **per_point,
         }
+
+
+class DatasetMaterial(nn.Module):
+    """The material that the dataset gives for each object, ``batch["material"]``, as it is or as the start of a prediction.
+
+    What ``E_per_point``, ``nu_per_point``, ``density_per_point`` and ``yield_per_point`` name is predicted for every
+    point from its pixel. The heads start at zero, so that every point starts with the value of its object.
+    """
+
+    def __init__(self, config: EMPMSimulatorConfig):
+        super().__init__()
+        self.config = config
+        for name in ("E", "nu", "density", "yield"):
+            wanted = getattr(config, f"{name}_per_point")
+            self.add_module(f"{name}_point_head", EMPMMaterialHead._point_head(config) if wanted else None)
+
+    def forward(self, backend_output: Mapping[str, Any], batch: Mapping[str, Any]) -> dict[str, torch.Tensor]:
+        if batch.get("material") is None:
+            raise KeyError("material_from 'dataset' needs materials in the config of the dataset")
+        config = self.config
+        e, nu, density, yield_stress = (batch["material"][key].float() for key in ("E_mpa", "nu", "density_kg_m3", "yield_stress_pa"))
+        if not ((e > config.E_mpa_min) & (e < config.E_mpa_max) & (nu > config.nu_min) & (nu < config.nu_max)).all():
+            raise ValueError("E or nu of the dataset is outside the material bounds")
+        out = {
+            "empm_E_mpa": e, "empm_nu": nu, "empm_density": density, "empm_yield_stress_pa": yield_stress,
+            "E_base_mpa": e, "nu_base": nu, "E_delta_mpa": torch.zeros_like(e), "nu_delta": torch.zeros_like(nu),
+        }
+        heads = (self.E_point_head, self.nu_point_head, self.density_point_head, self.yield_point_head)
+        if all(head is None for head in heads):
+            return out
+        if "pixel_features" not in backend_output:
+            raise KeyError("A material for every point needs the per-pixel features of the backend")
+        pixels = backend_output["pixel_features"].float()
+        raw = [None if head is None else head(pixels).squeeze(-1).float() for head in heads]
+        if raw[0] is not None:
+            out["empm_E_mpa_per_gaussian"] = bounded_E_mpa(raw[0], config, e[:, None])
+        if raw[1] is not None:
+            out["empm_nu_per_gaussian"] = bounded_nu(raw[1], config, nu[:, None])
+        if raw[2] is not None:  # over that of the object, whose mean the simulator keeps
+            out["empm_density_ratio_per_gaussian"] = (math.log(config.density_ratio_max) * torch.tanh(raw[2])).exp()
+        if raw[3] is not None:
+            if not ((yield_stress > config.yield_pa_min) & (yield_stress < config.yield_pa_max)).all():
+                raise ValueError("yield_per_point needs a yield stress within its bounds to start from: what never flows has no gradient")
+            out["empm_yield_stress_pa_per_gaussian"] = bounded_ratio(raw[3], yield_stress[:, None], config.yield_pa_min, config.yield_pa_max)
+        return out
 
 
 class SequenceEMPMMaterial(nn.Module):
@@ -453,8 +514,11 @@ class EMPMDifferentiableSimulator(nn.Module):
                 ) * scale[:, None, None] + observed_center
 
         e_pa, nu, bulk_pa, shear_pa = self._decode_material(backend_output, device)
-        spreads, e_points, nu_points = {}, e_pa, nu
-        chosen = {name: backend_output.get(key) for name, key in (("E", "empm_E_mpa_per_gaussian"), ("nu", "empm_nu_per_gaussian"))}
+        density, yield_stress = backend_output.get("empm_density"), backend_output.get("empm_yield_stress_pa")
+        spreads, points = {}, {"E": e_pa, "nu": nu, "density": density, "yield": yield_stress}
+        usual = {"E": e_pa, "nu": nu, "density": density, "yield": yield_stress} if batch.get("material") is not None else {}
+        chosen = {name: backend_output.get(f"empm_{key}_per_gaussian") for name, key in (
+            ("E", "E_mpa"), ("nu", "nu"), ("density", "density_ratio"), ("yield", "yield_stress_pa"))}
         if gaussian_indices is not None and any(value is not None for value in chosen.values()):
             rows = torch.arange(batch_size, device=device)[:, None]
             used = torch.ones_like(gaussian_indices, dtype=torch.bool) if point_mask is None else point_mask.bool()
@@ -463,31 +527,35 @@ class EMPMDifferentiableSimulator(nn.Module):
                     continue
                 if every.shape != backend_output["gaussians"]["opacity"].shape[:2]:
                     raise ValueError(f"Per-point {name} needs one value for every Gaussian")
-                each = every[rows, gaussian_indices].float()
+                each, decades = every[rows, gaussian_indices].float(), name != "nu"  # all but nu span decades
                 with torch.autocast(device_type=device.type, enabled=False):
-                    # Neighbours share it. Stiffness spans decades, so its mean is taken in logarithms.
-                    each = each.log() if name == "E" else each
+                    # Neighbours share it. What spans decades has its mean taken in logarithms.
+                    each = each.log() if decades else each
                     each = shared(each[..., None], used, initial_metric.float(), self.config.material_share_m)[..., 0]
-                    spreads["material_log_E" if name == "E" else "material_nu"] = each + math.log(1e6) if name == "E" else each
-                    each = each.exp() if name == "E" else each
-                with torch.no_grad():
                     if name == "E":
-                        reported = torch.stack([value[mask].log().mean().exp() for value, mask in zip(each, used)]) * 1e6  # geometric mean
-                    else:
-                        reported = torch.stack([value[mask].mean() for value, mask in zip(each, used)])
-                    unit, scale = ("_pa", 1e6) if name == "E" else ("", 1.0)
-                    ends = torch.stack([value[mask].quantile(value.new_tensor([0.05, 0.95])) for value, mask in zip(each, used)]) * scale
-                    spreads |= {f"{name}_low{unit}": ends[:, 0], f"{name}_high{unit}": ends[:, 1], f"{name}_points{unit}": each.detach() * scale}
+                        each = each + math.log(1e6)
+                    elif name == "density":  # a ratio so far, which must leave the mean of the object as it is
+                        mean = (each.exp() * used).sum(1) / used.sum(1).clamp_min(1)
+                        each = each - mean.log()[:, None] + density.float().log()[:, None]
+                    spreads[f"material_log_{name}" if decades else "material_nu"] = each
+                    if name in usual:
+                        spreads[f"usual_log_{name}" if decades else "usual_nu"] = usual[name].detach().log() if decades else usual[name].detach()
+                    each = points[name] = each.exp() if decades else each
+                with torch.no_grad():
+                    reported = torch.stack([value[mask].log().mean().exp() if decades else value[mask].mean() for value, mask in zip(each, used)])
+                    unit = {"E": "_pa", "nu": "", "density": "_kg_m3", "yield": "_pa"}[name]
+                    ends = torch.stack([value[mask].quantile(value.new_tensor([0.05, 0.95])) for value, mask in zip(each, used)])
+                    spreads |= {f"{name}_low{unit}": ends[:, 0], f"{name}_high{unit}": ends[:, 1], f"{name}_points{unit}": each.detach()}
                 if name == "E":
-                    e_points, e_pa = each * 1e6, reported
-                else:
-                    nu_points, nu = each, reported
+                    e_pa = reported
+                elif name == "nu":
+                    nu = reported
             shear_pa, bulk_pa = e_pa / (2.0 * (1.0 + nu)), e_pa / (3.0 * (1.0 - 2.0 * nu))
             spreads |= {"material_points_m": initial_metric.detach().float(), "material_point_mask": used}
         simulated_metric, deformation, diagnostics = self._rollout(
-            initial_metric, point_mask, e_points, nu_points, frames, batch, needs_deformation=gaussian_indices is not None,
-            yield_stress=backend_output.get("empm_yield_stress_pa"), viscosity=backend_output.get("empm_viscosity_pa_s"),
-            density=backend_output.get("empm_density"), table_friction=backend_output.get("empm_table_friction"),
+            initial_metric, point_mask, points["E"], points["nu"], frames, batch, needs_deformation=gaussian_indices is not None,
+            yield_stress=points["yield"], viscosity=backend_output.get("empm_viscosity_pa_s"),
+            density=points["density"], table_friction=backend_output.get("empm_table_friction"),
             kept_bend=backend_output.get("empm_kept_bend"),
         )
         output = {
@@ -537,7 +605,7 @@ class EMPMDifferentiableSimulator(nn.Module):
         Friction belongs to the object as much as to the table: ``table_friction`` (B,) of a known object
         replaces the scene's common value. ``kept_bend`` (B,) is how much of the bend of the first frame has
         become its natural shape, 0 by default: a new rope is straight, a cable stored in a coil is not.
-        ``e_pa`` and ``nu`` are (B,), or (B, N) for the particles of ``initial``. Where the recording starts in the middle of a
+        ``e_pa``, ``nu``, ``density`` and ``yield_stress`` are (B,), or (B, N) for the particles of ``initial``. Where the recording starts in the middle of a
         motion, the object starts with the velocity it has there, ``batch["rollout"]["initial_velocity_m_s"]``.
         """
         if batch.get("scene") is None:
@@ -558,6 +626,10 @@ class EMPMDifferentiableSimulator(nn.Module):
                 e_pa = spread(e_pa.log()[..., None], active, whole.position, whole.active)[..., 0].exp()
             if nu.ndim == 2:
                 nu = spread(nu[..., None], active, whole.position, whole.active)[..., 0]
+            if density is not None and density.ndim == 2:
+                density = spread(density.log()[..., None], active, whole.position, whole.active)[..., 0].exp()
+            if yield_stress is not None and yield_stress.ndim == 2:
+                yield_stress = spread(yield_stress.log()[..., None], active, whole.position, whole.active)[..., 0].exp()
             velocity = self._initial_velocity(batch, initial, active, whole)
             result = simulate(whole.position, e_pa, nu, scene, self.config.scene_mpm(), whole.active, whole.volume, yield_stress, viscosity, density, whole.bend, needs_deformation, velocity)
         deformation = result["deformation"][:, :, :count] if needs_deformation else None
@@ -653,8 +725,12 @@ class DifferentiableMPM(nn.Module):
         known_materials: Mapping[str, Mapping[str, Mapping[str, float]]] | None = None,
         known_density: Mapping[str, Mapping[str, float]] | None = None,
         gaussian_rollout: bool = True,
+        material_from: str = "mpm",
     ):
-        """``known_density[dataset][sequence]`` in kg/m3 goes with a predicted material, as motion only tells E over density."""
+        """``material_from`` "dataset" takes the material of each object from ``batch["material"]``, see ``DatasetMaterial``.
+
+        Otherwise it is predicted from the start values of ``config``, or given by ``known_materials``.
+        ``known_density[dataset][sequence]`` in kg/m3 goes with a predicted material, as motion only tells E over density."""
         super().__init__()
         if known_density is not None and known_materials is not None:
             raise ValueError("known_materials already name the density")
@@ -663,11 +739,18 @@ class DifferentiableMPM(nn.Module):
         if self.known_density is not None and not all(0 < value < math.inf for value in self.known_density.values()):
             raise ValueError("Every known density must be positive")
         base = config or EMPMSimulatorConfig()
-        if (base.E_per_point or base.nu_per_point) and (base.gaussian_initialization != "observed_surface" or not gaussian_rollout):
+        if material_from not in {"mpm", "dataset"}:
+            raise ValueError("material_from must be 'mpm' or 'dataset'")
+        self.dataset_material = material_from == "dataset"
+        if self.dataset_material and any(value is not None for value in (fixed_nu, material_sequences, known_materials, known_density)):
+            raise ValueError("With material_from 'dataset' every value comes from the dataset")
+        if (base.density_per_point or base.yield_per_point) and not self.dataset_material:
+            raise ValueError("Density and yield stress of every point start from the material of the dataset")
+        if (base.E_per_point or base.nu_per_point or base.density_per_point or base.yield_per_point) and (base.gaussian_initialization != "observed_surface" or not gaussian_rollout):
             raise ValueError("A material for every point needs gaussian_initialization 'observed_surface', where recorded points have pixels")
         self.fit_material_directly = material_sequences is not None
         self.material_from_batch = self.fit_material_directly or known_materials is not None
-        self.material_head = KnownEMPMMaterial(base, known_materials) if known_materials is not None else (
+        self.material_head = DatasetMaterial(base) if self.dataset_material else KnownEMPMMaterial(base, known_materials) if known_materials is not None else (
             SequenceEMPMMaterial(base, material_sequences, fixed_nu)
             if material_sequences is not None else EMPMMaterialHead(base, fixed_nu=fixed_nu)
         )
@@ -679,6 +762,8 @@ class DifferentiableMPM(nn.Module):
 
     def material(self, backend_output: Mapping[str, Any], batch: Mapping[str, Any]) -> dict[str, torch.Tensor]:
         """What the simulator has to know about the material of each object."""
+        if self.dataset_material:
+            return self.material_head(backend_output, batch)
         material = self.material_head(batch if self.material_from_batch else backend_output)
         if self.known_density is not None:
             keys = list(zip(batch["dataset_name"], batch["sequence_id"], strict=True))

@@ -43,6 +43,12 @@ config:
   # nu_per_point cannot be combined with mpm.fixed_nu.
   E_per_point: false
   nu_per_point: false
+  # The same for density and yield stress, with material_from: dataset. Otherwise the object has the value of the dataset.
+  density_per_point: false
+  yield_per_point: false
+  density_ratio_max: 4.0  # of a point over the mean of its object, which stays as given
+  yield_pa_min: 10.0
+  yield_pa_max: 10000000.0
   # Points about this far apart always share the E and nu predicted for them. Beyond that, material_loss decides.
   material_share_m: 0.01
   align_gaussians_to_observation: true

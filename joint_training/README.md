@@ -74,6 +74,11 @@ python -m joint_training.main config_name=empm_deform360 backend=physgm mpm=empm
 python -m joint_training.main config_name=empm_deform360 backend=physgm mpm=empm_native
 ```
 
+With `mpm.material_from=dataset`, E, nu, density and yield stress of each object come from `materials` in the config of
+its dataset. Each of the four is used as it is, or is where the prediction of one value for every point starts:
+`mpm.config.E_per_point`, `nu_per_point`, `density_per_point`, `yield_per_point`. The mean density of an object stays as
+given, since motion tells E only over density. Both solvers take all four. `overfit5_per_particle_material` predicts them all.
+
 `mpm=empm` is the default, on the grid of the first frame (`mpm.config.total_lagrangian=false` for a
 grid that moves along). It simulates batches in metres and seconds and knows
 no dataset names: gravity, recorded frame intervals, the support plane and the

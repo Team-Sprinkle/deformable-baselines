@@ -159,6 +159,10 @@ class PipelineValidator:
             "E_high_pa",
             "nu_low",
             "nu_high",
+            "density_low_kg_m3",
+            "density_high_kg_m3",
+            "yield_low_pa",
+            "yield_high_pa",
         ):
             value = output.get(key)
             if isinstance(value, torch.Tensor):

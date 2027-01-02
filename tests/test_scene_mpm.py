@@ -486,3 +486,30 @@ def test_nu_of_single_particles_has_the_right_gradient_and_matches_one_for_the_s
     with torch.no_grad():
         numeric = (loss_of(values(4e4), x=x, nu=nu + along) - loss_of(values(4e4), x=x, nu=nu - along)) / 2
     assert (nu.grad * along).sum().item() == pytest.approx(numeric.item(), rel=0.08)
+
+
+@pytest.mark.parametrize("total_lagrangian", [False, True])
+def test_density_and_yield_stress_may_differ_from_particle_to_particle(total_lagrangian) -> None:
+    s, x = gripped(6), block()
+    config = SceneMPMConfig(density=1000.0, segment_substeps=8, substeps_per_frame=60, total_lagrangian=total_lagrangian, self_contact=False)
+    flow = dict(E_pa=values(5e4), nu=values(0.3), scene=s, config=config)
+    each = lambda value: torch.full((1, len(x)), float(value), device=CUDA)
+    whole = simulate(x[None], **flow, yield_stress_pa=values(800.0), density=values(900.0))["positions"]
+    same = simulate(x[None], **flow, yield_stress_pa=each(800.0), density=each(900.0))["positions"]
+    torch.testing.assert_close(same, whole, rtol=0, atol=1e-6)
+
+    # Random patterns, and the change along one direction of each against differences.
+    draw = torch.Generator().manual_seed(0)
+    noise = lambda *shape: torch.randn(*shape, generator=draw).to(CUDA)
+    weigh = noise(*whole.shape)
+    log = {"yield_stress_pa": each(800.0).log() + 0.2 * noise(1, len(x)), "density": each(900.0).log() + 0.2 * noise(1, len(x))}
+    loss = lambda logs: (simulate(x[None], **flow, **{key: value.exp() for key, value in logs.items()})["positions"] * weigh).double().sum()
+    for name in log:
+        leaf = {key: value.clone().requires_grad_() for key, value in log.items()}
+        loss(leaf).backward()
+        slope = leaf[name].grad
+        assert slope.abs().max() > 0
+        along = slope / slope.norm()
+        size = 0.03 * len(x) ** 0.5 / 4
+        ends = [loss({**log, name: log[name] + sign * size * along}) for sign in (1, -1)]
+        assert float((ends[0] - ends[1]) / (2 * size)) == pytest.approx(float(slope.norm()), rel=0.1), name
