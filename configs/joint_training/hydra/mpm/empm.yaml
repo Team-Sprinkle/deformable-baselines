@@ -31,6 +31,10 @@ config:
   # held by friction ("push"). Push needs fingers that really press.
   body_contact: follow
   body_friction: 1.0
+  # The support as a "plane", which stops the nodes of the grid up to a cell before the object touches it, or as "points",
+  # which stop its surface and take 1.2 to 1.5 times as long.
+  table: plane
+  max_objects: 20  # of a scene, where the dataset tells them apart (rollout.object_numbers)
   material_parameterization: empm_E_nu
   E_mpa_bias: 0.2
   E_mpa_min: 0.001

@@ -86,6 +86,10 @@ rubs the others where their surfaces meet (`meeting.py`). `bond_pa` is how hard 
 place of the numbers: how much of each particle belongs to each object, which can be learned. Nothing predicts any of this yet.
 `still` are points of the surroundings that never move, as of a table; they are not simulated and only push back.
 
+`surroundings.py` makes both from what a dataset has: `objects_from_masks` lets the masks of all views vote for the object of
+each point, which goes to the simulator as `rollout.object_numbers`, and `mpm.config.table=points` turns the support plane into
+still points.
+
 `mpm=empm` is the default, on the grid of the first frame (`mpm.config.total_lagrangian=false` for a
 grid that moves along). It simulates batches in metres and seconds and knows
 no dataset names: gravity, recorded frame intervals, the support plane and the

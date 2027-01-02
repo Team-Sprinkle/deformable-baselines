@@ -19,6 +19,7 @@ from .data.common import transform_points
 from .observed_geometry import observed_gaussian_seeds, observed_surface_gaussian_indices
 from .postprocess import Postprocess, shared, spread
 from .scene_mpm import Scene, SceneMPMConfig, simulate
+from .surroundings import follow_nearest, table_points
 
 
 def _quaternion_to_matrix(quaternion: torch.Tensor) -> torch.Tensor:
@@ -67,6 +68,10 @@ class EMPMSimulatorConfig:
     # What touches a gripper or hand moves with it ("follow"), or, only with total_lagrangian, is pushed out and held by friction ("push").
     body_contact: str = "follow"
     body_friction: float = 1.0
+    # The support as the "plane" that stops the nodes of the grid, or as "points" that stop the surface of the objects.
+    table: str = "plane"
+    # Objects that one scene may have where ``batch["rollout"]["object_numbers"]`` tells them apart. Each gets its own grid.
+    max_objects: int = 20
     material_parameterization: str = "empm_E_nu"
     E_mpa_bias: float = 0.2
     E_mpa_min: float = 1e-3
@@ -107,12 +112,14 @@ class EMPMSimulatorConfig:
         return SceneMPMConfig(
             dx=self.dx_m, density=self.density, particle_volume_m3=(self.fill_spacing_m or 0.0025) ** 3, cfl=self.cfl, margin_m=self.domain_margin_m, segment_substeps=self.segment_substeps,
             start_in_equilibrium=self.start_in_equilibrium, total_lagrangian=self.total_lagrangian, self_contact=self.self_contact, measured_step=self.measured_step,
-            body_contact=self.body_contact, body_friction=self.body_friction,
+            body_contact=self.body_contact, body_friction=self.body_friction, max_objects=self.max_objects,
         )
 
     def validate(self) -> None:
         if self.particle_source not in {"rollout", "gaussians"}:
             raise ValueError("particle_source must be 'rollout' or 'gaussians'")
+        if self.table not in {"plane", "points"}:
+            raise ValueError("table must be 'plane' or 'points'")
         if self.material_parameterization != "empm_E_nu":
             raise ValueError("material_parameterization must be 'empm_E_nu'")
         if self.max_frames < 2 or self.max_particles <= 0:
@@ -631,12 +638,27 @@ class EMPMDifferentiableSimulator(nn.Module):
             if yield_stress is not None and yield_stress.ndim == 2:
                 yield_stress = spread(yield_stress.log()[..., None], active, whole.position, whole.active)[..., 0].exp()
             velocity = self._initial_velocity(batch, initial, active, whole)
-            result = simulate(whole.position, e_pa, nu, scene, self.config.scene_mpm(), whole.active, whole.volume, yield_stress, viscosity, density, whole.bend, needs_deformation, velocity)
+            still = None
+            if self.config.table == "points":
+                still, scene = table_points(scene, whole.position, whole.active, self.config.fill_spacing_m or 0.0025)
+            result = simulate(
+                whole.position, e_pa, nu, scene, self.config.scene_mpm(), whole.active, whole.volume, yield_stress, viscosity, density, whole.bend, needs_deformation, velocity,
+                objects=self._objects(batch, whole), still=still)
         deformation = result["deformation"][:, :, :count] if needs_deformation else None
         return result["positions"][:, :, :count], deformation, {
             "substeps_per_frame": result["substeps"].float().mean().to(initial.device),
             "simulated_particles": whole.active.sum(1).float().mean(),
         }
+
+    @staticmethod
+    def _objects(batch, whole):
+        """The object of all particles (B, N), or None where the batch does not tell several apart."""
+        number = (batch.get("rollout") or {}).get("object_numbers")
+        if number is None:
+            return None
+        every = torch.full(whole.active.shape, -1, dtype=torch.long, device=number.device)
+        every[:, :number.shape[1]] = number
+        return follow_nearest(every, whole.active & (every >= 0), whole.position.detach(), whole.active).clamp_min(0)
 
     def _initial_velocity(self, batch, initial, active, whole):
         """Velocity of all particles (B, N, 3) in the first frame, or None when it is not recorded or zero."""
