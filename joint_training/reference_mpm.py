@@ -49,7 +49,7 @@ def nominal_stress(f: wp.mat33, turn: wp.mat33, natural: wp.mat33, initial: wp.m
 @wp.kernel
 def mark_touched_places(
     x: wp.array2d(dtype=wp.vec3), reference: wp.array2d(dtype=wp.vec3), active: wp.array2d(dtype=int), s: Bodies, step: wp.array(dtype=float), substep: int, clock: wp.array(dtype=int),
-    dx: float, volume: wp.array2d(dtype=float), density: wp.array2d(dtype=float), yield_stress: wp.array2d(dtype=float), corner: wp.array(dtype=wp.vec3i), particle_volume: float,
+    dx: float, volume: wp.array2d(dtype=float), weighs: wp.array2d(dtype=float), density: wp.array2d(dtype=float), yield_stress: wp.array2d(dtype=float), corner: wp.array(dtype=wp.vec3i), particle_volume: float,
     touched: wp.array4d(dtype=wp.vec2),
 ):
     """``mark_touched`` where the particle is now, for the nodes of the first frame.
@@ -58,7 +58,7 @@ def mark_touched_places(
     on to a few of them, and one more or less would decide which of two hands the object follows.
     """
     b, p = wp.tid()
-    if active[b, p] == 0 or volume[b, p] == 0.0:
+    if active[b, p] == 0 or weighs[b, p] == 0.0:
         return
     if not touches_any(s, b, x[b, p], float(clock[0] + substep) * step[b], ball(volume[b, p], particle_volume)):
         return
@@ -70,7 +70,7 @@ def mark_touched_places(
     for i in range(3):
         for j in range(3):
             for k in range(3):
-                weight = volume[b, p] * density[b, p] * w[i, 0] * w[j, 1] * w[k, 2]
+                weight = weighs[b, p] * density[b, p] * w[i, 0] * w[j, 1] * w[k, 2]
                 wp.atomic_add(touched, b, base[0] + i, base[1] + j, base[2] + k, wp.vec2(weight, weight * yield_stress[b, p]))
 
 
@@ -581,7 +581,7 @@ class ReferenceRollout(_Rollout):
 
     def begin(self, x0, moving, start):
         self.reference = (x0 - self.origin[:, None]).contiguous()
-        self.teams = wp.from_torch(by_cell(self.reference, self.active_mask & (wp.to_torch(self.volume) > 0), self.config.dx).contiguous(), dtype=wp.int32)
+        self.teams = wp.from_torch(by_cell(self.reference, self.active_mask & (wp.to_torch(self.weighs) > 0), self.config.dx).contiguous(), dtype=wp.int32)
         mask, dx = self.active_mask[..., None], self.config.dx
         big = torch.tensor(torch.inf, device=x0.device)
         first = torch.floor(torch.where(mask, self.reference, big).amin(1) / dx) - 1
@@ -629,7 +629,7 @@ class ReferenceRollout(_Rollout):
             u = torch.randn(self.batch, *self.window, 3, device=torch_device, generator=torch.Generator(torch_device).manual_seed(0))
             heavy = make(wp.float32, (self.batch, *self.window))
             reference = wp.from_torch(self.reference, dtype=wp.vec3)
-            wp.launch(weigh_places, dim=(self.batch, self.writers), device=device, inputs=[reference, self.active, self.volume, self.density, dx, self.corner], outputs=[heavy])
+            wp.launch(weigh_places, dim=(self.batch, self.writers), device=device, inputs=[reference, self.active, self.weighs, self.density, dx, self.corner], outputs=[heavy])
             used = used_places(wp.to_torch(self.teams), self.reference, self.fixed_window[0].long(), dx)
             self.shaking = (wp.clone(wp.from_torch(u.contiguous(), dtype=wp.vec3)), make(wp.vec3, heavy.shape), heavy, reference, wp.from_torch(used.contiguous(), dtype=wp.vec3i),
                             make(wp.mat33, (self.batch, self.count)), make(wp.mat33, (self.batch, self.count)), make(wp.float32, self.batch), make(wp.float32, self.batch), wp.full(self.batch, 1.0, dtype=wp.float32, device=device))
@@ -646,22 +646,22 @@ class ReferenceRollout(_Rollout):
         wp.launch(take_shape, dim=(self.batch, self.writers), device=device, inputs=[F, self.active], outputs=[turn, spin])
         for _ in range(rounds):
             wp.launch_tiled(answer_of_teams, dim=self.teams.shape[:2], block_dim=TEAM, device=device,
-                            inputs=[self.teams, reference, F, natural, turn, spin, self.volume, mu, lam, dx, self.corner, u], outputs=[force])
+                            inputs=[self.teams, reference, F, natural, turn, spin, self.weighs, mu, lam, dx, self.corner, u], outputs=[force])
             wp.launch(shake_places, dim=used.shape, device=device, inputs=[used, heavy, shrink, force, u, above, below])
             wp.launch(compare_shaking, dim=self.batch, device=device, inputs=[above, below, shrink])
         return CALM * 2.0 * wp.to_torch(shrink).clamp_min(1e-20).sqrt()
 
     def _grids(self, grad):
-        momentum, mass, velocity, touched, pushed, kept, *room = super()._grids(grad)
+        momentum, mass, velocity, touched, pushed, kept, gathered, *room = super()._grids(grad)
         if not grad and wp.get_device(self.device).is_cuda:
             wp.launch(weigh_places, dim=(self.batch, self.writers), device=self.device, record_tape=False, inputs=[
-                wp.from_torch(self.reference, dtype=wp.vec3), self.active, self.volume, self.density, self.config.dx, self.corner], outputs=[mass])
+                wp.from_torch(self.reference, dtype=wp.vec3), self.active, self.weighs, self.density, self.config.dx, self.corner], outputs=[mass])
             self.used = wp.from_torch(used_places(wp.to_torch(self.teams), self.reference, self.fixed_window[0].long(), self.config.dx).contiguous(), dtype=wp.vec3i)
-        return momentum, mass, velocity, wp.zeros_like(momentum, requires_grad=grad), pushed, wp.zeros_like(pushed, requires_grad=grad), touched, kept, *room
+        return momentum, mass, velocity, wp.zeros_like(momentum, requires_grad=grad), pushed, wp.zeros_like(pushed, requires_grad=grad), touched, kept, gathered, *room
 
     @staticmethod
     def clear(grids):
-        momentum, mass, _, moment, _, _, touched, _, *room = grids
+        momentum, mass, _, moment, _, _, touched, _, _, *room = grids
         for sums in (momentum, mass, moment, touched, *room):
             sums.zero_()
 
@@ -671,18 +671,18 @@ class ReferenceRollout(_Rollout):
             self.clear(grids)
 
     def step(self, before, after, grids, material, step, bodies, substep, grouped=False, tape=None):
-        c, (momentum, mass, velocity, moment, pushed, held, touched, kept, *room), (mu, lam, density, yield_stress, strength, hold, reference) = self.config, grids, material
+        c, (momentum, mass, velocity, moment, pushed, held, touched, kept, gathered, *room), (mu, lam, density, yield_stress, strength, hold, hold_row, share, weighs, reference) = self.config, grids, material
         teams = grouped and wp.get_device(self.device).is_cuda
         if bodies.count and c.body_contact != "push":
             wp.launch(mark_touched_places, dim=(self.batch, self.writers), device=self.device, inputs=[
-                constant(before.x), constant(reference), self.active, bodies, step, substep, self.clock, c.dx, self.volume, density, yield_stress, self.corner, c.particle_volume_m3], outputs=[touched])
-        flying = self.stay(before, self.push(before, after, pushed, density, hold, step, tape), kept, hold, step)
+                constant(before.x), constant(reference), self.active, bodies, step, substep, self.clock, c.dx, self.volume, self.grips, density, yield_stress, self.corner, c.particle_volume_m3], outputs=[touched])
+        flying = self.stay(before, self.push(before, after, pushed, density, hold, share, step, tape), kept, hold, step)
         if c.body_contact == "push":
             wp.launch(push_off_bodies, dim=(self.batch, self.count), device=self.device, inputs=[
                 before.x, before.v, flying, before.one, before.other, self.active, self.volume, c.particle_volume_m3, bodies, step, substep, self.clock, c.body_friction],
                 outputs=[held, after.one, after.other])
             flying = held
-        values = [reference, before.x, flying, before.C, before.F, before.natural, self.active, self.volume, self.initial, mu, lam, step, density, c.dx, self.corner, self.lost]
+        values = [reference, before.x, flying, before.C, before.F, before.natural, self.active, weighs, self.initial, mu, lam, step, density, c.dx, self.corner, self.lost]
         if teams:
             wp.launch_tiled(teams_to_places, dim=self.teams.shape[:2], block_dim=TEAM, device=self.device,
                             inputs=[self.teams, int(tape is not None), *values], outputs=[momentum, mass, moment], record_tape=False)
@@ -697,16 +697,23 @@ class ReferenceRollout(_Rollout):
             wp.launch(update_used_places, dim=self.used.shape, device=self.device, inputs=[self.used, *sums], outputs=[velocity])
         else:
             wp.launch(update_places, dim=(self.batch, *self.window), device=self.device, inputs=sums, outputs=[velocity])
-        velocity = self.join(before, after, reference, velocity, mass, room, strength, hold, step, tape)
-        if before.natural.ptr == after.natural.ptr:
+        velocity = self.join(before, after, reference, velocity, mass, room, strength, hold_row, step, tape)
+        if before.natural.ptr == after.natural.ptr and not self.shared:
             wp.launch(gather_and_move, dim=(self.batch, self.count), device=self.device, inputs=[
                 reference, before.x, before.F, before.natural, self.active, velocity, self.corner, step, c.dx, self.upper], outputs=[after.x, after.v, after.C, after.F])
             return
         by_teams = tape is not None and teams
+        if self.shared:
+            self.gather(reference, gathered, velocity, tape if by_teams else None)
+            self.combine(gathered, after, share)
+            wp.launch(move_with_reference, dim=(self.batch, self.count), device=self.device, inputs=[
+                before.x, before.F, before.natural, self.active, after.v, after.C, step, mu, yield_stress, self.viscosity, c.dx, self.upper],
+                outputs=[after.x, after.F, after.natural])
+            return
         wp.launch(gather_velocity, dim=(self.batch, self.count), device=self.device, record_tape=not by_teams,
                   inputs=[reference, self.active, velocity, c.dx, self.corner], outputs=[after.v, after.C])
         if by_teams:
-            tape.record_func(lambda: self._gather_back(reference, after, velocity), [reference, velocity, after.v, after.C])
+            tape.record_func(lambda: self._gather_back(reference, (after.v, after.C), velocity), [reference, velocity, after.v, after.C])
         wp.launch(move_with_reference, dim=(self.batch, self.count), device=self.device, inputs=[
             before.x, before.F, before.natural, self.active, after.v, after.C, step, mu, yield_stress, self.viscosity, c.dx, self.upper],
             outputs=[after.x, after.F, after.natural])

@@ -690,3 +690,40 @@ def test_how_firmly_an_object_is_held_has_the_right_gradient(total_lagrangian) -
     with torch.no_grad():
         difference = (loss(hold * 1.05) - loss(hold * 0.95)) / 100
     assert float(hold.grad) == pytest.approx(float(difference), rel=0.03)
+
+
+@pytest.mark.parametrize("total_lagrangian", [False, True])
+def test_shares_of_objects_mean_what_their_numbers_do(total_lagrangian) -> None:
+    config = SceneMPMConfig(dx=0.01, density=500.0, cfl=0.45, total_lagrangian=total_lagrangian, measured_step=total_lagrangian)
+    x, objects = stacked()
+    places = torch.eye(5, device=CUDA)
+    run = lambda s, **told: simulate(x[None], values(1e5), values(0.3), s, config, **told)["positions"][0]
+    air = pinched(7, 0.012)
+    air.plane_normal.zero_()
+    spread = torch.where(objects[:, None] == 1, 0.5 * places[1] + 0.3 * places[3] + 0.2 * places[4], places[0])
+    for s, hold in ((pinched(7, 0.012), values(0.0, 0.0, 0.0, 0.0, 0.0)), (air, values(1e10, 0.0, 0.0, 0.0, 0.0))):
+        numbered = run(s, objects=objects[None], hold_s2=hold[None])
+        for share in (places[objects], spread):  # an object that lies evenly in several places is one all the same
+            torch.testing.assert_close(run(s, share=share[None], hold_s2=hold[None]), numbered, atol=1e-5, rtol=0)
+    # A small share in something that stands still does not hold the other one back.
+    y = run(air, share=(0.97 * places[objects] + 0.03 * places[1 - objects])[None], hold_s2=values(1e10, 0.0, 0.0, 0.0, 0.0)[None])
+    assert (y[-1] - y[0])[objects == 1, 1].mean() > 0.011 and (y[-1] - y[0])[objects == 0].abs().max() < 1e-3
+
+
+def test_lifting_tells_apart_what_was_taken_for_one_object() -> None:
+    config = SceneMPMConfig(dx=0.01, density=500.0, substeps_per_frame=70, segment_substeps=35, total_lagrangian=True)
+    x, objects = stacked()
+    s = pinched(4, 0.009)
+    with torch.no_grad():
+        truth = simulate(x[None], values(1e5), values(0.3), s, config, objects=objects[None])["positions"]
+    draw = torch.Generator(CUDA).manual_seed(0)
+    logit = (4.0 * torch.eye(3, device=CUDA)[0] + 0.3 * torch.randn(len(x), 3, device=CUDA, generator=draw)).requires_grad_()
+    descent, misses = torch.optim.Adam([logit], lr=0.3), []
+    for _ in range(25):
+        loss = ((simulate(x[None], values(1e5), values(0.3), s, config, share=logit.softmax(-1)[None])["positions"] - truth) * 1e3).square().sum(-1).mean()
+        descent.zero_grad()
+        loss.backward()
+        assert logit.grad.isfinite().all() and logit.grad.abs().max() < 1e2
+        descent.step()
+        misses.append(float(loss.detach()))
+    assert misses[-1] < 0.3 * misses[0]

@@ -16,6 +16,11 @@ Objects that lie on each other in the first frame may also be bonded, see ``bond
 bond lies, the nodes of both objects take the same velocity, as if they were one, as long as that takes no more force
 than the bond bears. Beyond that they slip, and the bond loses its strength for good over ``SceneMPMConfig.bond_opening_m``.
 
+A particle may belong to several objects, to each by a share. It then has a copy in the row of each, with that share of its
+mass, and moves with the mean of their velocities, see ``combine_copies``. Its first copy, in the object with the largest
+share, stands for it where surfaces meet. Two particles push each other by how little their shares are alike, so that a
+doubt about one object does not blow it up.
+
 An object may be held where it was in the first frame, as a table is, by a spring for each unit of its mass, see
 ``hold_in_place``. Without one it is free, and with a stiff one it does not move, whatever pushes or pulls it.
 """
@@ -41,6 +46,7 @@ HOLD = 0.25  # stiffness of the friction spring between objects, over the most t
 LIGHTEST = 1.0e-3  # mass of a node that takes part in a bond, over the heaviest density; less would make slopes endless
 GONE = 7.0  # a bond that has opened by so many times ``bond_opening_m`` has less than a thousandth of its strength, and is none
 PARTNERS = 4  # nearest particles of other objects among which a bond is looked for
+COPIES = 2  # objects that one particle may belong to at a time
 NO_ONE = 1.0e9  # a distance at which no neighbours are left within one object
 
 
@@ -54,9 +60,9 @@ def constant(array: wp.array) -> wp.array:
 
 
 @wp.func
-def burden(hold: wp.array2d(dtype=float), b: int, step: wp.array(dtype=float)):
-    """How many times heavier an object is for others because it is held. All of its particles are held alike."""
-    return 1.0 + step[b] * step[b] * hold[b, 0]
+def burden(hold: wp.array2d(dtype=float), b: int, p: int, step: wp.array(dtype=float)):
+    """How many times heavier a particle is for others because it is held."""
+    return 1.0 + step[b] * step[b] * hold[b, p]
 
 
 @wp.kernel
@@ -204,16 +210,19 @@ def facing(one: wp.vec4, two: wp.vec4, F_one: wp.mat33, F_two: wp.mat33, apart: 
     other particle does not count.
     """
     n = wp.vec3(0.0)
+    weight = float(0.0)
     if two[3] > SURFACE:
         m = faces(two, F_two)
         if wp.dot(m, apart) > 0.0:
             n += m * wp.pow(SURFACE / two[3], FLATTER)
+            weight += wp.pow(SURFACE / two[3], FLATTER)
     if one[3] > SURFACE:
         m = faces(one, F_one)
         if wp.dot(m, apart) < 0.0:
             n -= m * wp.pow(SURFACE / one[3], FLATTER)
+            weight += wp.pow(SURFACE / one[3], FLATTER)
     size = wp.length(n)
-    if size > 1.0e-12:
+    if size > 0.1 * weight:  # two that face the same way have nothing to do with a contact between them
         return n / size
     return apart / wp.max(wp.length(apart), 1.0e-9)
 
@@ -233,15 +242,60 @@ def bonded_still(one_area: float, one_worn: float, two_area: float, two_worn: fl
     return one_area > 0.0 and two_area > 0.0 and one_worn < opening and two_worn < opening
 
 
+@wp.kernel
+def combine_copies(
+    copies: wp.array3d(dtype=int), share: wp.array2d(dtype=float), v: wp.array2d(dtype=wp.vec3), C: wp.array2d(dtype=wp.mat33),
+    v_out: wp.array2d(dtype=wp.vec3), C_out: wp.array2d(dtype=wp.mat33),
+):
+    """The motion of a particle that several objects share."""
+    b, p = wp.tid()
+    mean = wp.vec3(0.0)
+    slope = wp.mat33(0.0)
+    for k in range(COPIES):
+        other = copies[b, p, k]
+        if other >= 0:
+            row = other // v.shape[1]
+            q = other % v.shape[1]
+            mean += share[row, q] * v[row, q]
+            slope += share[row, q] * C[row, q]
+    v_out[b, p] = mean
+    C_out[b, p] = slope
+
+
+@wp.func
+def unlike(copies: wp.array3d(dtype=int), share: wp.array2d(dtype=float), b: int, p: int, row: int, q: int):
+    """0 for two particles that belong to the same objects by the same shares, 1 if they have none in common."""
+    count = share.shape[1]
+    common = float(0.0)
+    one = float(0.0)
+    two = float(0.0)
+    for k in range(COPIES):
+        mine = copies[b, p, k]
+        if mine >= 0:
+            a = share[mine // count, mine % count]
+            one += a * a
+            for m in range(COPIES):
+                other = copies[row, q, m]
+                if other >= 0 and other // count == mine // count:
+                    common += a * share[other // count, other % count]
+        its = copies[row, q, k]
+        if its >= 0:
+            c = share[its // count, its % count]
+            two += c * c
+    return 1.0 - common / wp.sqrt(wp.max(one * two, 1.0e-20))
+
+
 @wp.kernel(enable_backward=False)
 def count_meeting(
-    others: wp.array3d(dtype=int), count_of: wp.array2d(dtype=int), lie: wp.array(dtype=wp.vec3), surface: wp.array2d(dtype=wp.vec4), skin: wp.array2d(dtype=float), F: wp.array2d(dtype=wp.mat33),
+    lead: wp.array2d(dtype=int), others: wp.array3d(dtype=int), count_of: wp.array2d(dtype=int), lie: wp.array(dtype=wp.vec3), surface: wp.array2d(dtype=wp.vec4), skin: wp.array2d(dtype=float), F: wp.array2d(dtype=wp.mat33),
     x: wp.array2d(dtype=wp.vec3), v: wp.array2d(dtype=wp.vec3), volume: wp.array2d(dtype=float),
     step: wp.array(dtype=float), particle_volume: float, bond_area: wp.array2d(dtype=float), worn: wp.array2d(dtype=float), opening: float,
     met: wp.array2d(dtype=int),
 ):
     """How many others each particle overlaps now or will in this substep."""
     b, p = wp.tid()
+    if lead[b, p] != b * x.shape[1] + p:
+        return
     many = int(0)
     for k in range(count_of[b, p]):
         row = others[b, p, k] // x.shape[1]
@@ -262,7 +316,7 @@ def count_meeting(
 
 @wp.kernel
 def push_apart(
-    others: wp.array3d(dtype=int), count_of: wp.array2d(dtype=int), met: wp.array2d(dtype=int), lie: wp.array(dtype=wp.vec3), surface: wp.array2d(dtype=wp.vec4), skin: wp.array2d(dtype=float), F: wp.array2d(dtype=wp.mat33),
+    lead: wp.array2d(dtype=int), copies: wp.array3d(dtype=int), share: wp.array2d(dtype=float), shared: int, others: wp.array3d(dtype=int), count_of: wp.array2d(dtype=int), met: wp.array2d(dtype=int), lie: wp.array(dtype=wp.vec3), surface: wp.array2d(dtype=wp.vec4), skin: wp.array2d(dtype=float), F: wp.array2d(dtype=wp.mat33),
     x: wp.array2d(dtype=wp.vec3), v: wp.array2d(dtype=wp.vec3), volume: wp.array2d(dtype=float), density: wp.array2d(dtype=float),
     friction: wp.array(dtype=float), step: wp.array(dtype=float), particle_volume: float, bond_area: wp.array2d(dtype=float), worn: wp.array2d(dtype=float), opening: float, hold: wp.array2d(dtype=float), drawn: wp.array2d(dtype=wp.vec3),
     v_out: wp.array2d(dtype=wp.vec3), drawn_out: wp.array2d(dtype=wp.vec3),
@@ -271,38 +325,43 @@ def push_apart(
 
     ``drawn`` is how far each particle has slid on other objects while it sticks to them.
     """
-    b, p = wp.tid()
+    own_row, own_place = wp.tid()
+    b = lead[own_row, own_place] // x.shape[1]  # every copy of a particle is pushed as its first
+    p = lead[own_row, own_place] % x.shape[1]
     change = wp.vec3(0.0)
     further = wp.vec3(0.0)
     touching = float(0.0)
     for k in range(count_of[b, p]):
         row = others[b, p, k] // x.shape[1]
         q = others[b, p, k] % x.shape[1]
-        other = volume[row, q] * (density[row, q] / density[b, p]) * (burden(hold, row, step) / burden(hold, b, step))
+        other = volume[row, q] * (density[row, q] / density[b, p]) * (burden(hold, row, q, step) / burden(hold, b, p, step))
         part = other / (volume[b, p] + other)
         apart = x[b, p] - x[row, q] + (lie[b] - lie[row])
         relative = v[b, p] - v[row, q]
         radii = ball(volume[b, p], particle_volume) + ball(volume[row, q], particle_volume)
         # Each push alone would undo its overlap. Together they must not undo it many times over.
-        shared = 1.0 / float(wp.max(wp.max(met[b, p], met[row, q]), 1))
+        split = 1.0 / float(wp.max(wp.max(met[b, p], met[row, q]), 1))
         if row == b:
-            change += pushed_apart(apart, relative, radii, part, friction[b], step[b]) * shared
+            change += pushed_apart(apart, relative, radii, part, friction[b], step[b]) * split
         elif not bonded_still(bond_area[b, p], worn[b, p], bond_area[row, q], worn[row, q], opening):
             n = facing(surface[b, p], surface[row, q], F[b, p], F[row, q], apart)
             overlap = overlap_of(apart, relative, n, radii, skin[b, p] + skin[row, q], step[b])
             if overlap > 0.0:
                 push = overlap / step[b]
+                apart_by = split
+                if shared != 0:
+                    apart_by = split * unlike(copies, share, b, p, row, q)
                 sliding = relative - wp.dot(relative, n) * n
                 spring = 0.5 * (drawn[b, p] - drawn[row, q])  # each of the two has its own, which is the other way round
                 spring = spring - wp.dot(spring, n) * n
                 wanted = spring * (HOLD / step[b]) + sliding
                 held = wp.min(friction[b] * push / wp.sqrt(wp.dot(wanted, wanted) + 1.0e-12), 1.0)
-                change += (push * n - wanted * held) * (part * shared)
+                change += (push * n - wanted * held) * (part * apart_by)
                 # Where it slides, the spring is no longer than the friction holds it.
                 further += (spring + step[b] * sliding) * held
                 touching += 1.0
-    v_out[b, p] = v[b, p] + change
-    drawn_out[b, p] = further / wp.max(touching, 1.0)
+    v_out[own_row, own_place] = v[own_row, own_place] + change
+    drawn_out[own_row, own_place] = further / wp.max(touching, 1.0)
 
 
 @wp.func
@@ -359,7 +418,7 @@ def other_node(node: wp.vec3i, b: int, r: int, lattice: wp.array(dtype=wp.vec3i)
     return node + lattice[b] + corner[b] - lattice[r] - corner[r]
 
 
-# The next three go over every node and every friend of its row, one thread each. Loops over the friends within a thread
+# The next three go over every node and every friend of its row, one thread each. ``hold`` is that of the whole object there. Loops over the friends within a thread
 # would be shorter, but Warp takes their gradient wrongly.
 
 
@@ -374,14 +433,14 @@ def meet_nodes(
     b = pair // friends.shape[1]
     f = pair % friends.shape[1]
     if f == 0:
-        wp.atomic_add(every, b, i, j, k, mass[b, i, j, k] * burden(hold, b, step))
+        wp.atomic_add(every, b, i, j, k, mass[b, i, j, k] * burden(hold, b, 0, step))
     r = friends[b, f]
     if r < 0:
         return
     at = other_node(wp.vec3i(i, j, k), b, r, lattice, corner)
     if not within(at, mass.shape[1], mass.shape[2], mass.shape[3]):
         return
-    wp.atomic_add(every, b, i, j, k, mass[r, at[0], at[1], at[2]] * burden(hold, r, step))
+    wp.atomic_add(every, b, i, j, k, mass[r, at[0], at[1], at[2]] * burden(hold, r, 0, step))
     if gripped[r, at[0], at[1], at[2]] > 0.0 and mass[r, at[0], at[1], at[2]] > LIGHTEST * heaviest[r]:
         wp.atomic_add(fixed, b, i, j, k, 1.0)
 
@@ -413,11 +472,11 @@ def need_of_bonds(
     scale = particle_volume / step[b]
     # What a body moves does not give way, and the other one has to be moved as a whole.
     if gripped[b, i, j, k] > 0.0:
-        scale = scale * mass[r, at[0], at[1], at[2]] * burden(hold, r, step)
+        scale = scale * mass[r, at[0], at[1], at[2]] * burden(hold, r, 0, step)
     elif fixed[b, i, j, k] > 0.0:
-        scale = scale * mass[b, i, j, k] * burden(hold, b, step)
+        scale = scale * mass[b, i, j, k] * burden(hold, b, 0, step)
     else:
-        scale = scale * mass[b, i, j, k] * burden(hold, b, step) * mass[r, at[0], at[1], at[2]] * burden(hold, r, step) / every[b, i, j, k]
+        scale = scale * mass[b, i, j, k] * burden(hold, b, 0, step) * mass[r, at[0], at[1], at[2]] * burden(hold, r, 0, step) / every[b, i, j, k]
     wp.atomic_add(need, b, i, j, k, wp.vec4(apart[0] * scale, apart[1] * scale, apart[2] * scale, 0.5 * (bears[b, i, j, k] + bears[r, at[0], at[1], at[2]])))
 
 
@@ -494,7 +553,7 @@ def join_objects(
         if gripped[r, at[0], at[1], at[2]] > 0.0:
             wp.atomic_add(joined, b, i, j, k, apart * (-part / fixed[b, i, j, k]))
         return
-    wp.atomic_add(joined, b, i, j, k, apart * (-part * mass[r, at[0], at[1], at[2]] * burden(hold, r, step) / every[b, i, j, k]))
+    wp.atomic_add(joined, b, i, j, k, apart * (-part * mass[r, at[0], at[1], at[2]] * burden(hold, r, 0, step) / every[b, i, j, k]))
 
 
 @wp.kernel
@@ -561,13 +620,15 @@ class Meeting:
     variant = None  # room in the lists of particles that may meet now; None while no two are near each other
     others = None
     bonds = None
+    shared = False  # whether particles belong to several objects
     held = False  # whether any object is held in place
     several = False  # whether scenes have objects of their own rows
     spare = 0.0  # metres by which two particles may come closer before the lists are made anew
 
-    def prepare_meeting(self, x0: torch.Tensor, scene_of: torch.Tensor | None, start: torch.Tensor):
+    def prepare_meeting(self, x0: torch.Tensor, scene_of: torch.Tensor | None, start: torch.Tensor, copies: torch.Tensor | None):
         """``scene_of`` (B,) is the scene of each row where its objects are rows of their own. ``start`` is the deformation
-        that the rollout begins with."""
+        that the rollout begins with. ``copies`` (B, N, COPIES) are those of the particle that each one is a copy of, the first
+        one first, by their number in the batch, and -1 for none."""
         c, volume = self.config, wp.to_torch(self.volume)
         self.several = scene_of is not None
         within = c.total_lagrangian and c.self_contact  # parts of one object too; the moving grid sees to those by itself
@@ -579,7 +640,14 @@ class Meeting:
         self.scene_index = rows if scene_of is None else scene_of.to(x0.device).long()
         first = torch.full((self.batch,), self.batch, device=x0.device).scatter_reduce(0, self.scene_index, rows, "amin")[self.scene_index]
         lie = self.origin - self.origin[first]
-        self.there = self.active_mask & (volume > 0)
+        number = torch.arange(self.batch * self.count, device=x0.device).view(self.batch, self.count)
+        first_copy = number if copies is None else copies[..., 0]
+        self.lead = wp.from_torch(first_copy.int().contiguous(), dtype=wp.int32)
+        self.copies = wp.from_torch((torch.stack((number, *[torch.full_like(number, -1)] * (COPIES - 1)), -1) if copies is None else copies).int().contiguous(), dtype=wp.int32)
+        self.shared = copies is not None
+        self.there = self.active_mask & (volume > 0) & (first_copy == number)
+        stands = wp.from_torch((self.active_mask & (first_copy == number)).int().contiguous(), dtype=wp.int32)
+        self.stands = stands  # active, and not the further copy of another
         self.widest = (1.2 if scene_of is None else 1.5) * float((volume * self.there).max() * c.particle_volume_m3) ** (1 / 3)
         self.others = wp.zeros((self.batch, self.count, LISTED), dtype=wp.int32, device=self.device)
         self.count_of = wp.zeros((self.batch, self.count), dtype=wp.int32, device=self.device)
@@ -595,7 +663,7 @@ class Meeting:
             width = AROUND * self.widest / 1.5
             starts, order, points = self.table(x0 - self.origin[:, None], width)
             wp.launch(find_surface, dim=(self.batch, self.writers), device=self.device, record_tape=False, inputs=[
-                starts, order, width, points, self.active, self.volume, c.particle_volume_m3, self.scene_of], outputs=[surface, skin])
+                starts, order, width, points, stands, self.volume, c.particle_volume_m3, self.scene_of], outputs=[surface, skin])
             # How far each particle reaches towards other objects: half its width, but objects that lie closer than that in the
             # first frame, as their surfaces are only known so well, are not thrown apart.
             wide = 0.5 * (volume * c.particle_volume_m3).pow(1 / 3)
@@ -636,6 +704,10 @@ class Meeting:
             return flying
         wp.launch(hold_in_place, dim=(self.batch, self.count), device=self.device, inputs=[before.x, flying, self.lie, self.first_at, hold, step], outputs=[kept])
         return kept
+
+    def combine(self, gathered, after, share):
+        """The velocities and their slopes of particles whose copies have ``gathered`` them from several grids."""
+        wp.launch(combine_copies, dim=(self.batch, self.count), device=self.device, inputs=[self.copies, share, *gathered], outputs=[after.v, after.C])
 
     def grip(self, touched, room):
         if self.bonds is not None:
@@ -705,28 +777,30 @@ class Meeting:
             self.most.zero_()
             wp.launch(find_meeting, dim=(self.batch, self.writers), device=self.device, record_tape=False, inputs=[
                 *table, wp.from_torch(v.contiguous(), dtype=wp.vec3), wp.from_torch(drift.contiguous(), dtype=wp.vec3), self.first_at,
-                self.volume, self.active, self.widest, fastest, ahead, self.spare, self.neighbours, self.scene_of], outputs=[self.others, self.count_of, self.most])
+                self.volume, self.stands, self.widest, fastest, ahead, self.spare, self.neighbours, self.scene_of], outputs=[self.others, self.count_of, self.most])
             most, room = int(self.most.numpy()[0]), self.others.shape[2]
             if most <= room:
                 break
             self.others = wp.zeros((self.batch, self.count, 2 * most), dtype=wp.int32, device=self.device)
         self.variant = room if most else None
 
-    def push(self, before, after, pushed, density, hold, step, tape=None):
+    def push(self, before, after, pushed, density, hold, share, step, tape=None):
         """The velocities of ``before`` after what meets has pushed each other, in ``pushed`` unless nothing is near."""
         if self.variant is None:
             if self.several:
                 wp.launch(let_go, dim=(self.batch, self.count), device=self.device, outputs=[after.drawn])
             return before.v
-        drawn = (before.drawn, after.drawn) if self.several else (self.nothing, self.nothing)
+        # What friction remembers passes no gradient back. Particles at rest tremble by some 1e-8 m, and the slope of that
+        # grows by half in every substep, although nothing of it can be seen in the motion.
+        drawn = (constant(before.drawn), after.drawn) if self.several else (self.nothing, self.nothing)
         bond = [self.no_bond, self.no_bond] if self.bonds is None else [self.bonds[1], constant(before.worn)]
         bond.append(self.config.bond_opening_m)
         pairs, volume = [*self.pairs, before.F], self.config.particle_volume_m3
         count = lambda: wp.launch(count_meeting, dim=(self.batch, self.writers), device=self.device, record_tape=False, inputs=[
-            self.others, self.count_of, *pairs, before.x, before.v, self.volume, step, volume, *bond], outputs=[self.met])
+            self.lead, self.others, self.count_of, *pairs, before.x, before.v, self.volume, step, volume, *bond], outputs=[self.met])
         count()
         wp.launch(push_apart, dim=(self.batch, self.writers), device=self.device, inputs=[
-            self.others, self.count_of, self.met, *pairs, before.x, before.v, self.volume, density, self.plane_friction, step, volume, *bond, hold, drawn[0]], outputs=[pushed, drawn[1]])
+            self.lead, self.copies, share, int(self.shared), self.others, self.count_of, self.met, *pairs, before.x, before.v, self.volume, density, self.plane_friction, step, volume, *bond, hold, drawn[0]], outputs=[pushed, drawn[1]])
         if tape is not None:
             tape.record_func(count, [before.x, before.v, pushed])  # on the way back, the counts of this substep are needed again
         return pushed
