@@ -657,7 +657,7 @@ class ReferenceRollout(_Rollout):
             wp.launch(weigh_places, dim=(self.batch, self.writers), device=self.device, record_tape=False, inputs=[
                 wp.from_torch(self.reference, dtype=wp.vec3), self.active, self.weighs, self.density, self.config.dx, self.corner], outputs=[mass])
             self.used = wp.from_torch(used_places(wp.to_torch(self.teams), self.reference, self.fixed_window[0].long(), self.config.dx).contiguous(), dtype=wp.vec3i)
-        return momentum, mass, velocity, wp.zeros_like(momentum, requires_grad=grad), pushed, wp.zeros_like(pushed, requires_grad=grad), touched, kept, gathered, *room
+        return momentum, mass, velocity, wp.zeros_like(momentum, requires_grad=grad), pushed, wp.zeros_like(pushed[0], requires_grad=grad), touched, kept, gathered, *room
 
     @staticmethod
     def clear(grids):
@@ -676,7 +676,7 @@ class ReferenceRollout(_Rollout):
         if bodies.count and c.body_contact != "push":
             wp.launch(mark_touched_places, dim=(self.batch, self.writers), device=self.device, inputs=[
                 constant(before.x), constant(reference), self.active, bodies, step, substep, self.clock, c.dx, self.volume, self.grips, density, yield_stress, self.corner, c.particle_volume_m3], outputs=[touched])
-        flying = self.stay(before, self.push(before, after, pushed, density, hold, share, step, tape), kept, hold, step)
+        flying = self.stay(before, self.push_off(before, after, self.push(before, after, pushed[0], density, hold, share, step, tape), pushed[1], step, tape), kept, hold, step)
         if c.body_contact == "push":
             wp.launch(push_off_bodies, dim=(self.batch, self.count), device=self.device, inputs=[
                 before.x, before.v, flying, before.one, before.other, self.active, self.volume, c.particle_volume_m3, bodies, step, substep, self.clock, c.body_friction],

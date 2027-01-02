@@ -7,6 +7,7 @@ if not torch.cuda.is_available():
     pytest.skip("Scene MPM tests need CUDA", allow_module_level=True)
 
 from joint_training.data.scene import box_planes
+from joint_training.meeting import Still
 from joint_training.scene_mpm import Scene, SceneMPMConfig, simulate
 
 CUDA = "cuda:0"
@@ -748,3 +749,32 @@ def test_a_finger_moves_all_of_an_object_that_lies_a_little_in_an_empty_place(to
     # Where others own the object, it does not take them along.
     y = run(share=(0.97 * places[objects] + 0.03 * torch.where(objects[:, None] == 0, places[2], places[0]))[None])
     assert (y[-1] - y[0])[objects == 1, 1].mean() > 0.0115 and (y[-1] - y[0])[objects == 0, 1].mean() < 5e-4
+
+
+@pytest.mark.parametrize("total_lagrangian", [False, True])
+def test_still_points_do_what_an_object_that_is_held_does(total_lagrangian) -> None:
+    config = SceneMPMConfig(dx=0.01, density=500.0, cfl=0.45, total_lagrangian=total_lagrangian, measured_step=total_lagrangian)
+    table, lying = block((0.2, 0.005, 0.2), low=(-0.09, -0.005, -0.09)), block((0.02, 0.02, 0.02), low=(0.0004, 0.002, 0.0007))  # much wider than the grid
+    x = torch.cat((table, lying))
+    objects = (torch.arange(len(x), device=CUDA) >= len(table)).long()
+    top = table[table[:, 1] > -0.0025]
+    up = torch.zeros_like(top)
+    up[:, 1] = 1
+    there = lambda points: torch.ones(1, len(points), dtype=torch.bool, device=CUDA)
+    for sideways in (0.0, 0.15 * 9.8):
+        s = scene(10, floor=-0.05, interval=1 / 30, gravity=(sideways, -9.8, 0.0))
+        held = simulate(x[None], values(1e5), values(0.3), s, config, objects=objects[None], hold_s2=values(1e10, 0.0)[None])["positions"][0][:, objects == 1]
+        # With a normal that is given and not found, it comes to lie up to a quarter of a particle beside that.
+        for still, aside in ((Still(table[None], there(table), 0.0025), 3e-4), (Still(top[None], there(top), 0.0025, up[None]), 7e-4)):
+            y = simulate(lying[None], values(1e5), values(0.3), s, config, still=still)["positions"][0]
+            assert (y - held).norm(dim=-1).mean(1).max() < aside
+            assert 0.0015 < (y[0] - y[-1])[:, 1].mean() < 0.0025 and (y[-1] - y[-2]).norm(dim=-1).max() < 2e-4
+
+
+def test_still_points_of_one_scene_mean_nothing_to_another() -> None:
+    config = SceneMPMConfig(dx=0.01, density=500.0, cfl=0.45, total_lagrangian=True, measured_step=True)
+    table, lying = block((0.06, 0.005, 0.06), low=(-0.02, -0.005, -0.02)), block((0.02, 0.02, 0.02))
+    there = torch.stack((torch.ones(len(table), dtype=torch.bool, device=CUDA), torch.zeros(len(table), dtype=torch.bool, device=CUDA)))
+    y = simulate(lying.expand(2, -1, -1), values(1e5, 1e5), values(0.3, 0.3), scene(7, batch=2, interval=1 / 30), config, still=Still(table.expand(2, -1, -1), there, 0.0025))["positions"]
+    fallen = (y[:, 0] - y[:, -1])[..., 1].mean(1)
+    assert fallen[0].abs() < 1e-3 and fallen[1] > 0.15

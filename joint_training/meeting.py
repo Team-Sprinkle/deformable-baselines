@@ -23,10 +23,13 @@ doubt about one object does not blow it up.
 
 An object may be held where it was in the first frame, as a table is, by a spring for each unit of its mass, see
 ``hold_in_place``. Without one it is free, and with a stiff one it does not move, whatever pushes or pulls it.
+
+What is known never to move need not be simulated at all. Such ``Still`` points only push off and rub what comes to them.
 """
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import math
 
 import torch
@@ -41,6 +44,7 @@ LISTED = 32  # others that each particle has room for at first
 AROUND = 2.5  # particle widths within which the others of an object tell where its surface faces
 SURFACE = 0.15  # how one-sided these others must lie, over that distance, to speak of a surface
 FLATTER = 8.0  # power of its one-sidedness by which a surface counts less
+FACE = 0.3  # how one-sided a flat face is
 BESIDE = 0.8  # widths by which two particles may lie beside each other and still be opposite; half a diagonal is 0.71
 HOLD = 0.25  # stiffness of the friction spring between objects, over the most that one substep can take
 LIGHTEST = 1.0e-3  # mass of a node that takes part in a bond, over the heaviest density; less would make slopes endless
@@ -104,12 +108,18 @@ def pushed_apart(apart: wp.vec3, relative: wp.vec3, radii: float, part: float, f
 
 
 @wp.func
+def around_table(at: float):
+    """Number of a cell in one direction of the table. What lies before its start comes around from the end."""
+    rest = wp.mod(wp.floor(at), float(CELLS))
+    if rest < 0.0:
+        rest += float(CELLS)
+    return int(rest)
+
+
+@wp.func
 def cell_of(at: wp.vec3):
     """Number of the cell of the table that the place ``at``, in cells, belongs to."""
-    x = wp.mod(wp.floor(at[0]), float(CELLS))
-    y = wp.mod(wp.floor(at[1]), float(CELLS))
-    z = wp.mod(wp.floor(at[2]), float(CELLS))
-    return (int(x) * CELLS + int(y)) * CELLS + int(z)
+    return (around_table(at[0]) * CELLS + around_table(at[1])) * CELLS + around_table(at[2])
 
 
 @wp.kernel(enable_backward=False)
@@ -614,18 +624,126 @@ def let_go(drawn: wp.array2d(dtype=wp.vec3)):
     drawn[b, p] = wp.vec3(0.0)
 
 
+@dataclass
+class Still:
+    """Points of the surroundings that never move, as of a table: B scenes, M points. One layer is enough with ``normal``."""
+
+    position: torch.Tensor  # (B, M, 3)
+    there: torch.Tensor  # (B, M), which of them exist
+    width_m: float  # distance from one to the next
+    normal: torch.Tensor | None = None  # (B, M, 3), which way the surface faces; otherwise found from how two or more layers lie
+
+
+def cells(points: torch.Tensor, there: torch.Tensor, width: float):
+    """Order of ``points`` (M, 3) by their cells, ``width`` wide, and where each cell starts. What is not ``there`` comes last.
+    Not Warp's own HashGrid: in version 1.8.1 a run after one that built it fails with an illegal memory access."""
+    x_cell, y_cell, z_cell = (points / width).floor().long().remainder(CELLS).unbind(1)
+    cell = ((x_cell * CELLS + y_cell) * CELLS + z_cell).masked_fill(~there, CELLS**3)
+    return cell.argsort(), torch.cat((cell.new_zeros(1), torch.bincount(cell, minlength=CELLS**3 + 1).cumsum(0)))
+
+
+@wp.kernel(enable_backward=False)
+def find_still(
+    starts: wp.array(dtype=int), sorted_ids: wp.array(dtype=int), width: float, still: wp.array(dtype=wp.vec3), many: int, points: wp.array(dtype=wp.vec3), scene_of: wp.array(dtype=int),
+    stands: wp.array2d(dtype=int), v: wp.array2d(dtype=wp.vec3), ahead: float, reach: float,
+    others: wp.array3d(dtype=int), count_of: wp.array2d(dtype=int), most: wp.array(dtype=int), nearest: wp.array2d(dtype=float),
+):
+    """List for each particle the still points within ``reach`` or the way it goes in the time ``ahead``, and how near the nearest is."""
+    b, p = wp.tid()
+    count_of[b, p] = 0
+    nearest[b, p] = NO_ONE
+    if stands[b, p] == 0:
+        return
+    at = points[b * stands.shape[1] + p]
+    found = int(0)
+    close = float(NO_ONE)
+    far = wp.min(reach + wp.length(v[b, p]) * ahead, FARTHEST_M)
+    for near_cell in range(27):
+        cell = cell_of(at / width + wp.vec3(float(near_cell // 9 - 1), float(near_cell // 3 % 3 - 1), float(near_cell % 3 - 1)))
+        for place in range(starts[cell], starts[cell + 1]):
+            other = sorted_ids[place]
+            distance = wp.length(still[other] - at)
+            if distance < far and other // many == scene_of[b]:
+                close = wp.min(close, distance)
+                if found < others.shape[2]:
+                    others[b, p, found] = other
+                found += 1
+    nearest[b, p] = close
+    count_of[b, p] = wp.min(found, others.shape[2])
+    if found > 0:
+        wp.atomic_max(most, 0, found)
+
+
+@wp.kernel(enable_backward=False)
+def count_still(
+    lead: wp.array2d(dtype=int), others: wp.array3d(dtype=int), count_of: wp.array2d(dtype=int), lie: wp.array(dtype=wp.vec3), surface: wp.array2d(dtype=wp.vec4), skin: wp.array2d(dtype=float), F: wp.array2d(dtype=wp.mat33),
+    still: wp.array(dtype=wp.vec3), still_surface: wp.array(dtype=wp.vec4), still_skin: wp.array(dtype=float), width: float,
+    x: wp.array2d(dtype=wp.vec3), v: wp.array2d(dtype=wp.vec3), volume: wp.array2d(dtype=float), step: wp.array(dtype=float), particle_volume: float,
+    met: wp.array2d(dtype=int),
+):
+    b, p = wp.tid()
+    if lead[b, p] != b * x.shape[1] + p:
+        return
+    many = int(0)
+    turn = wp.identity(n=3, dtype=float)
+    for k in range(count_of[b, p]):
+        q = others[b, p, k]
+        apart = x[b, p] + lie[b] - still[q]
+        n = facing(surface[b, p], still_surface[q], F[b, p], turn, apart)
+        if overlap_of(apart, v[b, p], n, ball(volume[b, p], particle_volume) + 0.5 * width, skin[b, p] + still_skin[q], step[b]) > 0.0:
+            many += 1
+    met[b, p] = many
+
+
+@wp.kernel
+def push_off_still(
+    lead: wp.array2d(dtype=int), others: wp.array3d(dtype=int), count_of: wp.array2d(dtype=int), lie: wp.array(dtype=wp.vec3), surface: wp.array2d(dtype=wp.vec4), skin: wp.array2d(dtype=float), F: wp.array2d(dtype=wp.mat33),
+    still: wp.array(dtype=wp.vec3), still_surface: wp.array(dtype=wp.vec4), still_skin: wp.array(dtype=float), width: float,
+    x: wp.array2d(dtype=wp.vec3), v: wp.array2d(dtype=wp.vec3), volume: wp.array2d(dtype=float), step: wp.array(dtype=float), particle_volume: float,
+    met: wp.array2d(dtype=int), friction: wp.array(dtype=float), rubbed: wp.array2d(dtype=wp.vec3),
+    v_out: wp.array2d(dtype=wp.vec3), rubbed_out: wp.array2d(dtype=wp.vec3),
+):
+    """``push_apart`` from points that never move. ``rubbed`` is how far each particle has slid on them while it sticks."""
+    own_row, own_place = wp.tid()
+    b = lead[own_row, own_place] // x.shape[1]
+    p = lead[own_row, own_place] % x.shape[1]
+    change = wp.vec3(0.0)
+    further = wp.vec3(0.0)
+    touching = float(0.0)
+    turn = wp.identity(n=3, dtype=float)
+    for k in range(count_of[b, p]):
+        q = others[b, p, k]
+        apart = x[b, p] + lie[b] - still[q]
+        n = facing(surface[b, p], still_surface[q], F[b, p], turn, apart)
+        overlap = overlap_of(apart, v[b, p], n, ball(volume[b, p], particle_volume) + 0.5 * width, skin[b, p] + still_skin[q], step[b])
+        if overlap > 0.0:
+            push = overlap / step[b]
+            sliding = v[b, p] - wp.dot(v[b, p], n) * n
+            spring = rubbed[b, p] - wp.dot(rubbed[b, p], n) * n
+            wanted = spring * (HOLD / step[b]) + sliding
+            held = wp.min(friction[b] * push / wp.sqrt(wp.dot(wanted, wanted) + 1.0e-12), 1.0)
+            change += (push * n - wanted * held) / float(wp.max(met[b, p], 1))
+            further += (spring + step[b] * sliding) * held
+            touching += 1.0
+    v_out[own_row, own_place] = v[own_row, own_place] + change
+    rubbed_out[own_row, own_place] = further / wp.max(touching, 1.0)
+
+
 class Meeting:
     """What a rollout needs to know of the particles that may touch each other soon."""
 
     variant = None  # room in the lists of particles that may meet now; None while no two are near each other
     others = None
     bonds = None
+    still = None
+    still_room = None  # as ``variant``, for the still points
+    still_spare = 0.0
     shared = False  # whether particles belong to several objects
     held = False  # whether any object is held in place
     several = False  # whether scenes have objects of their own rows
     spare = 0.0  # metres by which two particles may come closer before the lists are made anew
 
-    def prepare_meeting(self, x0: torch.Tensor, scene_of: torch.Tensor | None, start: torch.Tensor, copies: torch.Tensor | None):
+    def prepare_meeting(self, x0: torch.Tensor, scene_of: torch.Tensor | None, start: torch.Tensor, copies: torch.Tensor | None, still: Still | None = None):
         """``scene_of`` (B,) is the scene of each row where its objects are rows of their own. ``start`` is the deformation
         that the rollout begins with. ``copies`` (B, N, COPIES) are those of the particle that each one is a copy of, the first
         one first, by their number in the batch, and -1 for none."""
@@ -671,6 +789,9 @@ class Meeting:
             normal = wp.to_torch(surface)
             normal[..., :3] = (start.mT @ normal[..., :3, None])[..., 0]  # before that deformation
         self.pairs = self.lie, surface, skin
+        self.still = None
+        if still is not None:
+            self.prepare_still(still, first, surface)
         self.nothing = wp.zeros((self.batch, self.count), dtype=wp.vec3, device=self.device)
         self.no_bond = wp.zeros((self.batch, self.count), dtype=wp.float32, device=self.device)
 
@@ -733,14 +854,56 @@ class Meeting:
         return joined
 
     def table(self, x, width):
-        """Particles at ``x`` in the order of their cells, ``width`` wide, and where each cell starts. Those that cannot touch
-        come last. Not Warp's own HashGrid: in version 1.8.1 a run after one that built it fails with an illegal memory access."""
+        """Particles at ``x`` in the order of their ``cells``, and where each cell starts."""
         points = (x + self.shift).flatten(0, 1).contiguous()
-        x_cell, y_cell, z_cell = (points / width).floor().long().remainder(CELLS).unbind(1)
-        cell = ((x_cell * CELLS + y_cell) * CELLS + z_cell).masked_fill(~self.there.flatten(), CELLS**3)
-        self.sorted = cell.argsort()
-        starts = torch.cat((cell.new_zeros(1), torch.bincount(cell, minlength=CELLS**3 + 1).cumsum(0)))
+        self.sorted, starts = cells(points, self.there.flatten(), width)
         return wp.from_torch(starts.int(), dtype=wp.int32), wp.from_torch(self.sorted.int(), dtype=wp.int32), wp.from_torch(points, dtype=wp.vec3)
+
+    def prepare_still(self, still: Still, first: torch.Tensor, surface):
+        """Put the ``still`` points in order, once for all, and find out where their surface faces."""
+        c, device = self.config, self.device
+        scenes, many = still.there.shape
+        row_of_scene = torch.zeros(scenes, dtype=torch.long, device=first.device)
+        row_of_scene[self.scene_index] = first
+        at = still.position.float() - self.origin[row_of_scene][:, None]  # as the particles are with ``lie``
+        far = 100.0 * torch.arange(scenes, device=first.device)[:, None, None] * torch.tensor([1.0, 0.0, 0.0], device=first.device)
+        flat = lambda value, kind: wp.from_torch(value.flatten(0, 1).contiguous(), dtype=kind)
+        there, apart = still.there.flatten(), flat(at + far, wp.vec3)
+        width = AROUND * still.width_m
+        order, starts = cells(wp.to_torch(apart), there, width)
+        normal, nearest = wp.zeros((scenes, many), dtype=wp.vec4, device=device), wp.zeros((scenes, many), dtype=wp.float32, device=device)
+        wp.launch(find_surface, dim=(scenes, many), device=device, record_tape=False, inputs=[
+            wp.from_torch(starts.int(), dtype=wp.int32), wp.from_torch(order.int(), dtype=wp.int32), width, apart, wp.from_torch(still.there.int().contiguous(), dtype=wp.int32),
+            wp.full((scenes, many), 1.0, dtype=wp.float32, device=device), c.particle_volume_m3, wp.from_torch(torch.arange(scenes, device=first.device).int(), dtype=wp.int32)], outputs=[normal, nearest])
+        if still.normal is not None:
+            facing_out = torch.nn.functional.normalize(still.normal.float(), dim=-1)
+            normal = wp.from_torch(torch.cat((facing_out, torch.full_like(facing_out[..., :1], FACE)), -1).contiguous(), dtype=wp.vec4)
+        # The cells for looking up what is near do not change any more, so that they have to be as wide as anyone looks.
+        order, starts = cells(wp.to_torch(apart), there, FARTHEST_M)
+        self.still_table = wp.from_torch(starts.int(), dtype=wp.int32), wp.from_torch(order.int(), dtype=wp.int32), FARTHEST_M, apart, many
+        self.still_others = wp.zeros((self.batch, self.count, LISTED), dtype=wp.int32, device=device)
+        self.still_count, self.still_met = (wp.zeros((self.batch, self.count), dtype=wp.int32, device=device) for _ in range(2))
+        self.near_still = wp.zeros((self.batch, self.count), dtype=wp.float32, device=device)
+        self.widest = max(self.widest, 1.5 * 0.5 * (self.widest / 1.5 + still.width_m))
+        # As among objects, nobody is thrown off a table that it already lies in. All of that goes to the side of the particle.
+        self.still_room = self.look_for_still(wp.to_torch(self.first_at) - wp.to_torch(self.lie)[:, None], None, 0.0, 2 * still.width_m)
+        half = 0.5 * still.width_m
+        wide = 0.5 * (wp.to_torch(self.volume) * c.particle_volume_m3).pow(1 / 3)
+        skin = wide.minimum(wp.to_torch(self.near_still) - half)
+        self.still = (self.lie, surface, wp.from_torch(skin.contiguous(), dtype=wp.float32)), (
+            flat(at, wp.vec3), flat(wp.to_torch(normal), wp.vec4), wp.full(scenes * many, half, dtype=wp.float32, device=device), still.width_m)
+
+    def look_for_still(self, x, v, ahead, reach) -> int | None:
+        """List the still points near the particles at ``x``. Returns the room in the lists, None if nothing is near."""
+        points, v = wp.from_torch((x + self.shift).flatten(0, 1).contiguous(), dtype=wp.vec3), wp.from_torch((torch.zeros_like(x) if v is None else v).contiguous(), dtype=wp.vec3)
+        while True:
+            self.most.zero_()
+            wp.launch(find_still, dim=(self.batch, self.writers), device=self.device, record_tape=False, inputs=[
+                *self.still_table, points, self.scene_of, self.stands, v, ahead, reach], outputs=[self.still_others, self.still_count, self.most, self.near_still])
+            most, room = int(self.most.numpy()[0]), self.still_others.shape[2]
+            if most <= room:
+                return room if most else None
+            self.still_others = wp.zeros((self.batch, self.count, 2 * most), dtype=wp.int32, device=self.device)
 
     def mean_of_scene(self, values: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
         """Mean (B, 3) of ``values`` (B, N, 3) over the particles of the scene that each row belongs to."""
@@ -759,6 +922,8 @@ class Meeting:
         drift = self.mean_of_scene(v, mask)
         fastest = float(((v - drift[:, None]) * mask).norm(dim=-1).max())
         ahead = 1.5 * MEET_SUBSTEPS * float(wp.to_torch(step).max())
+        if self.still is not None:
+            self.meet_still(x, v, ahead)
         # The lists hold while no two particles can have come closer by the room they were made with. Fast scenes would
         # need too much room, and are searched every time, for the pairs that are quick enough to meet.
         closer = 2 * fastest * ahead
@@ -783,6 +948,34 @@ class Meeting:
                 break
             self.others = wp.zeros((self.batch, self.count, 2 * most), dtype=wp.int32, device=self.device)
         self.variant = room if most else None
+
+    def meet_still(self, x, v, ahead):
+        """``meet`` for the still points: the lists hold as long as nobody has gone farther than the room they were made
+        with. Where some are too fast for that, each looks as far as it goes itself, every time."""
+        mask = self.there[..., None]
+        further = float((v * mask).norm(dim=-1).max()) * ahead
+        if self.still_spare and further + float(((x - self.still_listed_at) * mask).norm(dim=-1).max()) <= self.still_spare:
+            return
+        slow = math.isfinite(further) and 2 * further <= SPARE_M
+        self.still_spare, self.still_listed_at = SPARE_M if slow else 0.0, x.clone()
+        self.still_room = self.look_for_still(x, v, 0.0 if slow else ahead, self.widest + self.still_spare)
+
+    def push_off(self, before, after, flying, pushed, step, tape=None):
+        """The velocities ``flying`` after the still points have pushed back, in ``pushed`` unless none is near."""
+        if self.still is None:
+            return flying
+        if self.still_room is None:
+            wp.launch(let_go, dim=(self.batch, self.count), device=self.device, outputs=[after.rubbed])
+            return flying
+        (lie, surface, skin), around, volume = *self.still, self.config.particle_volume_m3
+        values = [self.lead, self.still_others, self.still_count, lie, surface, skin, before.F, *around, before.x, flying, self.volume, step, volume]
+        count = lambda: wp.launch(count_still, dim=(self.batch, self.writers), device=self.device, record_tape=False, inputs=values, outputs=[self.still_met])
+        count()
+        wp.launch(push_off_still, dim=(self.batch, self.writers), device=self.device, inputs=[
+            *values, self.still_met, self.plane_friction, constant(before.rubbed)], outputs=[pushed, after.rubbed])
+        if tape is not None:
+            tape.record_func(count, [before.x, flying, pushed])
+        return pushed
 
     def push(self, before, after, pushed, density, hold, share, step, tape=None):
         """The velocities of ``before`` after what meets has pushed each other, in ``pushed`` unless nothing is near."""

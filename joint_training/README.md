@@ -84,6 +84,7 @@ given, since motion tells E only over density. Both solvers take all four. `over
 rubs the others where their surfaces meet (`meeting.py`). `bond_pa` is how hard each two of them stick together, and
 `hold_s2` how firmly each is held in place. Both have a gradient. `share` may take the
 place of the numbers: how much of each particle belongs to each object, which can be learned. Nothing predicts any of this yet.
+`still` are points of the surroundings that never move, as of a table; they are not simulated and only push back.
 
 `mpm=empm` is the default, on the grid of the first frame (`mpm.config.total_lagrangian=false` for a
 grid that moves along). It simulates batches in metres and seconds and knows
