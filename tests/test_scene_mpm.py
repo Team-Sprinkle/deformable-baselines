@@ -713,17 +713,38 @@ def test_shares_of_objects_mean_what_their_numbers_do(total_lagrangian) -> None:
 def test_lifting_tells_apart_what_was_taken_for_one_object() -> None:
     config = SceneMPMConfig(dx=0.01, density=500.0, substeps_per_frame=70, segment_substeps=35, total_lagrangian=True)
     x, objects = stacked()
-    s = pinched(4, 0.009)
+    s = pinched(5, 0.012)
     with torch.no_grad():
         truth = simulate(x[None], values(1e5), values(0.3), s, config, objects=objects[None])["positions"]
-    draw = torch.Generator(CUDA).manual_seed(0)
-    logit = (4.0 * torch.eye(3, device=CUDA)[0] + 0.3 * torch.randn(len(x), 3, device=CUDA, generator=draw)).requires_grad_()
-    descent, misses = torch.optim.Adam([logit], lr=0.3), []
-    for _ in range(25):
-        loss = ((simulate(x[None], values(1e5), values(0.3), s, config, share=logit.softmax(-1)[None])["positions"] - truth) * 1e3).square().sum(-1).mean()
+    apart = torch.cdist(x, x)
+    around = torch.exp(-(apart / 0.005) ** 2)  # near particles learn together, as they would from a picture
+    around = around / around.sum(1, keepdim=True)
+    one, two = ((apart < 0.0036) & (apart > 0)).nonzero(as_tuple=True)
+    learned = torch.zeros(len(x), 4, device=CUDA, requires_grad=True)
+    descent, misses = torch.optim.Adam([learned], lr=0.3), []
+    for _ in range(90):
+        share = (values(3.6, 0.0, 0.0, 0.3) + around @ learned).softmax(-1)
+        miss = ((simulate(x[None], values(1e5), values(0.3), s, config, share=share[None])["positions"] - truth) * 1e3).square().sum(-1).mean()
+        unit = torch.nn.functional.normalize(share, dim=-1)
         descent.zero_grad()
-        loss.backward()
-        assert logit.grad.isfinite().all() and logit.grad.abs().max() < 1e2
+        (miss + (1 - (unit[one] * unit[two]).sum(-1)).mean()).backward()
+        assert learned.grad.isfinite().all()
         descent.step()
-        misses.append(float(loss.detach()))
-    assert misses[-1] < 0.3 * misses[0]
+        misses.append(float(miss.detach()))
+    assert misses[-1] < 0.01 * misses[0]
+    main, border = share.argmax(-1), objects[one] != objects[two]
+    cut = main[one] != main[two]
+    assert cut[border].float().mean() > 0.98 and cut[~border].float().mean() < 0.02
+
+
+@pytest.mark.parametrize("total_lagrangian", [False, True])
+def test_a_finger_moves_all_of_an_object_that_lies_a_little_in_an_empty_place(total_lagrangian) -> None:
+    config = SceneMPMConfig(dx=0.01, density=500.0, cfl=0.45, total_lagrangian=total_lagrangian, measured_step=total_lagrangian)
+    x, objects = stacked()
+    places = torch.eye(4, device=CUDA)
+    run = lambda **told: simulate(x[None], values(1e5), values(0.3), pinched(7, 0.012), config, **told)["positions"][0]
+    share = 0.9 * places[objects] + 0.1 * torch.where(objects[:, None] == 0, places[2], places[3])
+    torch.testing.assert_close(run(share=share[None]), run(objects=objects[None]), atol=1e-5, rtol=0)
+    # Where others own the object, it does not take them along.
+    y = run(share=(0.97 * places[objects] + 0.03 * torch.where(objects[:, None] == 0, places[2], places[0]))[None])
+    assert (y[-1] - y[0])[objects == 1, 1].mean() > 0.0115 and (y[-1] - y[0])[objects == 0, 1].mean() < 5e-4

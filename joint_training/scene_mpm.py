@@ -812,11 +812,14 @@ class _Rollout(Meeting):
         vec = lambda value: wp.from_torch(value.contiguous().float(), dtype=wp.vec3)
         self.active = wp.from_torch(active.int().contiguous(), dtype=wp.int32)
         self.volume = wp.from_torch(volume.float().contiguous(), dtype=wp.float32)
-        # What each particle weighs in its row, and what of that counts where a body touches it: not that of an object
-        # which it hardly belongs to. Otherwise a finger on one object would move the nodes of another.
+        # What each particle weighs in its row, and what of that counts where a body touches it: not a small share in an
+        # object that others own. Otherwise a finger on one object would pull another along. ``owned`` is what those who
+        # are in an object mostly have of it; where all have little, it is theirs all the same.
         self.weighs = wp.from_torch((volume * share).float().contiguous(), dtype=wp.float32)
-        largest = share if copies is None else share.flatten()[copies[..., 0].clamp_min(0)]
-        self.grips = wp.from_torch((volume * share * (share >= 0.5 * largest)).float().contiguous(), dtype=wp.float32)
+        part = share * active * volume
+        owned = (part * share).sum(1, keepdim=True) / part.sum(1, keepdim=True).clamp_min(1e-20)
+        own = True if copies is None else share >= 0.5 * owned
+        self.grips = wp.from_torch((volume * share * own).float().contiguous(), dtype=wp.float32)
         self.initial = wp.zeros((self.batch, self.count), dtype=wp.mat33, device=self.device)
         self.gravity = vec(scene.gravity)
         self.yield_values, self.yield_stress = yield_stress, wp.from_torch(yield_stress.contiguous(), dtype=wp.float32)
