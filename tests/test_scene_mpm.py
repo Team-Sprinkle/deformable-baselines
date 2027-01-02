@@ -513,3 +513,83 @@ def test_density_and_yield_stress_may_differ_from_particle_to_particle(total_lag
         size = 0.03 * len(x) ** 0.5 / 4
         ends = [loss({**log, name: log[name] + sign * size * along}) for sign in (1, -1)]
         assert float((ends[0] - ends[1]) / (2 * size)) == pytest.approx(float(slope.norm()), rel=0.1), name
+
+
+def stacked(gap=0.0):
+    """A block on the floor and another on it, ``gap`` above, and the number of the object of each particle."""
+    lower, upper = block((0.03, 0.02, 0.02)), block((0.02, 0.02, 0.02), low=(0.005, 0.02 + gap, 0.0))
+    return torch.cat((lower, upper)), (torch.arange(len(lower) + len(upper), device=CUDA) >= len(lower)).long()
+
+
+def pinched(frames, lift):
+    """Two fingers hold the upper of the ``stacked`` blocks and move up."""
+    s = scene(frames, boxes=[(0.006, 0.006, FINGER)] * 2, floor=0.0, interval=1 / 30)
+    for index, (z, n) in enumerate(((0.00125, 1.0), (0.01875, -1.0))):
+        s.body_position[:, :, index] = torch.tensor([0.015, 0.032, z - n * FINGER], device=CUDA)
+        s.body_position[:, :, index, 1] += torch.linspace(0, lift, frames, device=CUDA)
+    return s
+
+
+@pytest.mark.parametrize("total_lagrangian", [False, True])
+def test_objects_that_only_touch_come_apart(total_lagrangian) -> None:
+    config = SceneMPMConfig(dx=0.01, density=500.0, cfl=0.45, total_lagrangian=total_lagrangian, measured_step=total_lagrangian)
+    x, objects = stacked()
+    s = pinched(7, 0.012)
+    rise = lambda **told: (lambda y: [float((y[-1] - y[0])[objects == k, 1].mean()) for k in (0, 1)])(
+        simulate(x[None], values(1e5), values(0.3), s, config, **told)["positions"][0])
+    assert min(rise()) > 0.0115, "without objects what shares nodes moves together"
+    assert rise(objects=torch.full_like(objects, 7)[None]) == pytest.approx(rise(), abs=1e-6)
+    lower, upper = rise(objects=objects[None])
+    assert upper > 0.0115 and abs(lower) < 0.001
+
+
+@pytest.mark.parametrize("total_lagrangian", [False, True])
+def test_an_object_lands_on_another_and_stays_there(total_lagrangian) -> None:
+    config = SceneMPMConfig(dx=0.01, density=500.0, cfl=0.45, total_lagrangian=total_lagrangian, measured_step=total_lagrangian)
+    x, objects = stacked(gap=0.004)
+    y = simulate(x[None], values(1e5), values(0.3), scene(16, floor=0.0, interval=1 / 30), config, objects=objects[None])["positions"][0]
+    fallen = (y[0] - y[:])[:, objects == 1, 1].mean(1)
+    assert 0.003 < fallen[-1] < 0.006 and (fallen[10:] - fallen[-1]).abs().max() < 0.0005
+
+
+def test_scenes_with_different_numbers_of_objects_do_not_affect_each_other() -> None:
+    config = SceneMPMConfig(dx=0.01, density=500.0, cfl=0.45, total_lagrangian=True, measured_step=True)
+    x, objects = stacked()
+    there = torch.stack((torch.ones_like(objects).bool(), objects == 0, torch.ones_like(objects).bool()))
+    told = torch.stack((objects * 5 + 3, objects, torch.zeros_like(objects)))
+    s = Scene(**{key: getattr(pinched(4, 0.006), key).repeat_interleave(3, 0) for key in Scene.KEYS})
+    both = simulate(x.expand(3, -1, -1), values(1e5, 4e4, 1e5), values(0.3, 0.3, 0.3), s, config, active=there, objects=told)
+    for k, E in enumerate((1e5, 4e4, 1e5)):
+        alone = simulate(x[None], values(E), values(0.3), pinched(4, 0.006), config, active=there[k:k + 1], objects=told[k:k + 1])
+        torch.testing.assert_close(both["positions"][k][:, there[k]], alone["positions"][0][:, there[k]], atol=2e-6, rtol=0)
+        torch.testing.assert_close(both["deformation"][k][:, there[k]], alone["deformation"][0][:, there[k]], atol=2e-4, rtol=0)
+    with pytest.raises(ValueError, match="above the limit"):
+        simulate(x[None], values(1e5), values(0.3), pinched(4, 0.006), replace(config, max_objects=1), objects=objects[None])
+
+
+def test_the_gradient_passes_from_one_object_to_another() -> None:
+    config = SceneMPMConfig(dx=0.01, density=500.0, substeps_per_frame=60, segment_substeps=20)
+    x, objects = stacked(gap=0.001)
+
+    def loss(E):  # of the lower block, by where the upper one ends
+        y = simulate(x[None], torch.where(objects == 0, E, 8e4)[None], values(0.3), scene(5, floor=0.0), config, objects=objects[None])["positions"]
+        return y[0, -1, objects == 1, 1].mean() * 1e3
+
+    E = torch.tensor(4e4, device=CUDA, requires_grad=True)
+    loss(E).backward()
+    with torch.no_grad():
+        difference = (loss(E + 400) - loss(E - 400)) / 800
+    assert E.grad != 0 and float(E.grad) == pytest.approx(float(difference), rel=0.05)
+
+
+@pytest.mark.parametrize("total_lagrangian", [False, True])
+def test_what_lies_on_another_object_neither_sinks_nor_creeps(total_lagrangian) -> None:
+    config = SceneMPMConfig(dx=0.01, density=500.0, cfl=0.45, total_lagrangian=total_lagrangian, measured_step=total_lagrangian)
+    lower, upper = block((0.05, 0.02, 0.05)), block((0.02, 0.02, 0.02), low=(0.01625, 0.02, 0.01625))  # not in line with its particles
+    x = torch.cat((lower, upper))
+    objects = (torch.arange(len(x), device=CUDA) >= len(lower)).long()
+    for sideways, most in ((0.0, 0.0005), (0.15 * 9.8, 0.002)):  # of a friction of 0.3; without its memory it creeps 6 to 13 mm
+        s = scene(13, floor=0.0, interval=1 / 30, gravity=(sideways, -9.8, 0.0))
+        y = simulate(x[None], values(1e5), values(0.3), s, config, objects=objects[None])["positions"][0]
+        moved = (y[-1] - y[0])[objects == 1].mean(0) - (y[-1] - y[0])[objects == 0].mean(0)
+        assert moved.abs().max() < most

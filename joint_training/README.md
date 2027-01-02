@@ -79,6 +79,10 @@ its dataset. Each of the four is used as it is, or is where the prediction of on
 `mpm.config.E_per_point`, `nu_per_point`, `density_per_point`, `yield_per_point`. The mean density of an object stays as
 given, since motion tells E only over density. Both solvers take all four. `overfit5_per_particle_material` predicts them all.
 
+`simulate(..., objects=...)` of `scene_mpm.py` takes the number of the object that each particle belongs to, up to
+`SceneMPMConfig.max_objects` in a scene. Each object then moves on a grid of its own, with either solver, and pushes and
+rubs the others where their surfaces meet (`meeting.py`). Nothing predicts these numbers yet.
+
 `mpm=empm` is the default, on the grid of the first frame (`mpm.config.total_lagrangian=false` for a
 grid that moves along). It simulates batches in metres and seconds and knows
 no dataset names: gravity, recorded frame intervals, the support plane and the

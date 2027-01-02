@@ -4,12 +4,9 @@ Particles keep the nodes that they have in the first frame, however far they mov
 stays connected when it is stretched, and what lay apart in the first frame never merges. In return an object does
 not collide with itself unless ``self_contact`` is on, and cannot tear.
 
-``self_contact`` is the contact between material points of BladeMaster (arXiv 2609.27342, equations 10, 11 and 13).
-Particles that are close now, but were no neighbours in the first frame, push each other like balls, and each passes
-its push on to its own nodes. Friction here has no memory of where a contact began: it slows sliding, but does not hold
-for ever. The paper gives neither the size of the balls nor which particles are neighbours; see ``ball``, NEIGHBOURS.
+``self_contact`` is the contact of ``meeting``, between particles that were no neighbours in the first frame.
 
-``body_contact`` "push" is its contact with tools (equations 14 to 16). Nodes that follow a gripper pass each other when
+``body_contact`` "push" is the contact of BladeMaster (arXiv 2609.27342) with tools (equations 14 to 16). Nodes that follow a gripper pass each other when
 its fingers close, for they belong to the material, and turn it inside out. Here a body only pushes out the particles
 that enter it, and holds them by friction, with a spring that remembers where each began to stick. Not as there: what
 starts out deep inside a body leaves it no faster than PUSH_OUT, and of the parts that a particle touches only the one
@@ -23,21 +20,17 @@ import math
 import torch
 import warp as wp
 
+from .meeting import ball
 from .scene_mpm import (
-    ELASTIC, MEET_SUBSTEPS, TEAM, WINDOW_STEP, Bodies, _Rollout, _State, base_node, bearable, body_velocity,
+    ELASTIC, TEAM, WINDOW_STEP, Bodies, _Rollout, _State, base_node, bearable, body_velocity,
     closest_rotation, constant, contact_velocity, distance_to, fits, gather_velocity, nearest_part, normal_of, pulled,
     spline, touches_any, yielded,
 )
 
-NEIGHBOURS = 2.0  # cells; what was closer in the first frame shares nodes and is held apart by its stiffness
-FARTHEST_M = 0.012  # looking farther for particles that may meet soon would cost too much
 SEARCH, FOLLOW = 40, 4  # rounds in which the fastest vibration is found at first, and followed in each frame
 CALM = 0.75  # share of the longest steady step that is used
-SPARE_M = 0.002  # least room in the lists of particles that may meet
-CELLS = 64  # in each direction of the table in which particles look for others; farther ones start over at 0
 PUSH_OUT = 0.5  # m/s
 STICK, DAMP = 0.5, 0.5  # stiffness and damping of the friction spring, over the most that one substep can take
-LISTED = 32  # others that each particle has room for at first
 ROUNDING = 1.0e-4  # cells by which the mean place of a node may be off
 
 
@@ -51,12 +44,6 @@ def nominal_stress(f: wp.mat33, turn: wp.mat33, natural: wp.mat33, initial: wp.m
     cofactor = wp.matrix_from_rows(wp.cross(b, c), wp.cross(c, a), wp.cross(a, b))
     stress = 2.0 * mu * (f - turn) + cofactor * (lam * (wp.determinant(f) - 1.0)) + f * bearable(initial, mu)
     return stress * wp.transpose(natural)
-
-
-@wp.func
-def ball(volume: float, particle_volume: float):
-    """Radius of a particle as wide as the cube of its volume."""
-    return 0.5 * wp.pow(volume * particle_volume, 1.0 / 3.0)
 
 
 @wp.kernel
@@ -85,112 +72,6 @@ def mark_touched_places(
             for k in range(3):
                 weight = volume[b, p] * density[b, p] * w[i, 0] * w[j, 1] * w[k, 2]
                 wp.atomic_add(touched, b, base[0] + i, base[1] + j, base[2] + k, wp.vec2(weight, weight * yield_stress[b, p]))
-
-
-@wp.func
-def pushed_apart(apart: wp.vec3, relative: wp.vec3, radii: float, part: float, friction: float, step: float):
-    """What a contact adds to the velocity of one of two balls. ``part`` is the other's share of their mass."""
-    distance = wp.length(apart)
-    if distance < 1.0e-9:
-        return wp.vec3(0.0)
-    n = apart / distance
-    along = wp.dot(relative, n)
-    overlap = radii - (distance + wp.min(step * along, 0.0))
-    if overlap <= 0.0:
-        return wp.vec3(0.0)
-    push = overlap / step
-    sliding = relative - along * n
-    speed = wp.sqrt(wp.dot(sliding, sliding) + 1.0e-12)
-    return part * (push * n - sliding * (wp.min(friction * push, speed) / speed))
-
-
-@wp.func
-def cell_of(at: wp.vec3):
-    """Number of the cell of the table that the place ``at``, in cells, belongs to."""
-    x = wp.mod(wp.floor(at[0]), float(CELLS))
-    y = wp.mod(wp.floor(at[1]), float(CELLS))
-    z = wp.mod(wp.floor(at[2]), float(CELLS))
-    return (int(x) * CELLS + int(y)) * CELLS + int(z)
-
-
-@wp.kernel(enable_backward=False)
-def find_meeting(
-    starts: wp.array(dtype=int), sorted_ids: wp.array(dtype=int), width: float, points: wp.array(dtype=wp.vec3), sorted_points: wp.array(dtype=wp.vec3), v: wp.array2d(dtype=wp.vec3), drift: wp.array(dtype=wp.vec3), reference: wp.array2d(dtype=wp.vec3), volume: wp.array2d(dtype=float),
-    active: wp.array2d(dtype=int), widest: float, fastest: float, ahead: float, spare: float, neighbours: float,
-    others: wp.array3d(dtype=int), count_of: wp.array2d(dtype=int), most: wp.array(dtype=int),
-):
-    """List for each particle those that were no neighbours and could touch it within the time ``ahead``, or, with
-    ``spare`` room, before the two have come closer by that."""
-    b, p = wp.tid()
-    count = reference.shape[1]
-    count_of[b, p] = 0
-    if active[b, p] == 0 or volume[b, p] == 0.0:
-        return
-    at = points[b * count + p]
-    reach = wp.min(widest + (wp.length(v[b, p] - drift[b]) + fastest) * ahead, FARTHEST_M)
-    if spare > 0.0:
-        reach = widest + spare
-    found = int(0)
-    for near_cell in range(27):
-        cell = cell_of(at / width + wp.vec3(float(near_cell // 9 - 1), float(near_cell // 3 % 3 - 1), float(near_cell % 3 - 1)))
-        for place in range(starts[cell], starts[cell + 1]):
-            apart = wp.length_sq(sorted_points[place] - at)
-            if apart < reach * reach:
-                other = sorted_ids[place]
-                if other // count != b:
-                    continue
-                q = other % count
-                if wp.length_sq(reference[b, q] - reference[b, p]) > neighbours * neighbours:
-                    near = widest + wp.length(v[b, q] - v[b, p]) * ahead
-                    if spare > 0.0:
-                        near = reach
-                    if apart < near * near:
-                        if found < others.shape[2]:
-                            others[b, p, found] = q
-                        found += 1
-    count_of[b, p] = wp.min(found, others.shape[2])
-    if found > 0:
-        wp.atomic_max(most, 0, found)
-
-
-@wp.kernel(enable_backward=False)
-def count_meeting(
-    others: wp.array3d(dtype=int), count_of: wp.array2d(dtype=int),
-    x: wp.array2d(dtype=wp.vec3), v: wp.array2d(dtype=wp.vec3), volume: wp.array2d(dtype=float),
-    step: wp.array(dtype=float), particle_volume: float,
-    met: wp.array2d(dtype=int),
-):
-    """How many others each particle overlaps now or will in this substep."""
-    b, p = wp.tid()
-    many = int(0)
-    for n in range(count_of[b, p]):
-        q = others[b, p, n]
-        apart = x[b, p] - x[b, q]
-        distance = wp.length(apart)
-        along = wp.dot(v[b, p] - v[b, q], apart) / wp.max(distance, 1.0e-9)
-        if distance + wp.min(step[b] * along, 0.0) < ball(volume[b, p], particle_volume) + ball(volume[b, q], particle_volume):
-            many += 1
-    met[b, p] = many
-
-
-@wp.kernel
-def push_apart(
-    others: wp.array3d(dtype=int), count_of: wp.array2d(dtype=int), met: wp.array2d(dtype=int),
-    x: wp.array2d(dtype=wp.vec3), v: wp.array2d(dtype=wp.vec3), volume: wp.array2d(dtype=float), density: wp.array2d(dtype=float),
-    friction: wp.array(dtype=float), step: wp.array(dtype=float), particle_volume: float,
-    v_out: wp.array2d(dtype=wp.vec3),
-):
-    """Velocities after the parts of the object that meet have pushed each other."""
-    b, p = wp.tid()
-    change = wp.vec3(0.0)
-    for n in range(count_of[b, p]):
-        q = others[b, p, n]
-        other = volume[b, q] * (density[b, q] / density[b, p])
-        # Each push alone would undo its overlap. Together they must not undo it many times over.
-        change += pushed_apart(
-            x[b, p] - x[b, q], v[b, p] - v[b, q], ball(volume[b, p], particle_volume) + ball(volume[b, q], particle_volume),
-            other / (volume[b, p] + other), friction[b], step[b]) / float(wp.max(wp.max(met[b, p], met[b, q]), 1))
-    v_out[b, p] = v[b, p] + change
 
 
 @wp.func
@@ -696,10 +577,7 @@ class _HeldState(_ReferenceState):
 class ReferenceRollout(_Rollout):
     State = _ReferenceState
     modules = (*_Rollout.modules, __name__)
-    variant = None  # room in the lists of particles that may meet now
     shaking = None  # fastest vibration of the nodes found so far
-    others = None
-    spare = 0.0  # metres by which two particles may come closer before the lists are made anew
 
     def begin(self, x0, moving, start):
         self.reference = (x0 - self.origin[:, None]).contiguous()
@@ -773,68 +651,12 @@ class ReferenceRollout(_Rollout):
             wp.launch(compare_shaking, dim=self.batch, device=device, inputs=[above, below, shrink])
         return CALM * 2.0 * wp.to_torch(shrink).clamp_min(1e-20).sqrt()
 
-    def meet(self, x, v, step):
-        """List the particles that may touch each other in the next substeps, for ``push_apart``.
-
-        A pair is listed if it could meet at one and a half times the speed at which it moves now. Most pairs near
-        each other move together, so the lists stay short, while the search itself has to look much farther.
-        """
-        c = self.config
-        if not c.self_contact:
-            return
-        if self.others is None:
-            volume = wp.to_torch(self.volume)
-            self.there = self.active_mask & (volume > 0)
-            self.widest = 1.2 * float((volume * self.there).max() * c.particle_volume_m3) ** (1 / 3)
-            self.others = wp.zeros((self.batch, self.count, LISTED), dtype=wp.int32, device=self.device)
-            self.count_of = wp.zeros((self.batch, self.count), dtype=wp.int32, device=self.device)
-            self.met = wp.zeros((self.batch, self.count), dtype=wp.int32, device=self.device)
-            self.most = wp.zeros(1, dtype=wp.int32, device=self.device)
-            self.neighbourhood = wp.from_torch(self.reference, dtype=wp.vec3)
-            # Scenes lie far from each other.
-            self.shift = 100.0 * torch.arange(self.batch, device=x.device)[:, None, None] * torch.tensor([1.0, 0.0, 0.0], device=x.device)
-        mask = self.there[..., None]
-        drift = (v * mask).sum(1) / mask.sum(1).clamp_min(1)
-        fastest = float(((v - drift[:, None]) * mask).norm(dim=-1).max())
-        ahead = 1.5 * MEET_SUBSTEPS * float(wp.to_torch(step).max())
-        # The lists hold while no two particles can have come closer by the room they were made with. Fast scenes would
-        # need too much room, and are searched every time, for the pairs that are quick enough to meet.
-        closer = 2 * fastest * ahead
-        if self.spare:
-            gone = (x - self.listed_at) * mask
-            gone = gone - (gone.sum(1) / mask.sum(1).clamp_min(1))[:, None]
-            if closer + 2 * float((gone * mask).norm(dim=-1).max()) <= self.spare:
-                return
-        room = max(2 * closer, SPARE_M)
-        self.spare = room if self.widest + room <= FARTHEST_M else 0.0
-        self.listed_at = x.clone()
-        reach = self.widest + self.spare if self.spare else min(self.widest + closer, FARTHEST_M) if math.isfinite(fastest) else FARTHEST_M
-        # Particles in the order of their cells, and where each cell starts. Those that cannot touch come last. Not
-        # Warp's own HashGrid: in version 1.8.1 a run after one that built it fails with an illegal memory access.
-        points = (x + self.shift).flatten(0, 1).contiguous()
-        x_cell, y_cell, z_cell = (points / reach).floor().long().remainder(CELLS).unbind(1)
-        cell = ((x_cell * CELLS + y_cell) * CELLS + z_cell).masked_fill(~self.there.flatten(), CELLS**3)
-        order = cell.argsort()
-        starts = torch.cat((cell.new_zeros(1), torch.bincount(cell, minlength=CELLS**3 + 1).cumsum(0)))
-        table = wp.from_torch(starts.int(), dtype=wp.int32), wp.from_torch(order.int(), dtype=wp.int32), reach, wp.from_torch(points, dtype=wp.vec3), wp.from_torch(points[order].contiguous(), dtype=wp.vec3)
-        while True:
-            self.most.zero_()
-            wp.launch(find_meeting, dim=(self.batch, self.writers), device=self.device, record_tape=False, inputs=[
-                *table, wp.from_torch(v.contiguous(), dtype=wp.vec3), wp.from_torch(drift.contiguous(), dtype=wp.vec3), self.neighbourhood,
-                self.volume, self.active, self.widest, fastest, ahead, self.spare, NEIGHBOURS * c.dx, self.others, self.count_of, self.most])
-            most, room = int(self.most.numpy()[0]), self.others.shape[2]
-            if most <= room:
-                break
-            self.others = wp.zeros((self.batch, self.count, 2 * most), dtype=wp.int32, device=self.device)
-        self.variant = room if most else None
-
     def _grids(self, grad):
-        momentum, mass, velocity, touched = super()._grids(grad)
+        momentum, mass, velocity, touched, pushed = super()._grids(grad)
         if not grad and wp.get_device(self.device).is_cuda:
             wp.launch(weigh_places, dim=(self.batch, self.writers), device=self.device, record_tape=False, inputs=[
                 wp.from_torch(self.reference, dtype=wp.vec3), self.active, self.volume, self.density, self.config.dx, self.corner], outputs=[mass])
             self.used = wp.from_torch(used_places(wp.to_torch(self.teams), self.reference, self.fixed_window[0].long(), self.config.dx).contiguous(), dtype=wp.vec3i)
-        pushed = wp.zeros((self.batch, self.count), dtype=wp.vec3, device=self.device, requires_grad=grad)
         return momentum, mass, velocity, wp.zeros_like(momentum, requires_grad=grad), pushed, wp.zeros_like(pushed, requires_grad=grad), touched
 
     @staticmethod
@@ -854,16 +676,7 @@ class ReferenceRollout(_Rollout):
         if bodies.count and c.body_contact != "push":
             wp.launch(mark_touched_places, dim=(self.batch, self.writers), device=self.device, inputs=[
                 constant(before.x), constant(reference), self.active, bodies, step, substep, self.clock, c.dx, self.volume, density, yield_stress, self.corner, c.particle_volume_m3], outputs=[touched])
-        flying = before.v
-        if self.variant is not None:
-            flying = pushed
-            count = lambda: wp.launch(count_meeting, dim=(self.batch, self.writers), device=self.device, record_tape=False, inputs=[
-                self.others, self.count_of, before.x, before.v, self.volume, step, c.particle_volume_m3], outputs=[self.met])
-            count()
-            wp.launch(push_apart, dim=(self.batch, self.writers), device=self.device, inputs=[
-                self.others, self.count_of, self.met, before.x, before.v, self.volume, density, self.plane_friction, step, c.particle_volume_m3], outputs=[pushed])
-            if tape is not None:
-                tape.record_func(count, [before.x, before.v, pushed])  # on the way back, the counts of this substep are needed again
+        flying = self.push(before, after, pushed, density, step, tape)
         if c.body_contact == "push":
             wp.launch(push_off_bodies, dim=(self.batch, self.count), device=self.device, inputs=[
                 before.x, before.v, flying, before.one, before.other, self.active, self.volume, c.particle_volume_m3, bodies, step, substep, self.clock, c.body_friction],

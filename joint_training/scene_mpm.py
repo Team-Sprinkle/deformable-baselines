@@ -22,7 +22,9 @@ import math
 import torch
 import warp as wp
 
+from . import meeting
 from .equilibrium import balancing_stress
+from .meeting import MEET_SUBSTEPS, Meeting
 from .reuse import Reuse, fingerprints
 
 
@@ -79,10 +81,13 @@ class SceneMPMConfig:
     self_contact: bool = True  # with total_lagrangian, parts of the object that meet push each other; the moving grid does so by itself
     body_contact: str = "follow"  # what touches a body moves with it, or "push": it is only pushed out and held by friction
     body_friction: float = 1.0  # of the bodies, with "push"
+    max_objects: int = 20  # that one scene may have, when ``simulate`` is told which particle belongs to which object
 
     def __post_init__(self):
         if min(self.dx, self.density, self.cfl, self.margin_m) <= 0:
             raise ValueError("MPM scales must be positive")
+        if self.max_objects < 1:
+            raise ValueError("A scene needs room for at least one object")
         if self.segment_substeps < 1:
             raise ValueError("A segment needs at least one substep")
         if self.body_contact not in {"follow", "push"} or self.body_friction < 0:
@@ -94,7 +99,6 @@ class SceneMPMConfig:
 WINDOW_STEP = 8  # the window of the grid around the object grows by so many nodes, so that few sizes occur
 TEAM = 32  # GPU threads that run together, and add up their particles before one of them writes to the grid
 NOWHERE = wp.constant(1 << 30)  # node of a thread without a particle
-MEET_SUBSTEPS = 32  # after so many substeps, look again for parts of the object that are near each other
 GRAPH_SUBSTEPS = 16  # substeps sent to the GPU at once; even, so that they end in the state they started from
 TOUCH_M = 0.0005  # what lies this near to the surface of a body, or inside it, touches it
 SHEAR = 0.57735  # shear stress at which a material flows, over its yield stress when pulled
@@ -763,16 +767,21 @@ class _State:
         return tuple(wp.to_torch(getattr(self, name).grad).detach().clone() for name, _ in self.SHAPES)
 
 
+def with_springs(state: type[_State]) -> type[_State]:
+    """That state for several objects, with what the friction between them remembers."""
+    return type(state.__name__, (state,), {"SHAPES": (*state.SHAPES, ("drawn", wp.vec3))})
+
+
 BALANCED = Reuse()
 
 
-class _Rollout:
+class _Rollout(Meeting):
     """One batch of scenes prepared for stepping, with buffers reused between segments."""
 
     State = _State
-    modules = (__name__,)  # with the kernels it launches
+    modules = (__name__, meeting.__name__)  # with the kernels it launches
 
-    def __init__(self, scene: Scene, x0: torch.Tensor, active: torch.Tensor, volume: torch.Tensor, yield_stress: torch.Tensor, viscosity: torch.Tensor, density: torch.Tensor, config: SceneMPMConfig):
+    def __init__(self, scene: Scene, x0: torch.Tensor, active: torch.Tensor, volume: torch.Tensor, yield_stress: torch.Tensor, viscosity: torch.Tensor, density: torch.Tensor, config: SceneMPMConfig, scene_of: torch.Tensor | None, start: torch.Tensor):
         wp.init()
         self.config, self.scene = config, scene
         self.device = str(x0.device)
@@ -822,6 +831,7 @@ class _Rollout:
         self.corner = wp.zeros(self.batch, dtype=wp.vec3i, device=self.device)
         self.lost = wp.zeros(1, dtype=wp.int32, device=self.device)
         self.look(self.whole())
+        self.prepare_meeting(x0, scene_of, start)
 
     def begin(self, x0, moving, start):
         """The first state, from the places, velocities and deformations of the particles."""
@@ -833,11 +843,6 @@ class _Rollout:
 
     def material(self, mu, lam):
         return tuple(wp.from_torch(value.contiguous(), dtype=dtype) for value, dtype in self.parts(mu, lam))
-
-    variant = None  # of the substeps, where they are not all alike
-
-    def meet(self, x, v, step):
-        """Find out which parts of the object may touch each other soon. Here the grid sees to that."""
 
     def _fall(self, x0: torch.Tensor, active: torch.Tensor) -> torch.Tensor:
         """How far each scene (B, 3) can fall: to its plane, or freely for the whole clip."""
@@ -943,12 +948,12 @@ class _Rollout:
 
     def _grids(self, grad):
         make = lambda dtype: wp.zeros((self.batch, *self.window), dtype=dtype, device=self.device, requires_grad=grad)
-        return make(wp.vec3), make(wp.float32), make(wp.vec3), make(wp.vec2)
+        return make(wp.vec3), make(wp.float32), make(wp.vec3), make(wp.vec2), wp.zeros((self.batch, self.count), dtype=wp.vec3, device=self.device, requires_grad=grad)
 
     @staticmethod
     def clear(grids):
         """Empty the sums. ``update_grid`` writes every velocity, so those need no clearing."""
-        momentum, mass, _, touched = grids
+        momentum, mass, _, touched, _ = grids
         for sums in (momentum, mass, touched):
             sums.zero_()
 
@@ -958,12 +963,13 @@ class _Rollout:
 
     def step(self, before, after, grids, material, step, bodies, substep, grouped=False, tape=None):
         """One substep. ``grouped`` adds up particles by teams, whose way back ``tape`` learns from the plain kernel."""
-        c, momentum, mass, velocity, touched = self.config, *grids
+        c, momentum, mass, velocity, touched, pushed = self.config, *grids
         mu, lam, density, yield_stress = material
         if bodies.count:
             wp.launch(mark_touched, dim=(self.batch, self.writers), device=self.device,
                       inputs=[constant(before.x), self.active, bodies, step, substep, self.clock, c.dx, self.volume, density, yield_stress, self.corner], outputs=[touched])
-        values = [before.x, before.v, before.C, before.F, self.active, self.volume, self.initial, mu, lam, step, density, c.dx, self.corner, self.lost]
+        flying = self.push(before, after, pushed, density, step, tape)
+        values = [before.x, flying, before.C, before.F, self.active, self.volume, self.initial, mu, lam, step, density, c.dx, self.corner, self.lost]
         if grouped and wp.get_device(self.device).is_cuda:
             wp.launch_tiled(teams_to_grid, dim=(self.batch, math.ceil(self.writers / TEAM)), block_dim=TEAM, device=self.device,
                             inputs=values, outputs=[momentum, mass], record_tape=False)
@@ -1175,9 +1181,19 @@ def together(x: torch.Tensor, active: torch.Tensor, volume: torch.Tensor, dx: fl
     return curve.masked_fill(volume == 0, 2**62).masked_fill(~active, 2**62 + 1).argsort(dim=1, stable=True)
 
 
+def of_scene(limits: list[float], scene_of: torch.Tensor | None) -> list[float]:
+    """The shortest step of each scene for all of its rows, so that its objects meet at the same moments."""
+    if scene_of is None:
+        return limits
+    shortest = {}
+    for limit, scene in zip(limits, scene_of.tolist()):
+        shortest[scene] = min(limit, shortest.get(scene, math.inf))
+    return [shortest[scene] for scene in scene_of.tolist()]
+
+
 class _SceneRollout(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x0, mu, lam, active, volume, yield_stress, viscosity, density, scene, config, bent, deform, moving):
+    def forward(ctx, x0, mu, lam, active, volume, yield_stress, viscosity, density, scene, config, bent, deform, moving, scene_of):
         order = together(x0 - torch.where(active[..., None], x0, torch.inf).amin(1, keepdim=True), active, volume, config.dx)
         back = order.argsort(1)
         x0, active, volume = placed(x0, order), active.gather(1, order), volume.gather(1, order)
@@ -1188,15 +1204,18 @@ class _SceneRollout(torch.autograd.Function):
             from .reference_mpm import ReferenceRollout as Rollout
         else:
             Rollout = _Rollout
-        run = Rollout(scene, x0, active, volume, yield_stress, viscosity, density, config)
         batch, count = x0.shape[:2]
         identity = torch.eye(3, device=x0.device).expand(batch, count, 3, 3)
         start = identity if bent is None else bent.float()
+        run = Rollout(scene, x0, active, volume, yield_stress, viscosity, density, config, scene_of, start)
         state = run.begin(x0, moving, start)
+        if scene_of is not None:
+            run.State, state = with_springs(run.State), (*state, torch.zeros_like(x0))
         material = run.material(mu, lam)
         # Each scene by its own stiffest particle: how often particles and grid exchange their motion also damps it, so that
         # a scene would otherwise move differently next to a stiffer one.
         limits = [config.cfl * config.dx / speed for speed in (wave_speed(mu, lam, density) * active).amax(1).tolist()]
+        limits = of_scene(limits, scene_of)
         if config.start_in_equilibrium:
             run.balance(state[0], x0, volume)
         # Without gradients only the positions of every frame are kept, and the deformation where it is asked for.
@@ -1205,7 +1224,7 @@ class _SceneRollout(torch.autograd.Function):
         positions, deformations = [placed(state[0], back)], [placed(state[3], back)] if deform else []
         for frame in range(scene.intervals_s.shape[1]):
             if config.measured_step and config.total_lagrangian:
-                limits = run.steady_steps(state, mu, lam, limits)
+                limits = of_scene(run.steady_steps(state, mu, lam, limits), scene_of)
             needs = [config.substeps_per_frame or int(math.ceil(interval / limit)) for interval, limit in zip(scene.intervals_s[:, frame].tolist(), limits)]
             step, steps = run.pace(needs, scene.intervals_s[:, frame])
             bodies, window = run.bodies(frame, state[0]), run.around(frame, state[0], state[1])
@@ -1263,10 +1282,47 @@ class _SceneRollout(torch.autograd.Function):
         if not all(torch.isfinite(v).all() for v in (grad_mu, grad_lam, grad_density, grad_yield, grad_x0)):
             raise FloatingPointError("Simulator gradient is not finite")
         of_x0, of_mu, of_lam, of_density, of_yield = (placed(value, ctx.back) for value in (grad_x0, grad_mu, grad_lam, grad_density, grad_yield))
-        return of_x0, of_mu, of_lam, None, None, of_yield, None, of_density, *[None] * 5
+        return of_x0, of_mu, of_lam, None, None, of_yield, None, of_density, *[None] * 6
 
 
-def simulate(x0, E_pa, nu, scene: Scene, config: SceneMPMConfig = SceneMPMConfig(), active=None, volume=None, yield_stress_pa=None, viscosity_pa_s=None, density=None, bent=None, deform=True, velocity=None):
+class ObjectRows:
+    """Every object of every scene as a row of its own, for particles (B, N) of which ``objects`` (B, N) names the object."""
+
+    def __init__(self, objects: torch.Tensor, active: torch.Tensor, most: int):
+        if objects.shape != active.shape or objects.is_floating_point():
+            raise ValueError("Expected one whole number per particle, the object it belongs to")
+        batch, count = objects.shape
+        place = torch.arange(batch, device=objects.device)[:, None]
+        number = objects.long() - torch.where(active, objects.long(), 2**31).amin()
+        span = int(torch.where(active, number, 0).amax()) + 1
+        key = place * span + torch.where(active, number, 0)
+        # What is not there goes with the first object of its scene, and a scene without particles still has a row.
+        first = torch.where(active, key, 2**62).amin(1, keepdim=True)
+        key = torch.where(active, key, torch.where(first < 2**62, first, place * span))
+        names, row, many = key.flatten().unique(return_inverse=True, return_counts=True)
+        self.scene_of = names // span
+        if int(self.scene_of.bincount().max()) > most:
+            raise ValueError(f"A scene has {int(self.scene_of.bincount().max())} objects, above the limit of {most}")
+        order = row.argsort(stable=True)
+        slot = torch.empty_like(order)
+        slot[order] = torch.arange(len(order), device=order.device) - (many.cumsum(0) - many)[row[order]]
+        self.row, self.slot = row.view(batch, count), slot.view(batch, count)
+        self.take = order.new_zeros(len(names), int(many.max()))
+        self.take[row, slot] = torch.arange(count, device=order.device).expand(batch, count).flatten()
+        self.here = torch.arange(self.take.shape[1], device=order.device) < many[:, None]
+
+    def split(self, values: torch.Tensor | None) -> torch.Tensor | None:
+        """Values of scenes (B,) or of their particles (B, N, ...) for the rows."""
+        if values is None:
+            return None
+        return values[self.scene_of] if values.ndim == 1 else values[self.scene_of[:, None], self.take]
+
+    def join(self, values: torch.Tensor) -> torch.Tensor:
+        """Values (R, T, M, ...) of the rows as (B, T, N, ...) again."""
+        return values[self.row, :, self.slot].transpose(1, 2)
+
+
+def simulate(x0, E_pa, nu, scene: Scene, config: SceneMPMConfig = SceneMPMConfig(), active=None, volume=None, yield_stress_pa=None, viscosity_pa_s=None, density=None, bent=None, deform=True, velocity=None, objects=None):
     """Roll B scenes of N particles forward.
 
     Returns positions (B, T, N, 3) and deformation gradients (B, T, N, 3, 3), both
@@ -1282,6 +1338,9 @@ def simulate(x0, E_pa, nu, scene: Scene, config: SceneMPMConfig = SceneMPMConfig
     ``deform`` False leaves the deformation out, which saves much memory.
     ``bent`` (B, N, 3, 3) is the deformation from the natural shape to the first frame, none by default.
     The returned deformation starts from the first frame and is the elastic part only.
+    ``objects`` (B, N) are whole numbers that name the object each particle belongs to, one object by default. Each object
+    moves on a grid of its own, so that what merely touches another does not stick to it. They push each other and rub
+    with ``scene.plane_friction``, see ``meeting``. The numbers mean nothing else and have no gradient.
     """
     if x0.ndim != 3 or any(value.shape not in ((len(x0),), x0.shape[:2]) for value in (E_pa, nu)):
         raise ValueError("Expected x0 (B, N, 3) with one E and one nu per scene or particle")
@@ -1310,7 +1369,19 @@ def simulate(x0, E_pa, nu, scene: Scene, config: SceneMPMConfig = SceneMPMConfig
         raise ValueError("Expected one positive density per scene or particle")
     if config.start_in_equilibrium and density.ndim == 2:
         raise ValueError("start_in_equilibrium needs one density per scene")
-    positions, deformation, substeps = _SceneRollout.apply(x0.float(), mu, lam, active, volume, every(yield_stress).clamp(max=ELASTIC), viscosity, every(density), scene, config, bent, deform, None if velocity is None else velocity.detach().float())
+    given = x0.float(), mu, lam, active, volume, every(yield_stress).clamp(max=ELASTIC), viscosity, every(density)
+    velocity = None if velocity is None else velocity.detach().float()
+    if objects is None:
+        positions, deformation, substeps = _SceneRollout.apply(*given, scene, config, bent, deform, velocity, None)
+    else:
+        if config.start_in_equilibrium:
+            raise ValueError("start_in_equilibrium does not know yet how one object carries another")
+        rows = ObjectRows(objects, active, config.max_objects)
+        given = [rows.split(value) for value in given]
+        given[3] = given[3] & rows.here
+        rowed = Scene(**{key: getattr(scene, key)[rows.scene_of] for key in Scene.KEYS})
+        positions, deformation, substeps = _SceneRollout.apply(*given, rowed, config, rows.split(bent), deform, rows.split(velocity), rows.scene_of)
+        positions, deformation = rows.join(positions), rows.join(deformation) if deform else deformation
     if not deform:
         deformation = None
     elif bent is not None:
