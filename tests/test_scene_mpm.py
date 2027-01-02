@@ -657,3 +657,36 @@ def test_the_gradient_passes_through_a_bond(total_lagrangian) -> None:
     if total_lagrangian:  # it breaks; the other solver is too rough there for a difference
         *_, of_bond, difference = slopes(1e4)
         assert of_bond == pytest.approx(difference, rel=0.1)
+
+
+@pytest.mark.parametrize("total_lagrangian", [False, True])
+def test_an_object_that_is_held_stands_still_and_carries_others(total_lagrangian) -> None:
+    config = SceneMPMConfig(dx=0.01, density=500.0, cfl=0.45, total_lagrangian=total_lagrangian, measured_step=total_lagrangian)
+    x, objects = stacked()
+    run = lambda s, hold, **told: simulate(x[None], values(1e5), values(0.3), s, config, objects=objects[None], hold_s2=values(hold, 0.0)[None], **told)["positions"][0]
+    alone = scene(10, interval=1 / 30)  # without a floor
+    still = lambda y: (y[:, objects == 0] - y[0, objects == 0]).norm(dim=-1).max()
+    y = run(alone, 1e10)
+    assert still(y) < 1e-4 and (y[-1] - y[0])[objects == 1].norm(dim=-1).max() < 1e-3
+    y = run(alone, 0.0)
+    torch.testing.assert_close((y[-1] - y[0])[..., 1].mean(), torch.tensor(-0.5 * 9.8 * 0.3**2, device=CUDA), rtol=0.03, atol=0)
+    lifted = pinched(7, 0.012)
+    lifted.plane_normal.zero_()
+    for told in ({}, {"bond_pa": stuck(1e3)}, {"bond_pa": stuck(2e5)}):
+        assert still(run(lifted, 1e10, **told)) < 2e-4
+
+
+@pytest.mark.parametrize("total_lagrangian", [False, True])
+def test_how_firmly_an_object_is_held_has_the_right_gradient(total_lagrangian) -> None:
+    config = SceneMPMConfig(dx=0.01, density=500.0, substeps_per_frame=60, segment_substeps=20, total_lagrangian=total_lagrangian)
+    x, objects = stacked()
+
+    def loss(hold):
+        told = torch.stack((hold, 0 * hold))[None]
+        return simulate(x[None], values(1e5), values(0.3), scene(7, interval=1 / 30), config, objects=objects[None], hold_s2=told)["positions"][0, 1:, :, 1].mean() * 1e3
+
+    hold = torch.tensor(1e3, device=CUDA, requires_grad=True)
+    loss(hold).backward()
+    with torch.no_grad():
+        difference = (loss(hold * 1.05) - loss(hold * 0.95)) / 100
+    assert float(hold.grad) == pytest.approx(float(difference), rel=0.03)

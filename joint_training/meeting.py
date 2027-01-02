@@ -15,6 +15,9 @@ remembers how far each particle has been drawn from where it began to touch, so 
 Objects that lie on each other in the first frame may also be bonded, see ``bonded_pairs`` and ``join_objects``. Where the
 bond lies, the nodes of both objects take the same velocity, as if they were one, as long as that takes no more force
 than the bond bears. Beyond that they slip, and the bond loses its strength for good over ``SceneMPMConfig.bond_opening_m``.
+
+An object may be held where it was in the first frame, as a table is, by a spring for each unit of its mass, see
+``hold_in_place``. Without one it is free, and with a stiff one it does not move, whatever pushes or pulls it.
 """
 
 from __future__ import annotations
@@ -48,6 +51,22 @@ BOND_GRIDS = (wp.float32, wp.float32, wp.float32, wp.float32, wp.vec4, wp.vec2, 
 def constant(array: wp.array) -> wp.array:
     """The same memory, through which no gradient passes."""
     return wp.array(ptr=array.ptr, dtype=array.dtype, shape=array.shape, strides=array.strides, device=array.device, copy=False)
+
+
+@wp.func
+def burden(hold: wp.array2d(dtype=float), b: int, step: wp.array(dtype=float)):
+    """How many times heavier an object is for others because it is held. All of its particles are held alike."""
+    return 1.0 + step[b] * step[b] * hold[b, 0]
+
+
+@wp.kernel
+def hold_in_place(
+    x: wp.array2d(dtype=wp.vec3), flying: wp.array2d(dtype=wp.vec3), lie: wp.array(dtype=wp.vec3), first_at: wp.array2d(dtype=wp.vec3), hold: wp.array2d(dtype=float), step: wp.array(dtype=float),
+    v_out: wp.array2d(dtype=wp.vec3),
+):
+    """Velocities after a spring of ``hold`` 1/s2 has pulled back to the first frame, which is steady however stiff it is."""
+    b, p = wp.tid()
+    v_out[b, p] = (flying[b, p] - (x[b, p] + lie[b] - first_at[b, p]) * (step[b] * hold[b, p])) / (1.0 + step[b] * step[b] * hold[b, p])
 
 
 @wp.func
@@ -245,7 +264,7 @@ def count_meeting(
 def push_apart(
     others: wp.array3d(dtype=int), count_of: wp.array2d(dtype=int), met: wp.array2d(dtype=int), lie: wp.array(dtype=wp.vec3), surface: wp.array2d(dtype=wp.vec4), skin: wp.array2d(dtype=float), F: wp.array2d(dtype=wp.mat33),
     x: wp.array2d(dtype=wp.vec3), v: wp.array2d(dtype=wp.vec3), volume: wp.array2d(dtype=float), density: wp.array2d(dtype=float),
-    friction: wp.array(dtype=float), step: wp.array(dtype=float), particle_volume: float, bond_area: wp.array2d(dtype=float), worn: wp.array2d(dtype=float), opening: float, drawn: wp.array2d(dtype=wp.vec3),
+    friction: wp.array(dtype=float), step: wp.array(dtype=float), particle_volume: float, bond_area: wp.array2d(dtype=float), worn: wp.array2d(dtype=float), opening: float, hold: wp.array2d(dtype=float), drawn: wp.array2d(dtype=wp.vec3),
     v_out: wp.array2d(dtype=wp.vec3), drawn_out: wp.array2d(dtype=wp.vec3),
 ):
     """Velocities after what meets has pushed each other. ``lie`` is where the grid of each row starts in its scene.
@@ -259,7 +278,7 @@ def push_apart(
     for k in range(count_of[b, p]):
         row = others[b, p, k] // x.shape[1]
         q = others[b, p, k] % x.shape[1]
-        other = volume[row, q] * (density[row, q] / density[b, p])
+        other = volume[row, q] * (density[row, q] / density[b, p]) * (burden(hold, row, step) / burden(hold, b, step))
         part = other / (volume[b, p] + other)
         apart = x[b, p] - x[row, q] + (lie[b] - lie[row])
         relative = v[b, p] - v[row, q]
@@ -347,7 +366,7 @@ def other_node(node: wp.vec3i, b: int, r: int, lattice: wp.array(dtype=wp.vec3i)
 @wp.kernel
 def meet_nodes(
     mass: wp.array4d(dtype=float), heaviest: wp.array(dtype=float), gripped: wp.array4d(dtype=float), friends: wp.array2d(dtype=int),
-    lattice: wp.array(dtype=wp.vec3i), corner: wp.array(dtype=wp.vec3i),
+    lattice: wp.array(dtype=wp.vec3i), corner: wp.array(dtype=wp.vec3i), hold: wp.array2d(dtype=float), step: wp.array(dtype=float),
     every: wp.array4d(dtype=float), fixed: wp.array4d(dtype=float),
 ):
     """Mass of all bonded objects at each node, and how many of the others a body moves there."""
@@ -355,14 +374,14 @@ def meet_nodes(
     b = pair // friends.shape[1]
     f = pair % friends.shape[1]
     if f == 0:
-        wp.atomic_add(every, b, i, j, k, mass[b, i, j, k])
+        wp.atomic_add(every, b, i, j, k, mass[b, i, j, k] * burden(hold, b, step))
     r = friends[b, f]
     if r < 0:
         return
     at = other_node(wp.vec3i(i, j, k), b, r, lattice, corner)
     if not within(at, mass.shape[1], mass.shape[2], mass.shape[3]):
         return
-    wp.atomic_add(every, b, i, j, k, mass[r, at[0], at[1], at[2]])
+    wp.atomic_add(every, b, i, j, k, mass[r, at[0], at[1], at[2]] * burden(hold, r, step))
     if gripped[r, at[0], at[1], at[2]] > 0.0 and mass[r, at[0], at[1], at[2]] > LIGHTEST * heaviest[r]:
         wp.atomic_add(fixed, b, i, j, k, 1.0)
 
@@ -375,8 +394,8 @@ def taking_part(mass: wp.array4d(dtype=float), heaviest: wp.array(dtype=float), 
 @wp.kernel
 def need_of_bonds(
     velocity: wp.array4d(dtype=wp.vec3), mass: wp.array4d(dtype=float), heaviest: wp.array(dtype=float), gripped: wp.array4d(dtype=float), friends: wp.array2d(dtype=int),
-    lattice: wp.array(dtype=wp.vec3i), corner: wp.array(dtype=wp.vec3i), every: wp.array4d(dtype=float), fixed: wp.array4d(dtype=float),
-    step: wp.array(dtype=float), particle_volume: float, bears: wp.array4d(dtype=float),
+    lattice: wp.array(dtype=wp.vec3i), corner: wp.array(dtype=wp.vec3i), hold: wp.array2d(dtype=float), step: wp.array(dtype=float), every: wp.array4d(dtype=float), fixed: wp.array4d(dtype=float),
+    particle_volume: float, bears: wp.array4d(dtype=float),
     need: wp.array4d(dtype=wp.vec4),
 ):
     """The force in N that would hold bonded objects together at each node, and that which the bonds bear there."""
@@ -394,11 +413,11 @@ def need_of_bonds(
     scale = particle_volume / step[b]
     # What a body moves does not give way, and the other one has to be moved as a whole.
     if gripped[b, i, j, k] > 0.0:
-        scale = scale * mass[r, at[0], at[1], at[2]]
+        scale = scale * mass[r, at[0], at[1], at[2]] * burden(hold, r, step)
     elif fixed[b, i, j, k] > 0.0:
-        scale = scale * mass[b, i, j, k]
+        scale = scale * mass[b, i, j, k] * burden(hold, b, step)
     else:
-        scale = scale * mass[b, i, j, k] * mass[r, at[0], at[1], at[2]] / every[b, i, j, k]
+        scale = scale * mass[b, i, j, k] * burden(hold, b, step) * mass[r, at[0], at[1], at[2]] * burden(hold, r, step) / every[b, i, j, k]
     wp.atomic_add(need, b, i, j, k, wp.vec4(apart[0] * scale, apart[1] * scale, apart[2] * scale, 0.5 * (bears[b, i, j, k] + bears[r, at[0], at[1], at[2]])))
 
 
@@ -440,7 +459,7 @@ def hold_to_grid(
 @wp.kernel
 def join_objects(
     velocity: wp.array4d(dtype=wp.vec3), mass: wp.array4d(dtype=float), heaviest: wp.array(dtype=float), gripped: wp.array4d(dtype=float), friends: wp.array2d(dtype=int),
-    lattice: wp.array(dtype=wp.vec3i), corner: wp.array(dtype=wp.vec3i), every: wp.array4d(dtype=float), fixed: wp.array4d(dtype=float), holds: wp.array4d(dtype=wp.vec2),
+    lattice: wp.array(dtype=wp.vec3i), corner: wp.array(dtype=wp.vec3i), hold: wp.array2d(dtype=float), step: wp.array(dtype=float), every: wp.array4d(dtype=float), fixed: wp.array4d(dtype=float), holds: wp.array4d(dtype=wp.vec2),
     joined: wp.array4d(dtype=wp.vec3), slip: wp.array4d(dtype=wp.vec3),
 ):
     """Velocity of the nodes after bonded objects have taken the same one, as far as their bonds bear it, and what remains between them.
@@ -475,7 +494,7 @@ def join_objects(
         if gripped[r, at[0], at[1], at[2]] > 0.0:
             wp.atomic_add(joined, b, i, j, k, apart * (-part / fixed[b, i, j, k]))
         return
-    wp.atomic_add(joined, b, i, j, k, apart * (-part * mass[r, at[0], at[1], at[2]] / every[b, i, j, k]))
+    wp.atomic_add(joined, b, i, j, k, apart * (-part * mass[r, at[0], at[1], at[2]] * burden(hold, r, step) / every[b, i, j, k]))
 
 
 @wp.kernel
@@ -542,6 +561,7 @@ class Meeting:
     variant = None  # room in the lists of particles that may meet now; None while no two are near each other
     others = None
     bonds = None
+    held = False  # whether any object is held in place
     several = False  # whether scenes have objects of their own rows
     spare = 0.0  # metres by which two particles may come closer before the lists are made anew
 
@@ -610,11 +630,18 @@ class Meeting:
         self.bonds = (wp.from_torch(bonded.contiguous(), dtype=wp.vec2i), wp.from_torch(area.float().contiguous(), dtype=wp.float32),
                       wp.from_torch(friends.contiguous(), dtype=wp.int32), wp.from_torch(lattice.contiguous(), dtype=wp.vec3i))
 
+    def stay(self, before, flying, kept, hold, step):
+        """The velocities ``flying`` after what holds objects in place, in ``kept`` if anything does."""
+        if not self.held:
+            return flying
+        wp.launch(hold_in_place, dim=(self.batch, self.count), device=self.device, inputs=[before.x, flying, self.lie, self.first_at, hold, step], outputs=[kept])
+        return kept
+
     def grip(self, touched, room):
         if self.bonds is not None:
             wp.launch(remember_grip, dim=touched.shape, device=self.device, record_tape=False, inputs=[touched], outputs=[room[0]])
 
-    def join(self, before, after, at, velocity, mass, room, strength, step, tape=None):
+    def join(self, before, after, at, velocity, mass, room, strength, hold, step, tape=None):
         """The velocity of the nodes after the bonds between objects. ``at`` (B, N) decides which nodes a particle has."""
         if self.bonds is None:
             return velocity
@@ -623,10 +650,10 @@ class Meeting:
             for sums in room[1:]:
                 sums.zero_()
         nodes = self.batch * friends.shape[1], *velocity.shape[1:]
-        where = [self.heaviest, gripped, friends, lattice, self.corner]
+        where = [self.heaviest, gripped, friends, lattice, self.corner, hold, step]
         wp.launch(strength_to_grid, dim=len(bonded), device=self.device, inputs=[bonded, area, strength, before.worn, c.bond_opening_m, at, c.dx, self.corner], outputs=[bears])
         wp.launch(meet_nodes, dim=nodes, device=self.device, inputs=[mass, *where], outputs=[every, fixed])
-        wp.launch(need_of_bonds, dim=nodes, device=self.device, inputs=[velocity, mass, *where, every, fixed, step, c.particle_volume_m3, bears], outputs=[need])
+        wp.launch(need_of_bonds, dim=nodes, device=self.device, inputs=[velocity, mass, *where, every, fixed, c.particle_volume_m3, bears], outputs=[need])
         wp.launch(hold_to_grid, dim=len(bonded), device=self.device, inputs=[bonded, area, at, c.dx, self.corner, need, constant(before.worn), c.bond_opening_m], outputs=[holds])
         wp.launch(join_objects, dim=nodes, device=self.device, inputs=[velocity, mass, *where, every, fixed, holds], outputs=[joined, slip])
         wp.launch(wear_bonds, dim=(self.batch, self.count), device=self.device, inputs=[
@@ -685,7 +712,7 @@ class Meeting:
             self.others = wp.zeros((self.batch, self.count, 2 * most), dtype=wp.int32, device=self.device)
         self.variant = room if most else None
 
-    def push(self, before, after, pushed, density, step, tape=None):
+    def push(self, before, after, pushed, density, hold, step, tape=None):
         """The velocities of ``before`` after what meets has pushed each other, in ``pushed`` unless nothing is near."""
         if self.variant is None:
             if self.several:
@@ -699,7 +726,7 @@ class Meeting:
             self.others, self.count_of, *pairs, before.x, before.v, self.volume, step, volume, *bond], outputs=[self.met])
         count()
         wp.launch(push_apart, dim=(self.batch, self.writers), device=self.device, inputs=[
-            self.others, self.count_of, self.met, *pairs, before.x, before.v, self.volume, density, self.plane_friction, step, volume, *bond, drawn[0]], outputs=[pushed, drawn[1]])
+            self.others, self.count_of, self.met, *pairs, before.x, before.v, self.volume, density, self.plane_friction, step, volume, *bond, hold, drawn[0]], outputs=[pushed, drawn[1]])
         if tape is not None:
             tape.record_func(count, [before.x, before.v, pushed])  # on the way back, the counts of this substep are needed again
         return pushed

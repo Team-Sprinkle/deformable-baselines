@@ -81,7 +81,8 @@ given, since motion tells E only over density. Both solvers take all four. `over
 
 `simulate(..., objects=...)` of `scene_mpm.py` takes the number of the object that each particle belongs to, up to
 `SceneMPMConfig.max_objects` in a scene. Each object then moves on a grid of its own, with either solver, and pushes and
-rubs the others where their surfaces meet (`meeting.py`). Nothing predicts these numbers yet.
+rubs the others where their surfaces meet (`meeting.py`). `bond_pa` is how hard each two of them stick together, and
+`hold_s2` how firmly each is held in place. Both have a gradient. Nothing predicts any of this yet.
 
 `mpm=empm` is the default, on the grid of the first frame (`mpm.config.total_lagrangian=false` for a
 grid that moves along). It simulates batches in metres and seconds and knows
